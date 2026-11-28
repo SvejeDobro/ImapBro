@@ -5,6 +5,9 @@ param(
     #   click:x,y   dclick:x,y   move:x,y   wheel:x,y,delta (120 = one notch up)
     #   key:VK      keyn:VKxN    (VK in hex: 0D Enter, 1B Esc, 09 Tab, 08 Backspace)
     #   text:abc    wait:ms      shot:file.png
+    # Steps that use the REAL pointer and keyboard (the window is brought to
+    # the front first; nobody should be using the computer meanwhile):
+    #   rclick:x,y  rdrag:x1,y1,x2,y2  chord:ctrl+a (ctrl, shift, alt + key or VK hex)
     [string]$Steps = "",
     # Pause between steps, in milliseconds.
     [int]$Gap = 150,
@@ -16,9 +19,10 @@ param(
 # PrintWindow, then closes it. Nothing here moves the real pointer, takes the
 # focus or captures anything but the app's own window.
 #
-# Limits: modifier keys cannot be sent (GPUI reads them from the keyboard
-# state), dragging does not work, and a real pointer resting over the window
-# sends its own moves. Run with `pwsh`.
+# Posted messages cannot carry modifier keys (GPUI reads them from the keyboard
+# state) or drags; the r* steps and `chord` use the real pointer and keyboard
+# for those. A real pointer resting over the window sends its own moves, so the
+# script parks it in a corner of the screen first. Run with `pwsh`.
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -31,6 +35,10 @@ public static class AppWindow {
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 }
 "@
 # Without this, Windows reports scaled-down window sizes at 125/150 % and the
@@ -61,6 +69,20 @@ try {
         [AppWindow]::PostMessage($h, 0x201, [IntPtr]1, (Pack $x $y)) | Out-Null
         [AppWindow]::PostMessage($h, 0x202, [IntPtr]0, (Pack $x $y)) | Out-Null
     }
+    # Moves the real pointer to a client position of the app's window.
+    function RealMove([int]$x, [int]$y) {
+        $pt = New-Object AppWindow+POINT; $pt.X = $x; $pt.Y = $y
+        [AppWindow]::ClientToScreen($h, [ref]$pt) | Out-Null
+        [AppWindow]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+        Start-Sleep -Milliseconds 40
+    }
+    function RealButton([bool]$down) {
+        [AppWindow]::mouse_event($(if ($down) { 0x2 } else { 0x4 }), 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 40
+    }
+    # Keep the real pointer away from the window unless a step puts it there.
+    [AppWindow]::SetCursorPos(0, 0) | Out-Null
+
     function Shot([string]$path) {
         Start-Sleep -Milliseconds 400
         $r = New-Object AppWindow+RECT; [AppWindow]::GetWindowRect($h, [ref]$r) | Out-Null
@@ -101,6 +123,33 @@ try {
                     [AppWindow]::PostMessage($h, 0x102, [IntPtr][int]$c, [IntPtr]1) | Out-Null
                     Start-Sleep -Milliseconds 20
                 }
+            }
+            "rclick" {
+                [AppWindow]::SetForegroundWindow($h) | Out-Null
+                $x, $y = $arg.Split(','); RealMove $x $y; RealButton $true; RealButton $false
+                [AppWindow]::SetCursorPos(0, 0) | Out-Null
+            }
+            "rdrag" {
+                [AppWindow]::SetForegroundWindow($h) | Out-Null
+                $x1, $y1, $x2, $y2 = $arg.Split(',')
+                RealMove $x1 $y1; RealButton $true
+                for ($i = 1; $i -le 12; $i++) {
+                    RealMove ([int]$x1 + ([int]$x2 - [int]$x1) * $i / 12) ([int]$y1 + ([int]$y2 - [int]$y1) * $i / 12)
+                }
+                RealButton $false
+                [AppWindow]::SetCursorPos(0, 0) | Out-Null
+            }
+            "chord" {
+                [AppWindow]::SetForegroundWindow($h) | Out-Null
+                $names = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; enter = 0x0D; esc = 0x1B; tab = 0x09; del = 0x2E }
+                $codes = foreach ($part in $arg.ToLower().Split('+')) {
+                    if ($names.ContainsKey($part)) { $names[$part] }
+                    elseif ($part.Length -eq 1) { [int][char]$part.ToUpper() }
+                    else { [Convert]::ToInt32($part, 16) }
+                }
+                foreach ($code in $codes) { [AppWindow]::keybd_event([byte]$code, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 20 }
+                [array]::Reverse($codes)
+                foreach ($code in $codes) { [AppWindow]::keybd_event([byte]$code, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 20 }
             }
             "wait" { Start-Sleep -Milliseconds ([int]$arg) }
             "shot" { Shot $arg }

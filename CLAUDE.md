@@ -49,8 +49,12 @@ pwsh -File dev/window/drive.ps1 -Archive <scratch-archive> -Steps "click:67,208;
 `drive.ps1` starts the app, posts clicks, wheel turns and keys to its window,
 captures only that window, and closes it. Coordinates are client coordinates;
 a capture is offset from them by what each `shot` line prints (x=8, y=0 here).
-It cannot send modifier keys or drags. Build scratch archives from invented
-mail only; never point it at an archive of real mail.
+Posted messages cannot carry modifier keys or drags; for those the script has
+`rclick`, `rdrag` and `chord:ctrl+a`, which use the real pointer and keyboard
+(the user has allowed this and does not use the computer during tests). Start
+real-pointer runs with an `rclick` on something harmless: the first real action
+after start-up can be lost. Build scratch archives from invented mail only;
+never point it at an archive of real mail.
 
 ## Design decisions
 
