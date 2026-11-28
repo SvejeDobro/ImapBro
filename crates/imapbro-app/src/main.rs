@@ -4,6 +4,7 @@
 
 mod account_view;
 mod archive_view;
+mod avatar;
 mod discover;
 mod folders;
 mod i18n;
@@ -242,6 +243,11 @@ impl ListDelegate for Messages {
                         .gap(px(10.))
                         .w_full()
                         .h_full()
+                        .child(avatar::sender(
+                            row.from.name.as_deref(),
+                            row.from.address.as_deref(),
+                            32.,
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -2254,6 +2260,8 @@ struct TreeRow {
     messages: Option<u64>,
     /// For an account's row: its id and whether its folders are shown.
     account: Option<(i64, bool)>,
+    /// For an account's row: the address its mark is coloured by.
+    address: Option<SharedString>,
 }
 
 type TreeRows = Rc<HashMap<SharedString, TreeRow>>;
@@ -2311,6 +2319,7 @@ fn tree_items(
             depth: 0,
             messages: None,
             account: None,
+            address: None,
         },
     );
     for account in archive.accounts().unwrap_or_default() {
@@ -2327,6 +2336,7 @@ fn tree_items(
                 depth: 0,
                 messages: None,
                 account: Some((account.id, open)),
+                address: Some(account.username.clone().into()),
             },
         );
         if !open {
@@ -2350,6 +2360,7 @@ fn tree_items(
                     depth: node.depth + 1,
                     messages: node.id.map(|_| node.messages),
                     account: None,
+                    address: None,
                 },
             );
         }
@@ -2419,7 +2430,14 @@ impl Render for MainView {
                 .gap_1()
                 .w_full()
                 .child(arrow)
-                .child(Icon::new(icon).xsmall().text_color(mark))
+                .child(match row.and_then(|row| row.address.as_ref()) {
+                    // An account is known by its own colour, not by an icon
+                    // every account shares.
+                    Some(address) => {
+                        avatar::account(&entry.item().label, address, 18.).into_any_element()
+                    }
+                    None => Icon::new(icon).xsmall().text_color(mark).into_any_element(),
+                })
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
             // An empty folder says so by having no number.
