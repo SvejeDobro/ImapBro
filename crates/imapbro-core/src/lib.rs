@@ -13,6 +13,7 @@ pub mod pack;
 pub mod restore;
 pub mod search;
 pub mod sync;
+pub mod transfer;
 
 pub use archive::Archive;
 pub use hash::{ContentHash, ParseHashError};

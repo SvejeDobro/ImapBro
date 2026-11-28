@@ -152,6 +152,11 @@ pub async fn sync_archive(
         if only.is_some_and(|id| id != account.id) {
             continue;
         }
+        // Imported mail has no server to compare with. That is not a failed
+        // sync, nor one worth a line in the log: there is nothing to say.
+        if account.is_local() {
+            continue;
+        }
         if options.cancelled() {
             summary.cancelled = true;
             break;
@@ -416,6 +421,52 @@ pub async fn sync_folder(
         });
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_local_account_is_passed_over_without_a_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::create(dir.path().join("arhiva")).unwrap();
+        let local = archive.add_local_account("Uvezeno", 100).unwrap();
+
+        for only in [None, Some(local)] {
+            let mut updates = Vec::new();
+            let summary = sync_archive(
+                &mut archive,
+                only,
+                &|_| panic!("a local account has no password to ask for"),
+                &SyncOptions::default(),
+                &mut |update| updates.push(format!("{update:?}")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary, Summary::default());
+            assert_eq!(updates, Vec::<String>::new());
+        }
+        assert!(archive.sync_runs(10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_connects_to_the_server_a_local_account_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::create(dir.path().join("arhiva")).unwrap();
+        archive.add_local_account("Uvezeno", 100).unwrap();
+        let account = &archive.accounts().unwrap()[0];
+
+        let server = Server::for_account(account);
+        assert!(matches!(
+            Connection::connect(&server, &account.username, "tajna").await,
+            Err(ImapError::NoServer)
+        ));
+        assert!(matches!(
+            crate::imap::probe_certificate(&server).await,
+            Err(ImapError::NoServer)
+        ));
+    }
 }
 
 /// Tests against the Dovecot container from `dev/docker-compose.yml`.

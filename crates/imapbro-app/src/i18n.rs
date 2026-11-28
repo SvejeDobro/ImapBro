@@ -94,7 +94,8 @@ pub fn choose_language(from_settings: Option<&str>) {
 
 /// The Croatian files. A text may be in more than one of them, as long as
 /// they agree.
-const CROATIAN: [&str; 5] = [
+const CROATIAN: [&str; 6] = [
+    include_str!("../locales/hr/transfer.json"),
     include_str!("../locales/hr/main.json"),
     include_str!("../locales/hr/accounts.json"),
     include_str!("../locales/hr/archive.json"),

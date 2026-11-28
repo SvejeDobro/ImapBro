@@ -14,6 +14,9 @@ use futures::channel::oneshot;
 use imapbro_core::archive::{Account, ArchiveError, NewAccount, Security};
 use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server, ServerFolder};
 use imapbro_core::sync::{self, SyncOptions, Update};
+use imapbro_core::transfer::{
+    self, ExportProgress, ExportReport, ExportScope, ImportProgress, ImportReport, ImportStage,
+};
 use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
 
 use crate::i18n::t;
@@ -259,7 +262,8 @@ fn password_for(typed: Option<String>, old: Option<&Account>) -> Result<String, 
     if let Some(typed) = typed {
         return Ok(typed);
     }
-    let saved = old.and_then(|old| {
+    // A local account has no server and so no password either.
+    let saved = old.filter(|old| !old.is_local()).and_then(|old| {
         credentials::load_password(&old.host, old.port, &old.username)
             .ok()
             .flatten()
@@ -288,8 +292,11 @@ fn login_problem(error: &ImapError) -> String {
     }
 }
 
+/// Whether `account` would be a second account for a mailbox the archive
+/// already has. A local account is for no mailbox, so it is never the same.
 fn is_same_account(known: &Account, account: &NewAccount) -> bool {
-    known.host.eq_ignore_ascii_case(&account.host)
+    !known.is_local()
+        && known.host.eq_ignore_ascii_case(&account.host)
         && known.port == account.port
         && known.username == account.username
 }
@@ -477,8 +484,11 @@ fn run_update_account(
         return Err(duplicate());
     }
     // The password is kept under the server it is for, so it moves with it.
-    let moved = !old.host.eq_ignore_ascii_case(&account.host) || old.port != account.port;
-    if password.is_some() || moved {
+    // A local account has no server and no password; only its name changes.
+    let local = old.is_local();
+    let moved =
+        !local && (!old.host.eq_ignore_ascii_case(&account.host) || old.port != account.port);
+    if !local && (password.is_some() || moved) {
         let password = password_for(password, Some(old))?;
         credentials::store_password(&account.host, account.port, &old.username, &password)
             .map_err(|error| {
@@ -496,7 +506,7 @@ fn run_update_account(
             account.port,
             account.security,
         )?;
-        if old.certificate_pin != pin {
+        if !local && old.certificate_pin != pin {
             archive.pin_certificate(id, pin)?;
         }
         Ok(())
@@ -532,7 +542,9 @@ fn run_remove_account(dir: PathBuf, id: i64) -> Result<String, String> {
             error = error_chain(&error)
         )
     })?;
-    let _ = credentials::delete_password(&account.host, account.port, &account.username);
+    if !account.is_local() {
+        let _ = credentials::delete_password(&account.host, account.port, &account.username);
+    }
     // Removing takes the mail out of the archive; this takes it off the disk.
     match archive.compact() {
         Ok(report) => Ok(t!(
@@ -563,6 +575,9 @@ fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
     let Some(account) = accounts.iter().find(|known| known.id == account) else {
         return Err(t!("The account is no longer in the archive.").to_owned());
     };
+    if account.is_local() {
+        return Err(t!("A local account has no server to read folders from.").to_owned());
+    }
     let password = credentials::load_password(&account.host, account.port, &account.username)
         .map_err(|error| error_chain(&error))?
         .ok_or_else(|| t!("The account has no saved password.").to_owned())?;
@@ -844,6 +859,16 @@ fn run_restore(
     else {
         return t!("The destination account is no longer in the archive.").to_owned();
     };
+    // Said here, before anything tries to connect to a server that is not there.
+    if let Err(restore::RestoreError::LocalDestination(name)) =
+        restore::check_destination(&archive, destination.id)
+    {
+        return t!(
+            "{account} is a local account for imported mail; mail can only be restored to \
+             an account on a mail server.",
+            account = name
+        );
+    }
     let password = match credentials::load_password(
         &destination.host,
         destination.port,
@@ -958,4 +983,319 @@ fn run_restore(
         }
         text
     })
+}
+
+/// How far an import or an export has got, or how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferStep {
+    /// `indexing` is set while an import indexes what it has read. Before
+    /// that an import counts files, or bytes of an mbox file; an export
+    /// counts messages.
+    Progress {
+        done: u64,
+        total: u64,
+        indexing: bool,
+    },
+    Done(Result<TransferSummary, String>),
+}
+
+/// How an import or an export ended.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TransferSummary {
+    /// The counts, in a sentence.
+    pub text: String,
+    /// The first few files or messages that were left out, and why.
+    pub problems: Vec<String>,
+    /// The local account an import went into.
+    pub account: Option<i64>,
+}
+
+/// Failures a summary names; the rest are only counted.
+const PROBLEMS_SHOWN: usize = 5;
+
+/// The local account called `name`, whatever the case of its letters: its
+/// id, or `None` if it has yet to be made. A name that an account with a
+/// server already has cannot be used.
+fn local_account(accounts: &[Account], name: &str) -> Result<Option<i64>, String> {
+    let wanted = name.to_lowercase();
+    match accounts
+        .iter()
+        .find(|account| account.name.to_lowercase() == wanted)
+    {
+        Some(account) if account.is_local() => Ok(Some(account.id)),
+        Some(account) => Err(t!(
+            "{account} is an account on a mail server; choose another name for the account \
+             to import into.",
+            account = account.name
+        )),
+        None => Ok(None),
+    }
+}
+
+fn import_summary(report: &ImportReport, account: i64) -> TransferSummary {
+    let mut text = t!(
+        "Imported: {imported}; already in the archive: {already}; could not be read: {failed}.",
+        imported = report.imported,
+        already = report.already_there,
+        failed = report.failed_count
+    );
+    if report.skipped_deleted > 0 {
+        text.push(' ');
+        text.push_str(&t!(
+            "Left out because they were deleted from the archive earlier: {count}.",
+            count = report.skipped_deleted
+        ));
+    }
+    TransferSummary {
+        text,
+        problems: report
+            .failed
+            .iter()
+            .take(PROBLEMS_SHOWN)
+            .map(|(path, reason)| format!("{}: {reason}", path.display()))
+            .collect(),
+        account: Some(account),
+    }
+}
+
+fn export_summary(report: &ExportReport) -> TransferSummary {
+    let mut text = t!(
+        "Exported: {exported}; files written: {files}.",
+        exported = report.exported,
+        files = report.files
+    );
+    if report.failed_count > 0 {
+        text.push(' ');
+        text.push_str(&t!(
+            "Could not be read from the archive: {failed}.",
+            failed = report.failed_count
+        ));
+    }
+    TransferSummary {
+        text,
+        problems: report
+            .failed
+            .iter()
+            .take(PROBLEMS_SHOWN)
+            .map(|(hash, reason)| format!("{hash}: {reason}"))
+            .collect(),
+        account: None,
+    }
+}
+
+/// Imports mail files into the local account called `account`, which is made
+/// if the archive has none by that name. A directory is read as a tree of
+/// `.eml` files; a file as an mbox, into `folder` or a folder named after the
+/// file.
+pub fn spawn_import(
+    dir: PathBuf,
+    path: PathBuf,
+    account: String,
+    folder: Option<String>,
+) -> UnboundedReceiver<TransferStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let done = run_import(&dir, &path, &account, folder, &sender);
+        let _ = sender.unbounded_send(TransferStep::Done(done));
+    });
+    receiver
+}
+
+fn run_import(
+    dir: &PathBuf,
+    path: &PathBuf,
+    account: &str,
+    folder: Option<String>,
+    sender: &UnboundedSender<TransferStep>,
+) -> Result<TransferSummary, String> {
+    let about = std::fs::metadata(path).map_err(|error| {
+        t!(
+            "Cannot read {path}: {error}",
+            path = path.display(),
+            error = error
+        )
+    })?;
+    let mut archive = open_for_writing(dir)?;
+    let accounts = archive.accounts().map_err(|error| error_chain(&error))?;
+    let account = match local_account(&accounts, account)? {
+        Some(id) => id,
+        None => archive
+            .add_local_account(account, imapbro_core::archive::now())
+            .map_err(|error| {
+                t!(
+                    "The account was not added: {error}",
+                    error = error_chain(&error)
+                )
+            })?,
+    };
+    let mut progress = |progress: ImportProgress| {
+        let _ = sender.unbounded_send(TransferStep::Progress {
+            done: progress.done,
+            total: progress.total,
+            indexing: progress.stage == ImportStage::Indexing,
+        });
+    };
+    let report = if about.is_dir() {
+        transfer::import_eml_dir(&mut archive, account, path, &mut progress)
+    } else {
+        let folder = folder
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .ok_or_else(|| t!("Enter a name for the folder.").to_owned())?;
+        transfer::import_mbox(&mut archive, account, path, &folder, &mut progress)
+    };
+    let report =
+        report.map_err(|error| t!("The import stopped: {error}", error = error_chain(&error)))?;
+    Ok(import_summary(&report, account))
+}
+
+/// Writes the messages of `scope` to `destination`, as `.eml` files or as
+/// mbox files. The archive is only read.
+pub fn spawn_export(
+    dir: PathBuf,
+    scope: ExportScope,
+    destination: PathBuf,
+    mbox: bool,
+) -> UnboundedReceiver<TransferStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let done = run_export(&dir, &scope, &destination, mbox, &sender);
+        let _ = sender.unbounded_send(TransferStep::Done(done));
+    });
+    receiver
+}
+
+fn run_export(
+    dir: &PathBuf,
+    scope: &ExportScope,
+    destination: &std::path::Path,
+    mbox: bool,
+    sender: &UnboundedSender<TransferStep>,
+) -> Result<TransferSummary, String> {
+    let archive = Archive::open_read_only(dir).map_err(|error| {
+        t!(
+            "Cannot open the archive: {error}",
+            error = error_chain(&error)
+        )
+    })?;
+    let mut progress = |progress: ExportProgress| {
+        let _ = sender.unbounded_send(TransferStep::Progress {
+            done: progress.done,
+            total: progress.total,
+            indexing: false,
+        });
+    };
+    let report = if mbox {
+        transfer::export_mbox(&archive, scope, destination, &mut progress)
+    } else {
+        transfer::export_eml(&archive, scope, destination, &mut progress)
+    };
+    let report =
+        report.map_err(|error| t!("The export stopped: {error}", error = error_chain(&error)))?;
+    Ok(export_summary(&report))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use imapbro_core::archive::{Account, AuthKind, NewAccount, Security};
+    use imapbro_core::transfer::{ExportReport, ImportReport};
+
+    use super::{export_summary, import_summary, is_same_account, local_account};
+
+    fn account(id: i64, name: &str, auth: AuthKind) -> Account {
+        let local = auth == AuthKind::Local;
+        Account {
+            id,
+            name: name.to_owned(),
+            host: if local { "" } else { "mail.example.com" }.to_owned(),
+            port: if local { 0 } else { 993 },
+            username: if local { "" } else { "ana@example.com" }.to_owned(),
+            security: Security::Tls,
+            auth,
+            created_at: 0,
+            certificate_pin: None,
+        }
+    }
+
+    #[test]
+    fn mail_is_imported_into_a_local_account_only() {
+        let accounts = [
+            account(1, "Ured", AuthKind::Password),
+            account(2, "Uvezeno Šćž", AuthKind::Local),
+        ];
+        assert_eq!(local_account(&accounts, "uvezeno šćž"), Ok(Some(2)));
+        assert_eq!(local_account(&accounts, "Stara pošta"), Ok(None));
+        assert!(local_account(&accounts, "URED").is_err());
+    }
+
+    #[test]
+    fn a_local_account_is_never_the_same_as_a_new_one() {
+        let new = |host: &str, port, username: &str| NewAccount {
+            name: "Novi".to_owned(),
+            host: host.to_owned(),
+            port,
+            username: username.to_owned(),
+            security: Security::Tls,
+            auth: AuthKind::Password,
+        };
+        let known = account(1, "Ured", AuthKind::Password);
+        assert!(is_same_account(
+            &known,
+            &new("MAIL.example.com", 993, "ana@example.com")
+        ));
+        assert!(!is_same_account(
+            &known,
+            &new("mail.example.com", 143, "ana@example.com")
+        ));
+        let local = account(2, "Uvezeno", AuthKind::Local);
+        assert!(!is_same_account(&local, &new("", 0, "")));
+    }
+
+    #[test]
+    fn a_summary_counts_everything_and_names_the_first_failures() {
+        let mut report = ImportReport {
+            imported: 7,
+            already_there: 2,
+            folders: 3,
+            ..ImportReport::default()
+        };
+        let summary = import_summary(&report, 4);
+        assert_eq!(
+            summary.text,
+            "Imported: 7; already in the archive: 2; could not be read: 0."
+        );
+        assert!(summary.problems.is_empty());
+        assert_eq!(summary.account, Some(4));
+
+        report.skipped_deleted = 1;
+        report.failed_count = 9;
+        report.failed = (0..9)
+            .map(|number| (PathBuf::from(format!("{number}.eml")), "empty".to_owned()))
+            .collect();
+        let summary = import_summary(&report, 4);
+        assert_eq!(
+            summary.text,
+            "Imported: 7; already in the archive: 2; could not be read: 9. \
+             Left out because they were deleted from the archive earlier: 1."
+        );
+        assert_eq!(summary.problems.len(), 5);
+        assert_eq!(summary.problems[0], "0.eml: empty");
+
+        let exported = ExportReport {
+            exported: 12,
+            files: 3,
+            failed: vec![("abc".to_owned(), "damaged".to_owned())],
+            failed_count: 1,
+        };
+        let summary = export_summary(&exported);
+        assert_eq!(
+            summary.text,
+            "Exported: 12; files written: 3. Could not be read from the archive: 1."
+        );
+        assert_eq!(summary.problems, ["abc: damaged"]);
+    }
 }

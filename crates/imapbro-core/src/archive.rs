@@ -267,6 +267,9 @@ impl Security {
 pub enum AuthKind {
     Password,
     OAuth2,
+    /// No server at all: the account holds mail imported from files. See
+    /// [`Archive::add_local_account`].
+    Local,
 }
 
 impl AuthKind {
@@ -274,6 +277,7 @@ impl AuthKind {
         match self {
             Self::Password => "password",
             Self::OAuth2 => "oauth2",
+            Self::Local => "local",
         }
     }
 
@@ -281,6 +285,7 @@ impl AuthKind {
         match text {
             "password" => Some(Self::Password),
             "oauth2" => Some(Self::OAuth2),
+            "local" => Some(Self::Local),
             _ => None,
         }
     }
@@ -459,6 +464,14 @@ pub struct Account {
     /// SHA-256 of a server certificate to accept even though the operating
     /// system does not trust it.
     pub certificate_pin: Option<ContentHash>,
+}
+
+impl Account {
+    /// Whether the account holds imported mail and has no server. Such an
+    /// account is never synced and cannot be restored into.
+    pub fn is_local(&self) -> bool {
+        self.auth == AuthKind::Local
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -941,6 +954,27 @@ impl Archive {
         Ok(id)
     }
 
+    /// Adds an account for mail that comes from files instead of a server
+    /// (see the `transfer` module) and returns its id.
+    ///
+    /// It is an ordinary account with nothing to connect to: the host and the
+    /// user name are empty and the port is 0. `security` has to say something;
+    /// it says `Tls`, the one value that could not make a connection less
+    /// safe if some code did try to use it.
+    pub fn add_local_account(&mut self, name: &str, at: i64) -> Result<i64> {
+        self.add_account(
+            NewAccount {
+                name: name.to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                security: Security::Tls,
+                auth: AuthKind::Local,
+            },
+            at,
+        )
+    }
+
     fn require_account(&self, id: i64) -> Result<()> {
         let known: bool = self.db.query_row(
             "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)",
@@ -954,7 +988,8 @@ impl Archive {
         }
     }
 
-    /// Changes how an account is named and how its server is reached.
+    /// Changes how an account is named and how its server is reached. A
+    /// local account has no server, so only its name changes.
     pub fn update_account(
         &mut self,
         id: i64,
@@ -963,7 +998,13 @@ impl Archive {
         port: u16,
         security: Security,
     ) -> Result<()> {
-        self.require_account(id)?;
+        let known = self.accounts()?.into_iter().find(|known| known.id == id);
+        let known = known.ok_or(ArchiveError::UnknownAccount(id))?;
+        let (host, port, security) = if known.is_local() {
+            (known.host.as_str(), known.port, known.security)
+        } else {
+            (host, port, security)
+        };
         let mut batch = Batch::new();
         batch.push(Event::AccountChanged {
             id,
@@ -1912,6 +1953,62 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(dir.join(format!("{DB_FILE}{suffix}")));
         }
+    }
+
+    #[test]
+    fn a_local_account_has_no_server_and_survives_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_dir = dir.path().join("arhiva");
+        let mut archive = Archive::create(&archive_dir).unwrap();
+        let server = archive.add_account(new_account(), 100).unwrap();
+        let local = archive.add_local_account("Uvezeno", 200).unwrap();
+
+        let accounts = archive.accounts().unwrap();
+        assert!(!accounts[0].is_local());
+        assert!(accounts[1].is_local());
+        assert_eq!(accounts[1].auth, AuthKind::Local);
+        assert_eq!(
+            (
+                accounts[1].host.as_str(),
+                accounts[1].port,
+                accounts[1].username.as_str()
+            ),
+            ("", 0, "")
+        );
+
+        // Renaming it must not give it a server by the way.
+        archive
+            .update_account(
+                local,
+                "Stara pošta",
+                "mail.example.com",
+                143,
+                Security::Plain,
+            )
+            .unwrap();
+        archive
+            .update_account(
+                server,
+                "Ured 2",
+                "imap.example.com",
+                143,
+                Security::StartTls,
+            )
+            .unwrap();
+        let accounts = archive.accounts().unwrap();
+        assert_eq!(accounts[0].host, "imap.example.com");
+        assert_eq!(accounts[1].name, "Stara pošta");
+        assert_eq!((accounts[1].host.as_str(), accounts[1].port), ("", 0));
+        assert_eq!(accounts[1].security, Security::Tls);
+        assert!(matches!(
+            archive.update_account(99, "x", "", 0, Security::Tls),
+            Err(ArchiveError::UnknownAccount(99))
+        ));
+
+        let before = snapshot(&archive);
+        drop(archive);
+        remove_db(&archive_dir);
+        assert_eq!(snapshot(&Archive::open(&archive_dir).unwrap()), before);
     }
 
     #[test]

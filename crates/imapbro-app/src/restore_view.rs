@@ -39,7 +39,8 @@ pub struct RestoreView {
     /// The folders of each account, by account id.
     folders: HashMap<i64, Vec<FolderNode>>,
     source: i64,
-    destination: i64,
+    /// `None` while the archive has no account with a server.
+    destination: Option<i64>,
     /// The folders of the source account to restore, by stored name.
     chosen: BTreeSet<String>,
     scope: ScopeChoice,
@@ -120,6 +121,19 @@ fn default_choice(folders: &[FolderNode]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Where mail from `source` goes unless the user says otherwise: back where it
+/// came from, or, for a local account, which has no server, to the first
+/// account that has one.
+fn default_destination(accounts: &[Account], source: i64) -> Option<i64> {
+    let on_a_server = |account: &&Account| !account.is_local();
+    accounts
+        .iter()
+        .filter(on_a_server)
+        .find(|account| account.id == source)
+        .or_else(|| accounts.iter().find(on_a_server))
+        .map(|account| account.id)
+}
+
 impl RestoreView {
     /// `folder` is the stored name of a folder of `account` to start with as
     /// the only one chosen.
@@ -157,12 +171,13 @@ impl RestoreView {
             Some(only) => BTreeSet::from([only]),
             None => default_choice(folders.get(&source).map_or(&[], Vec::as_slice)),
         };
+        let destination = default_destination(&accounts, source);
         Self {
             dir,
             accounts,
             folders,
             source,
-            destination: source,
+            destination,
             chosen,
             scope: ScopeChoice::Current,
             at,
@@ -260,7 +275,7 @@ impl RestoreView {
             self.source = account;
             // Mail usually goes back where it came from; the user can still
             // pick another destination afterwards.
-            self.destination = account;
+            self.destination = default_destination(&self.accounts, account);
             self.chosen = default_choice(self.source_folders());
             // Other folders: what was typed for the old ones means nothing.
             self.mapped.clear();
@@ -268,14 +283,18 @@ impl RestoreView {
     }
 
     fn set_destination(&mut self, account: i64) {
-        if self.destination != account {
-            self.destination = account;
+        if self.destination != Some(account) {
+            self.destination = Some(account);
             // Another server may name and nest its folders differently.
             self.mapped.clear();
         }
     }
 
     fn request(&self, cx: &App) -> Result<Request, String> {
+        let destination = self.destination.ok_or(t!(
+            "The archive has no account on a mail server to restore to. Add one on the \
+             accounts screen."
+        ))?;
         let scope = match self.scope {
             ScopeChoice::Current => Scope::Current,
             ScopeChoice::Everything => Scope::Everything,
@@ -300,7 +319,7 @@ impl RestoreView {
         let into = self.into.read(cx).value().trim().to_owned();
         Ok(Request {
             source_account: self.source,
-            destination_account: self.destination,
+            destination_account: destination,
             folders,
             scope,
             into: (!into.is_empty()).then_some(into),
@@ -410,12 +429,14 @@ impl RestoreView {
             .hover(|style| style.bg(cx.theme().secondary))
     }
 
-    /// The accounts with a mark on the chosen one; `tree` adds the folders of
-    /// the source account below it.
+    /// The accounts with a mark on the chosen one. As sources (`with_folders`)
+    /// all of them are listed, the chosen one with its folders below it; as
+    /// destinations only those with a server, since nothing can be restored
+    /// into a local account.
     fn render_accounts(
         &self,
         prefix: &'static str,
-        chosen: i64,
+        chosen: Option<i64>,
         set: fn(&mut Self, i64),
         with_folders: bool,
         cx: &mut Context<Self>,
@@ -429,8 +450,11 @@ impl RestoreView {
             .border_color(cx.theme().border)
             .rounded_md();
         for account in &self.accounts {
+            if !with_folders && account.is_local() {
+                continue;
+            }
             let id = account.id;
-            let is_chosen = id == chosen;
+            let is_chosen = Some(id) == chosen;
             let mark = if is_chosen {
                 gpui_kit::assets::IconName::CircleDot
             } else {
@@ -681,20 +705,27 @@ impl Render for RestoreView {
             .child(section(t!("What is restored")))
             .child(div().max_w(px(620.)).child(self.render_accounts(
                 "source",
-                self.source,
+                Some(self.source),
                 Self::set_source,
                 true,
                 cx,
             )))
             .child(self.render_folder_tools(cx))
             .child(section(t!("To account")))
-            .child(div().max_w(px(620.)).child(self.render_accounts(
-                "destination",
-                self.destination,
-                Self::set_destination,
-                false,
-                cx,
-            )))
+            .child(if self.accounts.iter().any(|account| !account.is_local()) {
+                div().max_w(px(620.)).child(self.render_accounts(
+                    "destination",
+                    self.destination,
+                    Self::set_destination,
+                    false,
+                    cx,
+                ))
+            } else {
+                div().text_sm().text_color(cx.theme().red).child(t!(
+                    "The archive has no account on a mail server to restore to. Add one on the \
+                     accounts screen."
+                ))
+            })
             .child(div().text_sm().text_color(muted).child(t!(
                 "Messages already at the destination are skipped, so a restore can be repeated."
             )))
@@ -808,7 +839,34 @@ impl Render for RestoreView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring in GPUI's own `test` attribute.
-    use super::{default_choice, parse_local_time, typed_destination};
+    use imapbro_core::archive::{Account, AuthKind, Security};
+
+    use super::{default_choice, default_destination, parse_local_time, typed_destination};
+
+    #[test]
+    fn mail_is_never_sent_back_to_a_local_account() {
+        let account = |id, auth| Account {
+            id,
+            name: format!("account {id}"),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            security: Security::Tls,
+            auth,
+            created_at: 0,
+            certificate_pin: None,
+        };
+        let accounts = [
+            account(1, AuthKind::Local),
+            account(2, AuthKind::Password),
+            account(3, AuthKind::Password),
+        ];
+        // Mail goes back where it came from, if that is a server.
+        assert_eq!(default_destination(&accounts, 3), Some(3));
+        assert_eq!(default_destination(&accounts, 1), Some(2));
+        assert_eq!(default_destination(&accounts[..1], 1), None);
+        assert_eq!(default_destination(&[], 0), None);
+    }
     use crate::folders::{FolderInfo, arrange};
     use chrono::{Local, TimeZone};
 

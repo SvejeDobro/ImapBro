@@ -44,6 +44,7 @@
   "Images from the internet were not loaded ({count}), to protect your privacy.": "Slike s interneta nisu učitane ({count}), radi zaštite privatnosti.",
   "Images from the internet were requested for this message.": "Slike s interneta su zatražene za ovu poruku.",
   "Images loaded: {count} of {wanted}.": "Preuzeto slika: {count} od {wanted}.",
+  "Import / export…": "Uvoz / izvoz…",
   "January": "Siječanj",
   "July": "Srpanj",
   "June": "Lipanj",

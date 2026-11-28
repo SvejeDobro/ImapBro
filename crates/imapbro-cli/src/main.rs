@@ -10,6 +10,7 @@ use imapbro_core::pack::{PackStore, TailAction};
 use imapbro_core::restore;
 use imapbro_core::search::Query;
 use imapbro_core::sync::{self, SyncOptions, Update};
+use imapbro_core::transfer::{self, ExportScope, ImportProgress, ImportReport, ImportStage};
 use imapbro_core::{Archive, PACKS_DIR, credentials, message};
 
 /// Environment variable that supplies the account password, for scripts.
@@ -154,6 +155,45 @@ enum Command {
         dry_run: bool,
         #[command(flatten)]
         connection: ConnectionOptions,
+    },
+    /// Bring mail files into the archive
+    ///
+    /// Takes a directory of .eml files, whose sub-directories become folders,
+    /// or one mbox file. The mail goes into a local account, one without a
+    /// server. Importing the same files again adds nothing.
+    Import {
+        /// Archive directory
+        archive: PathBuf,
+        /// Directory of .eml files, or an mbox file
+        path: PathBuf,
+        /// Name of the local account to import into; created if there is none
+        #[arg(long, value_name = "NAME", default_value = "Imported")]
+        account: String,
+        /// Folder for the messages of an mbox file; the file's name if not given
+        #[arg(long, value_name = "NAME")]
+        folder: Option<String>,
+    },
+    /// Write archived mail out as .eml files, or as mbox files
+    ///
+    /// Each account gets a directory and each folder one below it (or, with
+    /// --mbox, a file). Everything archived is written, including mail that
+    /// has since been deleted on the server. Existing files are never
+    /// overwritten.
+    Export {
+        /// Archive directory
+        archive: PathBuf,
+        /// Directory to write into; created if it does not exist
+        dir: PathBuf,
+        /// Only this account
+        #[arg(long, value_name = "ID")]
+        account: Option<i64>,
+        /// Only this folder: its name together with --account, or its id as
+        /// shown by `info`
+        #[arg(long, value_name = "NAME|ID")]
+        folder: Option<String>,
+        /// Write one mbox file per folder instead of one .eml file per message
+        #[arg(long)]
+        mbox: bool,
     },
     /// Read every stored record and check it against its hash
     Verify {
@@ -364,6 +404,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             message,
             eml,
         } => show(&archive, &message, eml.as_deref()),
+        Command::Import {
+            archive,
+            path,
+            account,
+            folder,
+        } => import(&archive, &path, &account, folder.as_deref()),
+        Command::Export {
+            archive,
+            dir,
+            account,
+            folder,
+            mbox,
+        } => export(&archive, &dir, account, folder.as_deref(), mbox),
         Command::Verify { archive } => verify(&archive),
         Command::Compact { archive } => compact(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
@@ -399,18 +452,42 @@ fn info(dir: &Path) -> Result<ExitCode> {
     );
     for account in archive.accounts()? {
         println!(
-            "account {}: {} ({}@{}:{})",
-            account.id, account.name, account.username, account.host, account.port
+            "account {}: {} ({})",
+            account.id,
+            account.name,
+            mailbox(&account)
         );
         for folder in archive.folders(account.id)? {
             println!(
-                "  [{}] {}",
+                "  [{}] {}  (folder {})",
                 folder_mark(folder.selected, folder.decided),
-                imap::display_name(&folder.path)
+                imap::display_name(&folder.path),
+                folder.id
             );
         }
     }
     Ok(exit_code(clean))
+}
+
+/// Where an account's mail comes from, for listings.
+fn mailbox(account: &Account) -> String {
+    if account.is_local() {
+        "imported mail, no server".to_owned()
+    } else {
+        format!("{}@{}:{}", account.username, account.host, account.port)
+    }
+}
+
+/// Refuses, in the user's terms, what only an account with a server can do.
+fn require_server(account: &Account) -> Result<()> {
+    if account.is_local() {
+        bail!(
+            "account {} ({}) holds imported mail and has no server",
+            account.id,
+            account.name
+        );
+    }
+    Ok(())
 }
 
 async fn account_add(
@@ -491,6 +568,7 @@ async fn account_trust(dir: &Path, account_id: i64, forget: bool) -> Result<Exit
         );
         return Ok(ExitCode::SUCCESS);
     }
+    require_server(&account)?;
     let fingerprint = imap::probe_certificate(&Server::for_account(&account))
         .await
         .context("cannot read the server's certificate")?;
@@ -597,10 +675,14 @@ fn select(
 async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
     let mut archive = open(dir)?;
     let clean = report_recovery(&archive);
-    if !archive
-        .accounts()?
+    let accounts = archive.accounts()?;
+    if let Some(account) = accounts.iter().find(|account| Some(account.id) == only) {
+        require_server(account)?;
+    }
+    // Local accounts are passed over; with nothing else there, say so.
+    if !accounts
         .iter()
-        .any(|account| only.is_none_or(|id| account.id == id))
+        .any(|account| !account.is_local() && only.is_none_or(|id| account.id == id))
     {
         bail!("there is no account to sync");
     }
@@ -818,6 +900,7 @@ async fn restore_mail(
     };
     let source = find(request.source_account)?;
     let destination = find(request.destination_account)?;
+    restore::check_destination(&archive, destination.id)?;
     let mut connection = connect(destination, certificates).await?;
 
     let plan = restore::plan(&archive, &mut connection, &request).await?;
@@ -897,6 +980,7 @@ async fn restore_mail(
 }
 
 async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Connection> {
+    require_server(account)?;
     let password = match std::env::var(PASSWORD_VARIABLE) {
         Ok(password) => password,
         Err(_) => credentials::load_password(&account.host, account.port, &account.username)?
@@ -914,6 +998,140 @@ async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Co
     Connection::connect(&server, &account.username, &password)
         .await
         .with_context(|| format!("cannot log in to {}", account.host))
+}
+
+fn import(dir: &Path, path: &Path, account_name: &str, folder: Option<&str>) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let clean = report_recovery(&archive);
+    let about =
+        std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if about.is_dir() && folder.is_some() {
+        bail!(
+            "--folder is for an mbox file; a directory's folders are named after its sub-directories"
+        );
+    }
+
+    let accounts = archive.accounts()?;
+    let account = match accounts.iter().find(|account| account.name == account_name) {
+        Some(account) if account.is_local() => account.id,
+        Some(account) => bail!(
+            "account {} ({}) is an IMAP account; name a local account to import into",
+            account.id,
+            account.name
+        ),
+        None => {
+            let id = archive.add_local_account(account_name, now())?;
+            println!("Added local account {id}: {account_name}");
+            id
+        }
+    };
+
+    let is_mbox = !about.is_dir();
+    let mut progress = |progress: ImportProgress| match progress.stage {
+        ImportStage::Reading if is_mbox => {
+            eprintln!("  read {} of {} bytes", progress.done, progress.total);
+        }
+        ImportStage::Reading => eprintln!("  read {}/{} files", progress.done, progress.total),
+        ImportStage::Indexing => eprintln!("  indexing: {}/{}", progress.done, progress.total),
+    };
+    let report = if is_mbox {
+        let folder = match folder {
+            Some(name) => name.to_owned(),
+            None => path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .with_context(|| format!("{} has no name; give --folder", path.display()))?,
+        };
+        transfer::import_mbox(&mut archive, account, path, &folder, &mut progress)?
+    } else {
+        transfer::import_eml_dir(&mut archive, account, path, &mut progress)?
+    };
+    print_import(&report);
+    Ok(exit_code(clean && report.failed_count == 0))
+}
+
+fn print_import(report: &ImportReport) {
+    println!(
+        "Imported {} messages into {} folders; {} were already there, {} had been deleted from the archive.",
+        report.imported, report.folders, report.already_there, report.skipped_deleted
+    );
+    for (path, reason) in &report.failed {
+        eprintln!("  not imported: {}: {reason}", path.display());
+    }
+    let unlisted = report.failed_count - report.failed.len() as u64;
+    if unlisted > 0 {
+        eprintln!("  ... and {unlisted} more");
+    }
+    if report.failed_count > 0 {
+        eprintln!("{} could not be imported.", report.failed_count);
+    }
+}
+
+fn export(
+    dir: &Path,
+    destination: &Path,
+    account: Option<i64>,
+    folder: Option<&str>,
+    mbox: bool,
+) -> Result<ExitCode> {
+    let archive = open(dir)?;
+    let clean = report_recovery(&archive);
+    let scope = match (account, folder) {
+        (None, None) => ExportScope::All,
+        (Some(account), None) => ExportScope::Account(account),
+        (account, Some(folder)) => ExportScope::Folder(find_folder(&archive, account, folder)?),
+    };
+    let mut progress = |progress: transfer::ExportProgress| {
+        eprintln!("  {}/{}", progress.done, progress.total);
+    };
+    let report = if mbox {
+        transfer::export_mbox(&archive, &scope, destination, &mut progress)?
+    } else {
+        transfer::export_eml(&archive, &scope, destination, &mut progress)?
+    };
+    println!(
+        "Exported {} messages to {} files in {}",
+        report.exported,
+        report.files,
+        destination.display()
+    );
+    for (hash, reason) in &report.failed {
+        eprintln!("  not exported: message {hash}: {reason}");
+    }
+    let unlisted = report.failed_count - report.failed.len() as u64;
+    if unlisted > 0 {
+        eprintln!("  ... and {unlisted} more");
+    }
+    Ok(exit_code(clean && report.failed_count == 0))
+}
+
+/// The id of the folder `--folder` means: a name within the account, or else
+/// a folder id.
+fn find_folder(archive: &Archive, account: Option<i64>, wanted: &str) -> Result<i64> {
+    let mut folders = Vec::new();
+    for known in archive.accounts()? {
+        if account.is_none_or(|id| id == known.id) {
+            folders.extend(archive.folders(known.id)?);
+        }
+    }
+    let by_name = account.and_then(|_| {
+        folders
+            .iter()
+            .find(|folder| folder.path == wanted || imap::display_name(&folder.path) == wanted)
+    });
+    let by_id = || {
+        let id: i64 = wanted.parse().ok()?;
+        folders.iter().find(|folder| folder.id == id)
+    };
+    match (by_name.or_else(by_id), account) {
+        (Some(folder), _) => Ok(folder.id),
+        (None, Some(account)) => bail!("account {account} has no folder named {wanted:?}"),
+        (None, None) => {
+            bail!(
+                "the archive has no folder with the id {wanted:?}; give --account to name a folder"
+            )
+        }
+    }
 }
 
 fn verify(dir: &Path) -> Result<ExitCode> {

@@ -23,6 +23,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
+cargo run -p imapbro-cli -- import <archive-dir> <eml-dir|mbox-file> [--account NAME] [--folder NAME]
+cargo run -p imapbro-cli -- export <archive-dir> <dir> [--account ID] [--folder NAME|ID] [--mbox]
 ```
 
 Tests that need an IMAP server or the system credential store are `#[ignore]`d:
@@ -245,6 +247,32 @@ backslash escapes inside a heredoc do not survive.
   messages, are archived again if a sync meets them again.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
+- A local account (`AuthKind::Local`, `Archive::add_local_account`,
+  `Account::is_local`) holds imported mail and has no server: host and user
+  name are empty and nothing is in the keyring. It is an account like any
+  other for browsing, search, export and removal. Sync passes it by, and it
+  can be the source of a restore but never its destination
+  (`restore::check_destination`). Code that reaches for an account's host,
+  user name or password asks `is_local` first; in the app it has no sync
+  button, no "Edit…", no folder ticks, and the restore screen does not list
+  it under "To account".
+- Mail files go in and out through `core::transfer`. Import reads a directory
+  of `.eml` files (each sub-directory becomes a folder) or one mbox file, into
+  a local account; its folders are archived and decided from the start.
+  Import is idempotent: a message its folder already has is skipped, and one
+  the user deleted from the archive stays deleted. Export writes what the
+  archive holds, mail since deleted on the server included: one `.eml` per
+  message under `<account>/<folder>/`, or one mbox (mboxrd) per folder, and
+  never overwrites a file. The bytes of an mbox are kept verbatim, line
+  endings too, so what `export_mbox` wrote comes back with the same hashes;
+  mbox carries no flags and no received date.
+- The app's "Import / export" screen (`transfer_view.rs`, jobs
+  `spawn_import` / `spawn_export`) is an overlay like the others. An import
+  goes into the archive's local account, found by name without regard to case
+  and made if there is none; the name of an account with a server is refused.
+  An export covers everything, the account or folder selected in the folder
+  column, or the messages marked in the list, whichever the user picks. The
+  import takes the writer for as long as it runs; the export only reads.
 
 ## Text and languages
 

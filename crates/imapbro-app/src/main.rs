@@ -14,6 +14,7 @@ mod page;
 mod restore_view;
 mod settings;
 mod theme;
+mod transfer_view;
 mod welcome;
 
 use std::cell::RefCell;
@@ -42,6 +43,7 @@ use gpui_kit::*;
 use imapbro_core::archive::{Account, ArchiveError};
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
+use imapbro_core::transfer::ExportScope;
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
 use crate::account_view::{AccountsEvent, AccountsView};
@@ -51,6 +53,7 @@ use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
+use crate::transfer_view::{Selection, TransferEvent, TransferView};
 use crate::welcome::{Welcome, WelcomeEvent};
 
 /// Messages fetched from the archive per page of the list.
@@ -95,7 +98,10 @@ fn readable_size(bytes: u64) -> String {
 
 /// An account as it is named everywhere: its name and the mailbox it is for.
 fn account_label(account: &Account) -> String {
-    if account.name.eq_ignore_ascii_case(&account.username) {
+    if account.is_local() {
+        // Imported mail: there is no mailbox to name.
+        account.name.clone()
+    } else if account.name.eq_ignore_ascii_case(&account.username) {
         account.username.clone()
     } else {
         format!("{} · {}", account.name, account.username)
@@ -890,6 +896,9 @@ struct MainView {
     /// The archive screen, while it is open over the window.
     archive_view: Option<Entity<ArchiveView>>,
     _archive_subscription: Option<Subscription>,
+    /// The import and export screen, while it is open over the window.
+    transfer: Option<Entity<TransferView>>,
+    _transfer_subscription: Option<Subscription>,
     /// Folders on the server waiting for the user's yes or no.
     pending: Vec<PendingFolder>,
     /// Whether a job is changing the archive right now.
@@ -992,6 +1001,8 @@ impl MainView {
             _account_subscription: None,
             archive_view: None,
             _archive_subscription: None,
+            transfer: None,
+            _transfer_subscription: None,
             pending,
             working: false,
             job_status: None,
@@ -1052,6 +1063,7 @@ impl MainView {
             || self.restore.is_some()
             || self.account_form.is_some()
             || self.archive_view.is_some()
+            || self.transfer.is_some()
             || self.confirm_delete.is_some();
         if busy {
             return;
@@ -1087,6 +1099,8 @@ impl MainView {
             .accounts()
             .unwrap_or_default()
             .iter()
+            // A local account has no server; the sync passes it by.
+            .filter(|account| !account.is_local())
             .filter(|account| only.is_none_or(|only| only == account.id))
             .map(|account| SyncRow {
                 account: account.id,
@@ -1402,6 +1416,66 @@ impl MainView {
             },
         ));
         self.archive_view = Some(view);
+        cx.notify();
+    }
+
+    /// Opens the import and export screen. An export can be narrowed to what
+    /// is selected in the folder column or marked in the list.
+    fn open_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working || self.transfer.is_some() {
+            return;
+        }
+        let scope = match (self.place.account, self.place.folder) {
+            (_, Some(folder)) => Some(ExportScope::Folder(folder)),
+            (Some(account), None) => Some(ExportScope::Account(account)),
+            (None, None) => None,
+        };
+        let marked = {
+            let messages = self.list.read(cx).delegate();
+            messages
+                .marked
+                .iter()
+                .filter_map(|row| messages.rows.get(*row))
+                .map(|hit| hit.hash)
+                .collect()
+        };
+        let local_account = {
+            let accounts = self.archive.borrow().accounts().unwrap_or_default();
+            accounts
+                .into_iter()
+                .find(Account::is_local)
+                .map(|account| account.name)
+        };
+        let selection = Selection {
+            place: scope.map(|scope| (scope, self.place_name())),
+            marked,
+            local_account,
+        };
+        let dir = self.dir.clone();
+        let view = cx.new(|cx| TransferView::new(dir, selection, window, cx));
+        self._transfer_subscription =
+            Some(cx.subscribe(&view, |this, _, event: &TransferEvent, cx| {
+                match event {
+                    TransferEvent::Closed => {
+                        this.transfer = None;
+                        this._transfer_subscription = None;
+                    }
+                    TransferEvent::Imported(account) => {
+                        // Show the imported mail's folders straight away.
+                        if let Some(account) = account
+                            && this.expanded.insert(*account)
+                        {
+                            let mut settings = Settings::load();
+                            settings.archive(&this.dir).expanded_accounts = this.expanded.clone();
+                            settings.save();
+                        }
+                        this.reload_folders(cx);
+                        this.refresh_list(cx);
+                    }
+                }
+                cx.notify();
+            }));
+        self.transfer = Some(view);
         cx.notify();
     }
 
@@ -1936,6 +2010,7 @@ impl MainView {
             && self.restore.is_none()
             && self.account_form.is_none()
             && self.archive_view.is_none()
+            && self.transfer.is_none()
             && self.confirm_delete.is_none()
             && !self.page_covered
             && self.preview.as_ref().is_some_and(|preview| {
@@ -2791,6 +2866,8 @@ struct TreeRow {
     messages: Option<u64>,
     /// For an account's row: its id and whether its folders are shown.
     account: Option<(i64, bool)>,
+    /// For an account's row: whether it has a server to sync with.
+    syncs: bool,
     /// For an account's row: the address its mark is coloured by.
     address: Option<SharedString>,
 }
@@ -2850,6 +2927,7 @@ fn tree_items(
             depth: 0,
             messages: None,
             account: None,
+            syncs: false,
             address: None,
         },
     );
@@ -2867,7 +2945,13 @@ fn tree_items(
                 depth: 0,
                 messages: None,
                 account: Some((account.id, open)),
-                address: Some(account.username.clone().into()),
+                syncs: !account.is_local(),
+                // A local account has no address; its name colours its mark.
+                address: Some(if account.is_local() {
+                    account.name.clone().into()
+                } else {
+                    account.username.clone().into()
+                }),
             },
         );
         if !open {
@@ -2891,6 +2975,7 @@ fn tree_items(
                     depth: node.depth + 1,
                     messages: node.id.map(|_| node.messages),
                     account: None,
+                    syncs: false,
                     address: None,
                 },
             );
@@ -2971,7 +3056,7 @@ impl Render for MainView {
                 })
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
-            if let Some((account, _)) = row.and_then(|row| row.account) {
+            if let Some((account, _)) = row.filter(|row| row.syncs).and_then(|row| row.account) {
                 let syncer = view.clone();
                 line = line.child(
                     Button::new(SharedString::from(format!("sync-account-{account}")))
@@ -3193,6 +3278,16 @@ impl Render for MainView {
                                     })),
                             )
                             .child(
+                                Button::new("transfer")
+                                    .outline()
+                                    .icon(Icon::new(assets::IconName::ArrowLeftRight))
+                                    .label(t!("Import / export…"))
+                                    .disabled(self.working || self.restore.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_transfer(window, cx)
+                                    })),
+                            )
+                            .child(
                                 Button::new("accounts")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::Users))
@@ -3258,6 +3353,7 @@ impl Render for MainView {
             .children(self.restore.clone())
             .children(self.account_form.clone())
             .children(self.archive_view.clone())
+            .children(self.transfer.clone())
     }
 }
 

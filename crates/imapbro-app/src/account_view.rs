@@ -333,6 +333,10 @@ impl AccountsView {
         else {
             return;
         };
+        // A local account has no server, address or password to change.
+        if account.is_local() {
+            return;
+        }
         let fill = |field: &Entity<InputState>,
                     value: String,
                     window: &mut Window,
@@ -784,8 +788,9 @@ impl AccountsView {
         cx.notify();
     }
 
-    /// The folders with a tick box each, scrolling in what room there is.
-    fn render_folders(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The folders, scrolling in what room there is, with a tick box each if
+    /// `ticks` is set.
+    fn render_folders(&self, ticks: bool, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
         let rows = self.nodes.iter().enumerate().map(|(index, node)| {
@@ -797,6 +802,9 @@ impl AccountsView {
                 .pl(px(8. + 18. * node.depth as f32))
                 .pr_3();
             row = match node.id {
+                // The folders of a local account are only listed: there is
+                // no sync for a tick to switch on or off.
+                _ if !ticks => row,
                 Some(id) => row.child(
                     Checkbox::new(SharedString::from(format!("tick-{index}")))
                         .checked(self.ticked.contains(&id))
@@ -851,7 +859,11 @@ impl AccountsView {
                     .p_3()
                     .text_sm()
                     .text_color(muted)
-                    .child(t!("The server has no folders."))
+                    .child(if ticks {
+                        t!("The server has no folders.")
+                    } else {
+                        t!("Nothing has been imported into this account yet.")
+                    })
                     .into_any_element()
             } else {
                 list.overflow_y_scrollbar().into_any_element()
@@ -954,7 +966,63 @@ impl AccountsView {
         )
     }
 
+    /// A local account: what it is, removing it, and the folders it holds.
+    /// There is no server, so nothing to edit, refresh or choose for syncing.
+    fn render_local_account(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let id = account.id;
+        let folders = self.nodes.iter().filter(|node| node.id.is_some()).count();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(account.name.clone()),
+                    )
+                    .child(
+                        Button::new("account-remove")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(IconName::Trash))
+                            .label(t!("Remove…"))
+                            .disabled(self.busy.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t!("Local account for imported mail; it is never synced.")),
+            )
+            .children(self.render_removal(account, cx))
+            .child(div().h(px(4.)))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("Folders ({total})", total = folders)),
+            )
+            .child(self.render_folders(false, cx))
+            .child(self.render_state(cx))
+            .into_any_element()
+    }
+
     fn render_account(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
+        if account.is_local() {
+            return self.render_local_account(account, cx);
+        }
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
         let id = account.id;
@@ -1014,7 +1082,7 @@ impl AccountsView {
             .children(self.render_removal(account, cx))
             .child(div().h(px(4.)))
             .child(self.render_folders_title(true, cx))
-            .child(self.render_folders(cx))
+            .child(self.render_folders(true, cx))
             .child(div().text_xs().text_color(muted).child(t!(
                 "A folder without a tick is no longer downloaded; messages already archived from \
                  it stay in the archive."
@@ -1062,7 +1130,7 @@ impl AccountsView {
             )))
             .child(div().h(px(4.)))
             .child(self.render_folders_title(false, cx))
-            .child(self.render_folders(cx))
+            .child(self.render_folders(true, cx))
             .child(
                 div()
                     .flex()
@@ -1287,7 +1355,15 @@ impl Render for AccountsView {
                         .child(account.name.clone()),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.select_account(id, cx)));
-            if account.username != account.name {
+            if account.is_local() {
+                row = row.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("Imported mail")),
+                );
+            } else if account.username != account.name {
                 row = row.child(
                     div()
                         .truncate()

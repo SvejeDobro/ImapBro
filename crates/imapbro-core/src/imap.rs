@@ -46,6 +46,8 @@ pub enum ImapError {
     Timeout { host: String, port: u16 },
     #[error("{0:?} is not a valid server name")]
     InvalidHostName(String),
+    #[error("the account holds imported mail and has no server to connect to")]
+    NoServer,
     #[error("cannot establish a secure connection")]
     Tls(#[source] io::Error),
     #[error("cannot set up TLS")]
@@ -97,7 +99,9 @@ pub struct Server {
 
 impl Server {
     /// The connection settings of an archived account, trusting the
-    /// certificate pinned for it, if any.
+    /// certificate pinned for it, if any. A local account has no server; what
+    /// this returns for one has an empty host, which nothing connects to
+    /// ([`ImapError::NoServer`]).
     pub fn for_account(account: &Account) -> Self {
         Self {
             host: account.host.clone(),
@@ -563,6 +567,11 @@ where
 
 /// Connects and gets as far as an IMAP client that is ready to log in.
 async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<BoxedStream>> {
+    // A local account (`Account::is_local`). Asking the resolver about an
+    // empty name would only produce an error nobody can make sense of.
+    if server.host.is_empty() {
+        return Err(ImapError::NoServer);
+    }
     let tcp = TcpStream::connect((server.host.as_str(), server.port))
         .await
         .map_err(|source| ImapError::Connect {

@@ -28,6 +28,22 @@ pub enum RestoreError {
     Archive(#[from] ArchiveError),
     #[error("the source account has no folder named {0:?}")]
     UnknownFolder(String),
+    #[error("{0} holds imported mail and has no server to restore to")]
+    LocalDestination(String),
+}
+
+/// Refuses an account that mail cannot be restored into: a local account can
+/// be the source of a restore, never its destination. [`plan`] checks this
+/// itself; a front end calls it to say so before it tries to connect.
+pub fn check_destination(archive: &Archive, account_id: i64) -> Result<(), RestoreError> {
+    let accounts = archive.accounts()?;
+    match accounts.iter().find(|account| account.id == account_id) {
+        Some(account) if account.is_local() => {
+            Err(RestoreError::LocalDestination(account.name.clone()))
+        }
+        Some(_) => Ok(()),
+        None => Err(ArchiveError::UnknownAccount(account_id).into()),
+    }
 }
 
 /// What to restore and where.
@@ -221,6 +237,7 @@ pub async fn plan(
     connection: &mut Connection,
     request: &Request,
 ) -> Result<Plan, RestoreError> {
+    check_destination(archive, request.destination_account)?;
     let sources = archive.folders(request.source_account)?;
     for wanted in &request.folders {
         let known = sources
@@ -539,6 +556,38 @@ mod tests {
             into: None,
             mappings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_local_account_can_be_restored_from_but_not_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = Archive::create(dir.path().join("arhiva")).unwrap();
+        let server = archive
+            .add_account(
+                crate::archive::NewAccount {
+                    name: "Ured".into(),
+                    host: "mail.example.com".into(),
+                    port: 993,
+                    username: "ured@example.com".into(),
+                    security: crate::archive::Security::Tls,
+                    auth: crate::archive::AuthKind::Password,
+                },
+                100,
+            )
+            .unwrap();
+        let local = archive.add_local_account("Uvezeno", 100).unwrap();
+
+        assert!(check_destination(&archive, server).is_ok());
+        let refused = check_destination(&archive, local).unwrap_err();
+        assert!(matches!(&refused, RestoreError::LocalDestination(name) if name == "Uvezeno"));
+        assert_eq!(
+            refused.to_string(),
+            "Uvezeno holds imported mail and has no server to restore to"
+        );
+        assert!(matches!(
+            check_destination(&archive, 99),
+            Err(RestoreError::Archive(ArchiveError::UnknownAccount(99)))
+        ));
     }
 
     #[test]
