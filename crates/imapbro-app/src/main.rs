@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod folders;
+mod images;
 mod jobs;
 mod restore_view;
 
@@ -196,7 +197,57 @@ struct Preview {
     /// How many images the HTML wants from the internet. They are not loaded:
     /// fetching them tells the sender that and when the message was opened.
     remote_images: usize,
-    show_html: bool,
+    /// Whether the user asked for this message's internet images.
+    remote_allowed: bool,
+    /// The internet images fetched since, by the address the message gives.
+    remote: Arc<HashMap<String, Arc<Image>>>,
+    view: BodyView,
+    /// The header block as it was written.
+    headers: SharedString,
+    /// The whole message as text; read when first asked for.
+    source: Option<SharedString>,
+    /// When the archive first got the message.
+    archived: String,
+    /// The folders the message is or was in.
+    places: Vec<String>,
+}
+
+/// What the lower part of the preview shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyView {
+    /// The message as its sender laid it out.
+    Original,
+    Text,
+    Headers,
+    Source,
+}
+
+/// Most characters of a message's source shown.
+const SOURCE_CHARS: usize = 300_000;
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let mut group = [0u8; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for digit in 0..4 {
+            if digit <= chunk.len() {
+                out.push(ALPHABET[((bits >> (18 - 6 * digit)) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// An image source that shows nothing, for images that are not to be loaded.
@@ -219,15 +270,7 @@ fn image_format(content_type: &str) -> Option<ImageFormat> {
 
 /// Counts the images an HTML body would fetch over the network.
 fn count_remote_images(html: &str) -> usize {
-    let lower = html.to_ascii_lowercase();
-    lower
-        .match_indices("<img")
-        .filter(|(start, _)| {
-            let tag = &lower[*start..];
-            let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-            tag.contains("http://") || tag.contains("https://")
-        })
-        .count()
+    images::remote_image_urls(html).len()
 }
 
 /// Environment variable that keeps the app from launching other programs,
@@ -796,6 +839,29 @@ impl MainView {
                     .collect();
                 let remote_images = original.html.as_deref().map_or(0, count_remote_images);
                 let sizes = original.attachment_sizes;
+                let places = self
+                    .archive
+                    .borrow()
+                    .message_places(&hit.hash)
+                    .unwrap_or_default();
+                let archived = local_time(places.iter().map(|place| place.first_seen_at).min());
+                let places = places
+                    .iter()
+                    .map(|place| {
+                        let folder = format!(
+                            "{} / {}",
+                            place.account_name,
+                            imap::display_name(&place.folder_path)
+                        );
+                        match place.gone_at {
+                            Some(gone) => format!(
+                                "{folder} (obrisano na poslužitelju, uočeno {})",
+                                local_time(Some(gone))
+                            ),
+                            None => folder,
+                        }
+                    })
+                    .collect();
                 Some(Preview {
                     hash: Some(hit.hash),
                     from: people(&parsed.from),
@@ -810,7 +876,17 @@ impl MainView {
                         .map(|(index, name)| (name, sizes.get(index).copied().unwrap_or(0)))
                         .collect(),
                     text: text.into(),
-                    show_html: original.html.is_some(),
+                    view: if original.html.is_some() {
+                        BodyView::Original
+                    } else {
+                        BodyView::Text
+                    },
+                    remote_allowed: false,
+                    remote: Arc::default(),
+                    headers: message::headers(&raw).into(),
+                    source: None,
+                    archived,
+                    places,
                     html: original.html.map(SharedString::from),
                     images: Arc::new(images),
                     remote_images,
@@ -828,9 +904,205 @@ impl MainView {
                 html: None,
                 images: Arc::default(),
                 remote_images: 0,
-                show_html: false,
+                remote_allowed: false,
+                remote: Arc::default(),
+                view: BodyView::Text,
+                headers: SharedString::default(),
+                source: None,
+                archived: String::new(),
+                places: Vec::new(),
             }),
         };
+        cx.notify();
+    }
+
+    /// Fetches the shown message's internet pictures, because the user asked.
+    fn fetch_remote_images(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let (Some(hash), Some(html)) = (preview.hash, preview.html.clone()) else {
+            return;
+        };
+        preview.remote_allowed = true;
+        let urls = images::remote_image_urls(&html);
+        let wanted = urls.len();
+        self.job_problems.clear();
+        self.job_status = Some("Preuzimam slike…".into());
+        let fetching = cx.background_spawn(async move { images::fetch(urls) });
+        cx.spawn(async move |this, cx| {
+            let fetched = fetching.await;
+            this.update(cx, |this, cx| {
+                let count = fetched.len();
+                // The user may have moved on to another message meanwhile.
+                if let Some(preview) = this
+                    .preview
+                    .as_mut()
+                    .filter(|preview| preview.hash == Some(hash))
+                {
+                    preview.remote = Arc::new(
+                        fetched
+                            .into_iter()
+                            .map(|image| {
+                                let picture = Image::from_bytes(image.format, image.data);
+                                (image.url, Arc::new(picture))
+                            })
+                            .collect(),
+                    );
+                    this.job_status = Some(format!("Preuzeto slika: {count} od {wanted}.").into());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Switches what the lower part of the preview shows.
+    fn show_body(&mut self, view: BodyView, cx: &mut Context<Self>) {
+        let source = match (&self.preview, view) {
+            (Some(preview), BodyView::Source) if preview.source.is_none() => preview
+                .hash
+                .and_then(|hash| self.archive.borrow().read_message(&hash).ok())
+                .map(|raw| {
+                    let whole = String::from_utf8_lossy(&raw);
+                    let mut shown: String = whole.chars().take(SOURCE_CHARS).collect();
+                    if shown.len() < whole.len() {
+                        shown.push_str("\n\n[…]");
+                    }
+                    SharedString::from(shown)
+                }),
+            _ => None,
+        };
+        if let Some(preview) = &mut self.preview {
+            if source.is_some() {
+                preview.source = source;
+            }
+            preview.view = view;
+        }
+        cx.notify();
+    }
+
+    /// Saves the shown message as an .eml file, byte for byte as archived.
+    fn save_message(&mut self, cx: &mut Context<Self>) {
+        let Some((hash, subject)) = self
+            .preview
+            .as_ref()
+            .and_then(|preview| Some((preview.hash?, preview.subject.clone())))
+        else {
+            return;
+        };
+        let Ok(raw) = self.archive.borrow().read_message(&hash) else {
+            self.job_status = Some("Poruku nije moguće pročitati iz arhive.".into());
+            cx.notify();
+            return;
+        };
+        let stem = if subject.trim().is_empty() {
+            "poruka".to_owned()
+        } else {
+            safe_file_name(&subject).chars().take(80).collect()
+        };
+        let name = format!("{stem}.eml");
+        if let Some(dir) = std::env::var_os(SAVE_DIR_VARIABLE) {
+            self.write_file(
+                &PathBuf::from(dir).join(&name),
+                &raw,
+                "Poruka spremljena",
+                cx,
+            );
+            return;
+        }
+        let chosen = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = chosen.await {
+                this.update(cx, |this, cx| {
+                    this.write_file(&path, &raw, "Poruka spremljena", cx);
+                    cx.reveal_path(&path);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the shown message in the web browser, cleaned of everything that
+    /// could run or load something, so that it can be printed from there.
+    fn print_message(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let Some(hash) = preview.hash else {
+            return;
+        };
+        let Ok(raw) = self.archive.borrow().read_message(&hash) else {
+            return;
+        };
+        let original = message::original(&raw);
+        let body = match &original.html {
+            Some(html) => {
+                let mut safe = message::safe_html(html, preview.remote_allowed);
+                // The message's own images travel inside the page.
+                for image in &original.inline_images {
+                    safe = safe.replace(
+                        &format!("cid:{}", image.content_id),
+                        &format!("data:{};base64,{}", image.content_type, base64(&image.data)),
+                    );
+                }
+                safe
+            }
+            None => format!(
+                "<pre style=\"white-space: pre-wrap; font-family: inherit\">{}</pre>",
+                escape_html(&preview.text)
+            ),
+        };
+        let mut lines = vec![
+            ("Od", preview.from.clone()),
+            ("Za", preview.to.clone()),
+            ("Kopija", preview.cc.clone()),
+            ("Datum", preview.date.clone()),
+        ];
+        let files: Vec<&str> = preview
+            .attachments
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        lines.push(("Privici", files.join(", ")));
+        let rows: String = lines
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(label, value)| {
+                format!("<tr><td>{label}:</td><td>{}</td></tr>", escape_html(value))
+            })
+            .collect();
+        let images = if preview.remote_allowed {
+            "data: http: https:"
+        } else {
+            "data:"
+        };
+        let page = format!(
+            "<!doctype html><html lang=\"hr\"><head><meta charset=\"utf-8\">\
+             <meta http-equiv=\"Content-Security-Policy\" \
+             content=\"default-src 'none'; img-src {images}; style-src 'unsafe-inline'\">\
+             <title>{title}</title><style>body {{ font-family: sans-serif; margin: 2em; }} \
+             table.h td {{ padding: 2px 12px 2px 0; vertical-align: top; }} \
+             table.h td:first-child {{ color: #666; }} hr {{ margin: 1em 0; }}</style></head>\
+             <body><h2>{title}</h2><table class=\"h\">{rows}</table><hr>{body}</body></html>",
+            title = escape_html(&preview.subject),
+        );
+        let dir = opened_attachments_dir();
+        let path = dir.join(format!("ispis-{}.html", &hash.to_string()[..12]));
+        let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, page));
+        self.job_problems.clear();
+        self.job_status = Some(match written {
+            Ok(()) => {
+                if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                    cx.open_with_system(&path);
+                }
+                "Poruka je otvorena u pregledniku; ispišite je odande (Ctrl+P).".into()
+            }
+            Err(error) => format!("Poruku nije moguće pripremiti za ispis: {error}").into(),
+        });
         cx.notify();
     }
 
@@ -869,13 +1141,18 @@ impl MainView {
     }
 
     fn write_attachment(&mut self, path: &Path, data: &[u8], cx: &mut Context<Self>) {
+        self.write_file(path, data, "Privitak spremljen", cx);
+    }
+
+    /// Writes a file the user asked for and says how it went.
+    fn write_file(&mut self, path: &Path, data: &[u8], done: &str, cx: &mut Context<Self>) {
         self.job_problems.clear();
         self.job_status = Some(match std::fs::write(path, data) {
             Ok(()) => {
                 mark_as_downloaded(path);
-                format!("Privitak spremljen: {}", path.display()).into()
+                format!("{done}: {}", path.display()).into()
             }
-            Err(error) => format!("Privitak nije spremljen u {}: {error}", path.display()).into(),
+            Err(error) => format!("Nije spremljeno u {}: {error}", path.display()).into(),
         });
         cx.notify();
     }
@@ -956,7 +1233,7 @@ impl MainView {
             div()
                 .flex()
                 .gap_2()
-                .child(div().w(px(70.)).flex_none().text_color(muted).child(label))
+                .child(div().w(px(92.)).flex_none().text_color(muted).child(label))
                 .child(div().flex_1().child(value.to_owned()))
         };
         let mut header = div()
@@ -978,6 +1255,12 @@ impl MainView {
             header = header.child(line("Kopija:", &preview.cc));
         }
         header = header.child(line("Datum:", &preview.date));
+        if !preview.archived.is_empty() {
+            header = header.child(line("Arhivirano:", &preview.archived));
+        }
+        if !preview.places.is_empty() {
+            header = header.child(line("Mapa:", &preview.places.join("; ")));
+        }
         if !preview.attachments.is_empty() {
             let mut files = div().flex().flex_wrap().gap_2();
             for (index, (name, size)) in preview.attachments.iter().enumerate() {
@@ -1032,7 +1315,7 @@ impl MainView {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(70.))
+                            .w(px(92.))
                             .flex_none()
                             .text_color(muted)
                             .child("Privici:"),
@@ -1040,56 +1323,106 @@ impl MainView {
                     .child(files),
             );
         }
-        if preview.html.is_some() {
-            let mut options = div().flex().items_center().gap_2().child(
-                Button::new("toggle-html")
-                    .small()
-                    .ghost()
-                    .label(if preview.show_html {
-                        "Prikaži kao tekst"
-                    } else {
-                        "Prikaži izvorni izgled"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(preview) = &mut this.preview {
-                            preview.show_html = !preview.show_html;
-                        }
-                        cx.notify();
-                    })),
-            );
-            if preview.show_html && preview.remote_images > 0 {
-                options = options.child(div().text_sm().text_color(muted).child(format!(
-                    "Slike s interneta nisu učitane ({}), radi zaštite privatnosti.",
-                    preview.remote_images
-                )));
+        if preview.hash.is_some() {
+            let mut views = vec![(BodyView::Text, "Tekst")];
+            if preview.html.is_some() {
+                views.insert(0, (BodyView::Original, "Izvorni izgled"));
             }
-            header = header.child(options);
+            views.push((BodyView::Headers, "Zaglavlja"));
+            views.push((BodyView::Source, "Izvor poruke"));
+            let mut tools = div().flex().flex_wrap().items_center().gap_1();
+            for (index, (view, label)) in views.into_iter().enumerate() {
+                let mut button = Button::new(SharedString::from(format!("view-{index}")))
+                    .small()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_body(view, cx)));
+                if view != preview.view {
+                    button = button.ghost();
+                }
+                tools = tools.child(button);
+            }
+            tools = tools
+                .child(div().w(px(12.)))
+                .child(
+                    Button::new("save-eml")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(assets::IconName::Save))
+                        .label("Spremi kao EML")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_message(cx))),
+                )
+                .child(
+                    Button::new("print")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(assets::IconName::Printer))
+                        .label("Ispis")
+                        .tooltip("Otvara poruku u pregledniku, odakle se ispisuje")
+                        .on_click(cx.listener(|this, _, _, cx| this.print_message(cx))),
+                );
+            header = header.child(tools);
+            if preview.view == BodyView::Original && preview.remote_images > 0 {
+                let mut note = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted);
+                if preview.remote_allowed {
+                    note = note.child("Slike s interneta su zatražene za ovu poruku.");
+                } else {
+                    note = note
+                        .child(format!(
+                            "Slike s interneta nisu učitane ({}), radi zaštite privatnosti.",
+                            preview.remote_images
+                        ))
+                        .child(
+                            Button::new("remote-images")
+                                .small()
+                                .label("Preuzmi slike")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.fetch_remote_images(cx)),
+                                ),
+                        );
+                }
+                header = header.child(note);
+            }
         }
 
-        let body = match (&preview.html, preview.show_html, preview.hash) {
-            (Some(html), true, Some(hash)) => {
+        let plain = |text: &SharedString| div().child(text.clone()).into_any_element();
+        let body = match (preview.view, &preview.html, preview.hash) {
+            (BodyView::Original, Some(html), Some(hash)) => {
                 let images = preview.images.clone();
-                // Nothing in the message loads anything: its own images come
-                // from the archive and every other source is blank.
-                TextView::html(SharedString::from(format!("html-{hash}")), html.clone())
-                    .image_source(move |uri| {
-                        uri.as_ref()
-                            .strip_prefix("cid:")
-                            .and_then(|content_id| images.get(content_id))
-                            .map_or_else(no_image, |image| ImageSource::Image(image.clone()))
-                    })
-                    .on_link_click(|url, _, _, cx| {
-                        let lower = url.to_ascii_lowercase();
-                        if ["http://", "https://", "mailto:"]
-                            .iter()
-                            .any(|scheme| lower.starts_with(scheme))
-                        {
-                            cx.open_url(url);
-                        }
-                    })
-                    .into_any_element()
+                let remote = preview.remote.clone();
+                // The message's own images come from the archive. Anything on
+                // the internet is shown only once the user asked for it and
+                // we fetched it ourselves; the view itself loads nothing.
+                TextView::html(
+                    SharedString::from(format!("html-{hash}-{}", remote.len())),
+                    html.clone(),
+                )
+                .image_source(move |uri| {
+                    let address = uri.as_ref();
+                    address
+                        .strip_prefix("cid:")
+                        .and_then(|content_id| images.get(content_id))
+                        .or_else(|| remote.get(address))
+                        .map_or_else(no_image, |image| ImageSource::Image(image.clone()))
+                })
+                .on_link_click(|url, _, _, cx| {
+                    let lower = url.to_ascii_lowercase();
+                    if ["http://", "https://", "mailto:"]
+                        .iter()
+                        .any(|scheme| lower.starts_with(scheme))
+                    {
+                        cx.open_url(url);
+                    }
+                })
+                .into_any_element()
             }
-            _ => div().child(preview.text.clone()).into_any_element(),
+            (BodyView::Headers, ..) => plain(&preview.headers),
+            (BodyView::Source, ..) => plain(preview.source.as_ref().unwrap_or(&preview.headers)),
+            _ => plain(&preview.text),
         };
         div()
             .size_full()

@@ -56,8 +56,10 @@ real-pointer runs with an `rclick` on something harmless: the first real action
 after start-up can be lost. Build scratch archives from invented mail only;
 never point it at an archive of real mail.
 
-Set `IMAPBRO_SAVE_DIR` to make the app save attachments there instead of
-opening the save dialog, which a script cannot drive.
+Set `IMAPBRO_SAVE_DIR` to make the app save attachments and messages there
+instead of opening the save dialog, which a script cannot drive, and
+`IMAPBRO_NO_OPEN=1` to keep it from launching other programs (attachment
+viewers, the browser for printing).
 
 When patching files from the shell, put the patch in a script file first:
 backslash escapes inside a heredoc do not survive.
@@ -130,14 +132,31 @@ backslash escapes inside a heredoc do not survive.
   it syncs, restores or indexes, so the CLI can run next to an open window.
 - A message's HTML is drawn by gpui-kit's native `TextView::html`, not by a web
   view: nothing in it can run, and nothing loads unless our image resolver
-  hands it over. The resolver serves only the message's own `cid:` images from
-  the archive; every other image source is blank, so opening a message never
-  tells its sender anything. Links open in the system browser on click.
+  hands it over. The resolver serves the message's own `cid:` images from the
+  archive and nothing else, so opening a message never tells its sender
+  anything. Images on the internet are fetched by our own code
+  (`imapbro-app/src/images.rs`) only after the user clicks "Preuzmi slike" for
+  that message, and are then handed to the resolver as bytes. GPUI has no HTTP
+  client of its own here, so an image URI given to it loads nothing. Links
+  open in the system browser on click.
+- Printing goes through the web browser: the app writes a page of the message
+  to the temp folder and opens it. That page is the one place where a
+  message's HTML reaches a browser, so it is cleaned with `message::safe_html`
+  (ammonia) and carries a Content-Security-Policy that allows nothing but
+  images.
 - An image with a Content-ID that is not marked as an attachment is part of
   the body, not a file (`message::is_inline_image`); it is not listed, counted
   or searched as an attachment.
-- Attachments are saved where the user chooses and shown in the file manager,
-  never opened by the app.
+- A click opens an attachment only if it is a document, picture or media file
+  (`opens_directly`); anything that could run something is offered for saving.
+  Every file the app writes for the user is marked as downloaded from the
+  internet (`Zone.Identifier`).
+- The folder tree is a flat list drawn with indentation, not nested tree
+  items: nested items fold when clicked, and a click on a folder must only
+  select it. Order, hierarchy, roles and icons come from `folders.rs` and are
+  shared with the restore screen.
+- The app registers `assets::AllAssets`; the default `Assets` bundle has only
+  about a hundred icons and anything else draws blank.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 

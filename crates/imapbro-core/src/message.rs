@@ -146,6 +146,39 @@ pub fn original(raw: &[u8]) -> Original {
     }
 }
 
+/// The header block of a message as it was written, for people who want to
+/// see how the message travelled.
+pub fn headers(raw: &[u8]) -> String {
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// Cleans a message's HTML so that it can be handed to a web browser, for
+/// printing: scripts, forms, event handlers, styles and anything else that
+/// could run or load something are removed. Images inside the message
+/// (`cid:`) stay; images on the internet stay only if `allow_remote_images`.
+pub fn safe_html(html: &str, allow_remote_images: bool) -> String {
+    ammonia::Builder::default()
+        .add_url_schemes(["cid"])
+        .add_tags(["font", "center"])
+        .add_tag_attributes("font", ["color", "size", "face"])
+        .url_relative(ammonia::UrlRelative::Deny)
+        .attribute_filter(move |element, attribute, value| {
+            if element != "img" || attribute != "src" {
+                return Some(value.into());
+            }
+            let lower = value.trim_start().to_ascii_lowercase();
+            let remote = lower.starts_with("http://") || lower.starts_with("https://");
+            (lower.starts_with("cid:") || (remote && allow_remote_images)).then(|| value.into())
+        })
+        .clean(html)
+        .to_string()
+}
+
 /// Extracts one attachment; `index` counts as [`Parsed::attachments`] does.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Attachment> {
     let message = MessageParser::new().parse(raw)?;
@@ -308,6 +341,48 @@ mod tests {
         assert_eq!(attachment.data, b"%PDF-1.4\n");
         assert_eq!(super::attachment(WITH_IMAGE, names.len()), None);
         assert_eq!(original(WITH_IMAGE).attachment_sizes.len(), names.len());
+    }
+
+    #[test]
+    fn headers_are_the_block_before_the_first_empty_line() {
+        assert_eq!(
+            headers(b"From: a@x\r\nSubject: s\r\n\r\nSubject: in the body\r\n"),
+            "From: a@x\r\nSubject: s"
+        );
+        assert_eq!(headers(b"From: a@x\n\nbody"), "From: a@x");
+        assert_eq!(headers(b"From: a@x"), "From: a@x");
+    }
+
+    #[test]
+    fn html_for_a_browser_cannot_run_or_load_anything() {
+        let html = "<p onclick=\"steal()\">Bok <b>svima</b></p>\
+            <script>alert(1)</script><style>p { background: url(http://x/y) }</style>\
+            <img src=\"cid:logo@x\"><img src=\"https://tracker.example/p.gif\">\
+            <img src=\"file:///c:/secret\"><a href=\"javascript:alert(1)\">klik</a>\
+            <a href=\"https://example.com/\">stranica</a><form action=\"/x\"><input></form>\
+            <iframe src=\"https://example.com\"></iframe>";
+        let safe = safe_html(html, false);
+
+        assert!(safe.contains("Bok <b>svima</b>"), "{safe}");
+        assert!(safe.contains("cid:logo@x"), "{safe}");
+        assert!(safe.contains("https://example.com/"), "{safe}");
+        for gone in [
+            "onclick",
+            "script",
+            "alert",
+            "style",
+            "tracker.example",
+            "file:",
+            "javascript",
+            "form",
+            "input",
+            "iframe",
+        ] {
+            assert!(!safe.contains(gone), "{gone} survived in {safe}");
+        }
+        // Remote images come back only when asked for.
+        assert!(safe_html(html, true).contains("https://tracker.example/p.gif"));
+        assert!(!safe_html(html, true).contains("file:"));
     }
 
     #[test]

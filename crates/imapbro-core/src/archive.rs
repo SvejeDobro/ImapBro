@@ -438,6 +438,19 @@ pub struct Stats {
     pub live_locations: u64,
 }
 
+/// A folder a message is or was in, and when the archive first saw it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessagePlace {
+    pub account_id: i64,
+    pub account_name: String,
+    /// The folder name as stored; see [`crate::imap::display_name`].
+    pub folder_path: String,
+    /// When the message was archived from this folder.
+    pub first_seen_at: i64,
+    /// When it was found missing there, if it was.
+    pub gone_at: Option<i64>,
+}
+
 /// Which of a folder's messages a restore brings back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -896,6 +909,28 @@ impl Archive {
         )?;
         let rows = statement.query_map(params![account_id, folder, uidvalidity], |row| {
             Ok((row.get(0)?, ContentHash::from_bytes(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every folder the message is or was in, oldest sighting first.
+    pub fn message_places(&self, hash: &ContentHash) -> Result<Vec<MessagePlace>> {
+        let mut statement = self.db.prepare(
+            "SELECT a.id, a.name, f.path, l.first_seen_at, l.gone_at
+             FROM locations l
+             JOIN folders f ON f.id = l.folder_id
+             JOIN accounts a ON a.id = f.account_id
+             WHERE l.message_hash = ?1
+             ORDER BY l.first_seen_at, a.id, f.path",
+        )?;
+        let rows = statement.query_map([hash.as_bytes().as_slice()], |row| {
+            Ok(MessagePlace {
+                account_id: row.get(0)?,
+                account_name: row.get(1)?,
+                folder_path: row.get(2)?,
+                first_seen_at: row.get(3)?,
+                gone_at: row.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1619,6 +1654,22 @@ mod tests {
         assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
         let stats = archive.stats().unwrap();
         assert_eq!((stats.locations, stats.live_locations), (2, 1));
+
+        // Where the deleted message was, and since when it is gone from there.
+        let places = archive.message_places(&b).unwrap();
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].account_name, "Ured");
+        assert_eq!(places[0].folder_path, "INBOX");
+        assert_eq!(
+            (places[0].first_seen_at, places[0].gone_at),
+            (200, Some(300))
+        );
+        assert!(
+            archive
+                .message_places(&ContentHash::of(MESSAGE_C))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
