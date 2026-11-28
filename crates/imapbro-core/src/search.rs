@@ -19,7 +19,7 @@ use crate::pack::RecordLocation;
 use crate::{Archive, ContentHash};
 
 /// Raise when what gets indexed changes; older rows are then indexed again.
-const INDEXER_VERSION: i64 = 1;
+const INDEXER_VERSION: i64 = 2;
 const INDEX_BATCH: usize = 100;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

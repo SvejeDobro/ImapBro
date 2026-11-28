@@ -6,8 +6,10 @@ mod jobs;
 mod restore_view;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
 use futures::StreamExt as _;
@@ -15,6 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, h_resizable, resizable_panel,
@@ -24,7 +27,7 @@ use gpui_kit::*;
 use imapbro_core::archive::ArchiveError;
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
-use imapbro_core::{Archive, error_chain, imap};
+use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
 use crate::jobs::JobUpdate;
 use crate::restore_view::{RestoreEvent, RestoreView};
@@ -159,15 +162,88 @@ impl TableDelegate for Messages {
     }
 }
 
+/// Environment variable naming a directory attachments are saved to without
+/// asking. For driving the app from a script; people get the save dialog.
+const SAVE_DIR_VARIABLE: &str = "IMAPBRO_SAVE_DIR";
+
 /// The message shown below the list.
 struct Preview {
+    /// The message in the archive; `None` if it could not be read.
+    hash: Option<ContentHash>,
     from: String,
     to: String,
     cc: String,
     date: String,
     subject: String,
-    attachments: Vec<String>,
+    /// Name and decoded size of each attachment.
+    attachments: Vec<(String, u64)>,
     text: SharedString,
+    /// The sender's HTML, if the message has any.
+    html: Option<SharedString>,
+    /// Images that came inside the message, by Content-ID.
+    images: Arc<HashMap<String, Arc<Image>>>,
+    /// How many images the HTML wants from the internet. They are not loaded:
+    /// fetching them tells the sender that and when the message was opened.
+    remote_images: usize,
+    show_html: bool,
+}
+
+/// An image source that shows nothing, for images that are not to be loaded.
+fn no_image() -> ImageSource {
+    ImageSource::Image(Arc::new(Image::empty()))
+}
+
+fn image_format(content_type: &str) -> Option<ImageFormat> {
+    match content_type {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(ImageFormat::Jpeg),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/webp" => Some(ImageFormat::Webp),
+        "image/bmp" => Some(ImageFormat::Bmp),
+        "image/svg+xml" => Some(ImageFormat::Svg),
+        "image/tiff" => Some(ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+/// Counts the images an HTML body would fetch over the network.
+fn count_remote_images(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    lower
+        .match_indices("<img")
+        .filter(|(start, _)| {
+            let tag = &lower[*start..];
+            let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+            tag.contains("http://") || tag.contains("https://")
+        })
+        .count()
+}
+
+/// A file name that is safe to create: no path parts, no reserved characters.
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other if other.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_owned();
+    if cleaned.is_empty() {
+        "privitak".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Where the save dialog starts: the user's Downloads folder, if there is one.
+fn downloads_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .filter(|downloads| downloads.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// What the tree's selection narrows the list to.
@@ -566,21 +642,44 @@ impl MainView {
         self.preview = match self.archive.borrow().read_message(&hit.hash) {
             Ok(raw) => {
                 let parsed = message::parse(&raw);
+                let original = message::original(&raw);
                 let mut text: String = parsed.text.chars().take(PREVIEW_CHARS).collect();
                 if text.len() < parsed.text.len() {
                     text.push_str("\n\n[…]");
                 }
+                let images: HashMap<String, Arc<Image>> = original
+                    .inline_images
+                    .into_iter()
+                    .filter_map(|image| {
+                        let format = image_format(&image.content_type)?;
+                        let decoded = Arc::new(Image::from_bytes(format, image.data));
+                        Some((image.content_id, decoded))
+                    })
+                    .collect();
+                let remote_images = original.html.as_deref().map_or(0, count_remote_images);
+                let sizes = original.attachment_sizes;
                 Some(Preview {
+                    hash: Some(hit.hash),
                     from: people(&parsed.from),
                     to: people(&parsed.to),
                     cc: people(&parsed.cc),
                     date: local_time(parsed.date.or(hit.date)),
                     subject: parsed.subject.unwrap_or_default(),
-                    attachments: parsed.attachments,
+                    attachments: parsed
+                        .attachments
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| (name, sizes.get(index).copied().unwrap_or(0)))
+                        .collect(),
                     text: text.into(),
+                    show_html: original.html.is_some(),
+                    html: original.html.map(SharedString::from),
+                    images: Arc::new(images),
+                    remote_images,
                 })
             }
             Err(error) => Some(Preview {
+                hash: None,
                 from: String::new(),
                 to: String::new(),
                 cc: String::new(),
@@ -588,8 +687,55 @@ impl MainView {
                 subject: "Poruku nije moguće pročitati iz arhive".to_owned(),
                 attachments: Vec::new(),
                 text: error.to_string().into(),
+                html: None,
+                images: Arc::default(),
+                remote_images: 0,
+                show_html: false,
             }),
         };
+        cx.notify();
+    }
+
+    /// Saves one attachment of the shown message where the user chooses.
+    fn save_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(hash) = self.preview.as_ref().and_then(|preview| preview.hash) else {
+            return;
+        };
+        let attachment = self
+            .archive
+            .borrow()
+            .read_message(&hash)
+            .ok()
+            .and_then(|raw| message::attachment(&raw, index));
+        let Some(attachment) = attachment else {
+            self.job_status = Some("Privitak nije moguće pročitati iz arhive.".into());
+            cx.notify();
+            return;
+        };
+        let name = safe_file_name(&attachment.name);
+        if let Some(dir) = std::env::var_os(SAVE_DIR_VARIABLE) {
+            self.write_attachment(&PathBuf::from(dir).join(&name), &attachment.data, cx);
+            return;
+        }
+        let chosen = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = chosen.await {
+                this.update(cx, |this, cx| {
+                    this.write_attachment(&path, &attachment.data, cx);
+                    cx.reveal_path(&path);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn write_attachment(&mut self, path: &Path, data: &[u8], cx: &mut Context<Self>) {
+        self.job_problems.clear();
+        self.job_status = Some(match std::fs::write(path, data) {
+            Ok(()) => format!("Privitak spremljen: {}", path.display()).into(),
+            Err(error) => format!("Privitak nije spremljen u {}: {error}", path.display()).into(),
+        });
         cx.notify();
     }
 
@@ -651,13 +797,83 @@ impl MainView {
         }
         header = header.child(line("Datum:", &preview.date));
         if !preview.attachments.is_empty() {
-            let names: Vec<&str> = preview
-                .attachments
-                .iter()
-                .map(|name| if name.is_empty() { "(bez imena)" } else { name })
-                .collect();
-            header = header.child(line("Privici:", &names.join(", ")));
+            let mut files = div().flex().flex_wrap().gap_2();
+            for (index, (name, size)) in preview.attachments.iter().enumerate() {
+                let name = if name.is_empty() { "(bez imena)" } else { name };
+                files = files.child(
+                    Button::new(SharedString::from(format!("attachment-{index}")))
+                        .small()
+                        .label(format!("{name} · {}", readable_size(*size)))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.save_attachment(index, cx)),
+                        ),
+                );
+            }
+            header = header.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(70.))
+                            .flex_none()
+                            .text_color(muted)
+                            .child("Privici:"),
+                    )
+                    .child(files),
+            );
         }
+        if preview.html.is_some() {
+            let mut options = div().flex().items_center().gap_2().child(
+                Button::new("toggle-html")
+                    .small()
+                    .ghost()
+                    .label(if preview.show_html {
+                        "Prikaži kao tekst"
+                    } else {
+                        "Prikaži izvorni izgled"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(preview) = &mut this.preview {
+                            preview.show_html = !preview.show_html;
+                        }
+                        cx.notify();
+                    })),
+            );
+            if preview.show_html && preview.remote_images > 0 {
+                options = options.child(div().text_sm().text_color(muted).child(format!(
+                    "Slike s interneta nisu učitane ({}), radi zaštite privatnosti.",
+                    preview.remote_images
+                )));
+            }
+            header = header.child(options);
+        }
+
+        let body = match (&preview.html, preview.show_html, preview.hash) {
+            (Some(html), true, Some(hash)) => {
+                let images = preview.images.clone();
+                // Nothing in the message loads anything: its own images come
+                // from the archive and every other source is blank.
+                TextView::html(SharedString::from(format!("html-{hash}")), html.clone())
+                    .image_source(move |uri| {
+                        uri.as_ref()
+                            .strip_prefix("cid:")
+                            .and_then(|content_id| images.get(content_id))
+                            .map_or_else(no_image, |image| ImageSource::Image(image.clone()))
+                    })
+                    .on_link_click(|url, _, _, cx| {
+                        let lower = url.to_ascii_lowercase();
+                        if ["http://", "https://", "mailto:"]
+                            .iter()
+                            .any(|scheme| lower.starts_with(scheme))
+                        {
+                            cx.open_url(url);
+                        }
+                    })
+                    .into_any_element()
+            }
+            _ => div().child(preview.text.clone()).into_any_element(),
+        };
         div()
             .size_full()
             .flex()
@@ -670,7 +886,7 @@ impl MainView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_3()
-                    .child(preview.text.clone()),
+                    .child(body),
             )
             .into_any_element()
     }

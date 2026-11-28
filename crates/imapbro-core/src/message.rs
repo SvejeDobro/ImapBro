@@ -3,7 +3,7 @@
 //! Message content is untrusted and often malformed. Parsing never fails; a
 //! message that makes no sense simply yields fewer fields.
 
-use mail_parser::{AddressList, MessageParser};
+use mail_parser::{AddressList, MessageParser, MessagePart};
 
 use crate::imap;
 
@@ -77,9 +77,111 @@ pub fn parse(raw: &[u8]) -> Parsed {
         subject: message.subject().map(clean),
         attachments: message
             .attachments()
+            .filter(is_file)
             .map(|part| part.attachment_name().map(clean).unwrap_or_default())
             .collect(),
         text,
+    }
+}
+
+/// A file attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The file name the sender gave it; may be empty.
+    pub name: String,
+    /// MIME type, such as `application/pdf`.
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// An image the HTML body refers to as `cid:<content_id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    pub content_id: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// What showing a message as its sender laid it out needs, beyond [`Parsed`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Original {
+    /// The HTML body, if the message has one. It is the sender's markup,
+    /// untouched: whoever displays it decides what it may load or run.
+    pub html: Option<String>,
+    pub inline_images: Vec<InlineImage>,
+    /// Decoded size of each attachment, in the order of [`Parsed::attachments`].
+    pub attachment_sizes: Vec<u64>,
+}
+
+/// Reads the HTML body, its inline images and the attachment sizes.
+pub fn original(raw: &[u8]) -> Original {
+    let Some(message) = MessageParser::new().parse(raw) else {
+        return Original::default();
+    };
+    let html = message
+        .html_body()
+        .find(|part| part.is_content_type("text", "html"))
+        .and_then(|part| part.text())
+        .map(|html| html.chars().take(MAX_TEXT_CHARS).collect());
+    let inline_images = message
+        .parts()
+        .filter(is_inline_image)
+        .filter_map(|part| {
+            let content_id = part.content_id()?.trim_matches(['<', '>']).to_owned();
+            Some(InlineImage {
+                content_id,
+                content_type: mime_type(&part),
+                data: part.decoded().into_owned(),
+            })
+        })
+        .collect();
+    Original {
+        html,
+        inline_images,
+        attachment_sizes: message
+            .attachments()
+            .filter(is_file)
+            .map(|part| part.decoded_len() as u64)
+            .collect(),
+    }
+}
+
+/// Extracts one attachment; `index` counts as [`Parsed::attachments`] does.
+pub fn attachment(raw: &[u8], index: usize) -> Option<Attachment> {
+    let message = MessageParser::new().parse(raw)?;
+    let part = message.attachments().filter(is_file).nth(index)?;
+    Some(Attachment {
+        name: part.attachment_name().map(clean).unwrap_or_default(),
+        content_type: mime_type(&part),
+        data: part.decoded().into_owned(),
+    })
+}
+
+/// Whether the part is a picture that belongs to the HTML body (a logo in a
+/// signature, say) rather than a file someone attached: an image with a
+/// Content-ID that is not marked as an attachment.
+fn is_inline_image(part: &MessagePart<'_>) -> bool {
+    part.content_id().is_some()
+        && part
+            .content_type()
+            .is_some_and(|kind| kind.ctype().eq_ignore_ascii_case("image"))
+        && !part
+            .content_disposition()
+            .is_some_and(|disposition| disposition.is_attachment())
+}
+
+/// Whether the part counts as an attachment for listing, searching and saving.
+fn is_file(part: &MessagePart<'_>) -> bool {
+    !is_inline_image(part)
+}
+
+fn mime_type(part: &MessagePart<'_>) -> String {
+    match part.content_type() {
+        Some(kind) => match kind.subtype() {
+            Some(subtype) => format!("{}/{}", kind.ctype(), subtype).to_ascii_lowercase(),
+            None => kind.ctype().to_ascii_lowercase(),
+        },
+        None => "application/octet-stream".to_owned(),
     }
 }
 
@@ -158,6 +260,54 @@ mod tests {
         assert!(parsed.text.contains("Dobar dan"), "{:?}", parsed.text);
         assert!(!parsed.text.contains('<'));
         assert_eq!(parsed.attachments, vec!["ponuda 17.pdf"]);
+    }
+
+    const WITH_IMAGE: &[u8] = b"Subject: Ponuda\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+        --m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+        --r\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+        <p>Logo: <img src=\"cid:logo@example\"></p>\r\n\
+        --r\r\nContent-Type: image/png\r\nContent-ID: <logo@example>\r\n\
+        Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+        iVBORw0KGgo=\r\n--r--\r\n\
+        --m\r\nContent-Type: application/pdf; name=\"ponuda 17.pdf\"\r\n\
+        Content-Disposition: attachment; filename=\"ponuda 17.pdf\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--m--\r\n";
+
+    #[test]
+    fn the_original_layout_has_html_inline_images_and_attachment_sizes() {
+        let original = original(WITH_IMAGE);
+
+        let html = original.html.as_deref().unwrap();
+        assert!(html.contains("cid:logo@example"), "{html}");
+        assert_eq!(original.inline_images.len(), 1);
+        assert_eq!(original.inline_images[0].content_id, "logo@example");
+        assert_eq!(original.inline_images[0].content_type, "image/png");
+        assert_eq!(original.inline_images[0].data, b"\x89PNG\r\n\x1a\n");
+        // The logo is part of the body, not a file; only the PDF is one.
+        assert_eq!(original.attachment_sizes, vec![9]);
+        assert_eq!(parse(WITH_IMAGE).attachments, vec!["ponuda 17.pdf"]);
+
+        // A message with only plain text has no HTML to show.
+        let plain = super::original(b"Subject: x\r\n\r\nSamo tekst.\r\n");
+        assert_eq!(plain.html, None);
+        assert!(plain.inline_images.is_empty());
+    }
+
+    #[test]
+    fn an_attachment_is_extracted_by_its_position() {
+        let names = parse(WITH_IMAGE).attachments;
+        let index = names
+            .iter()
+            .position(|name| name == "ponuda 17.pdf")
+            .unwrap();
+        let attachment = attachment(WITH_IMAGE, index).unwrap();
+
+        assert_eq!(attachment.name, "ponuda 17.pdf");
+        assert_eq!(attachment.content_type, "application/pdf");
+        assert_eq!(attachment.data, b"%PDF-1.4\n");
+        assert_eq!(super::attachment(WITH_IMAGE, names.len()), None);
+        assert_eq!(original(WITH_IMAGE).attachment_sizes.len(), names.len());
     }
 
     #[test]
