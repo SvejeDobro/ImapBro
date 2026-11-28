@@ -11,7 +11,9 @@ The original concept document is in `docs/` (local only, not in the repo).
 - `crates/imapbro-core` — everything that touches the archive: storage, sync,
   search, restore. No UI dependencies. The only code that writes to an archive.
 - `crates/imapbro-cli` — the `imapbro` binary, a thin front end over the core.
-- The GPUI app will be a third crate, added once the core is complete.
+- `crates/imapbro-app` — the desktop app (`imapbro-app <archive-dir>`), built on
+  `gpui-kit` 0.11 (GPUI plus the gpui-component library; import everything
+  through `gpui_kit::`, never `gpui::`). Its text is Croatian.
 
 ## Commands
 
@@ -32,6 +34,12 @@ cargo test --workspace -- --ignored
 The test Dovecot accepts any user name with the password `tajna123`, so a test
 gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
 `--accept-invalid-certs` to drive the CLI against it.
+
+The app's API docs are at https://gpui-kit.com (`/component/<name>`); they are
+not always in step with 0.11, so check signatures in the crate source under
+`~/.cargo/registry/src/*/gpui-component-0.11.0` and `gpui-base-0.11.0`. To see
+a change, start the app with `--search TEXT --select ROW` on a scratch archive
+and capture its window; there is no way to click from a script.
 
 ## Design decisions
 

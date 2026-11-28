@@ -1,0 +1,606 @@
+//! ImapBro desktop application: browse and search an archive.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use chrono::{Local, TimeZone};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::*;
+use imapbro_core::message::{self, Person};
+use imapbro_core::search::{Hit, Query};
+use imapbro_core::{Archive, imap};
+
+/// Messages fetched from the archive per page of the list.
+const PAGE: u32 = 200;
+/// Most characters of a message's text shown in the preview.
+const PREVIEW_CHARS: usize = 100_000;
+
+type SharedArchive = Rc<RefCell<Archive>>;
+
+fn local_time(unix_seconds: Option<i64>) -> String {
+    unix_seconds
+        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .map(|time| time.format("%d.%m.%Y. %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn readable_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{} KB", bytes / 1_000),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+fn people(list: &[Person]) -> String {
+    list.iter()
+        .map(Person::display)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The message list: the rows of the current query, loaded a page at a time.
+struct Messages {
+    archive: SharedArchive,
+    columns: Vec<Column>,
+    query: Query,
+    rows: Vec<Hit>,
+    total: u64,
+}
+
+impl Messages {
+    fn new(archive: SharedArchive) -> Self {
+        let mut messages = Self {
+            archive,
+            columns: vec![
+                Column::new("date", "Datum").width(px(140.)),
+                Column::new("from", "Pošiljatelj").width(px(240.)),
+                Column::new("subject", "Predmet").width(px(460.)),
+                Column::new("attachments", "Privici").width(px(70.)),
+                Column::new("size", "Veličina").width(px(90.)).text_right(),
+            ],
+            query: Query::default(),
+            rows: Vec::new(),
+            total: 0,
+        };
+        messages.show(Query::default());
+        messages
+    }
+
+    /// Replaces the list with the first page of a query's results.
+    fn show(&mut self, query: Query) {
+        let archive = self.archive.borrow();
+        self.total = archive.count(&query).unwrap_or(0);
+        self.rows = archive.search(&query, PAGE, 0).unwrap_or_default();
+        self.query = query;
+    }
+
+    fn load_next_page(&mut self) {
+        let offset = self.rows.len() as u32;
+        let more = self
+            .archive
+            .borrow()
+            .search(&self.query, PAGE, offset)
+            .unwrap_or_default();
+        if more.is_empty() {
+            // Nothing came back: stop asking.
+            self.total = self.rows.len() as u64;
+        }
+        self.rows.extend(more);
+    }
+}
+
+impl TableDelegate for Messages {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        self.columns[col_ix].clone()
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some(row) = self.rows.get(row_ix) else {
+            return String::new();
+        };
+        match self.columns[col_ix].key.as_ref() {
+            "date" => local_time(row.date),
+            "from" => row
+                .from
+                .name
+                .clone()
+                .or_else(|| row.from.address.clone())
+                .unwrap_or_default(),
+            "subject" => row.subject.clone().unwrap_or_default(),
+            "attachments" if row.attachments > 0 => row.attachments.to_string(),
+            "size" => readable_size(row.size),
+            _ => String::new(),
+        }
+    }
+
+    fn has_more(&self, _: &App) -> bool {
+        (self.rows.len() as u64) < self.total
+    }
+
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        self.load_next_page();
+        cx.notify();
+    }
+}
+
+/// The message shown below the list.
+struct Preview {
+    from: String,
+    to: String,
+    cc: String,
+    date: String,
+    subject: String,
+    attachments: Vec<String>,
+    text: SharedString,
+}
+
+/// What the tree's selection narrows the list to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Place {
+    account: Option<i64>,
+    folder: Option<i64>,
+}
+
+impl Place {
+    fn tree_id(self) -> String {
+        match (self.account, self.folder) {
+            (Some(account), Some(folder)) => format!("folder:{account}:{folder}"),
+            (Some(account), None) => format!("account:{account}"),
+            _ => "all".to_owned(),
+        }
+    }
+
+    fn from_tree_id(id: &str) -> Self {
+        let mut parts = id.split(':');
+        let kind = parts.next();
+        let mut number = || parts.next().and_then(|part| part.parse().ok());
+        match kind {
+            Some("account") => Self {
+                account: number(),
+                folder: None,
+            },
+            Some("folder") => Self {
+                account: number(),
+                folder: number(),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+/// What the window shows when it opens, from the command line.
+#[derive(Debug, Default, Clone)]
+struct Start {
+    /// Text to put in the search box.
+    search: Option<String>,
+    /// Row of the list to open.
+    select: Option<usize>,
+}
+
+struct MainView {
+    archive: SharedArchive,
+    title: SharedString,
+    tree: Entity<TreeState>,
+    table: Entity<TableState<Messages>>,
+    search: Entity<InputState>,
+    place: Place,
+    preview: Option<Preview>,
+    /// Shown instead of the result count when the query cannot be read.
+    problem: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl MainView {
+    fn new(
+        archive: Archive,
+        title: SharedString,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let items = tree_items(&archive);
+        let archive: SharedArchive = Rc::new(RefCell::new(archive));
+        let tree = cx.new(|cx| TreeState::new(cx).items(items));
+        let table = cx.new(|cx| {
+            TableState::new(Messages::new(archive.clone()), window, cx)
+                .col_selectable(false)
+                .row_selectable(true)
+        });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Pretraži: račun from:ivan has:attachment since:2026-01-01")
+                .default_value(start.search.clone().unwrap_or_default())
+        });
+
+        let subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_list(cx);
+                }
+            }),
+            cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
+                if let TableEvent::SelectRow(row) = event {
+                    this.open_message(*row, cx);
+                }
+            }),
+        ];
+
+        let mut view = Self {
+            archive,
+            title,
+            tree,
+            table,
+            search,
+            place: Place::default(),
+            preview: None,
+            problem: None,
+            _subscriptions: subscriptions,
+        };
+        if start.search.is_some() {
+            view.refresh_list(cx);
+        }
+        if let Some(row) = start.select {
+            view.table
+                .update(cx, |table, cx| table.set_selected_row(row, cx));
+            view.open_message(row, cx);
+        }
+        view
+    }
+
+    fn select_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.place = place;
+        self.refresh_list(cx);
+    }
+
+    /// Runs the query in the search box, within the place chosen in the tree.
+    fn refresh_list(&mut self, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value().to_string();
+        let mut query = match Query::parse(&text) {
+            Ok(query) => query,
+            Err(error) => {
+                // Half-typed input: keep the list as it is and say why.
+                self.problem = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        self.problem = None;
+        query.account = self.place.account;
+        query.folder = self.place.folder;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().show(query);
+            table.clear_selection(cx);
+            table.scroll_to_row(0, cx);
+            cx.notify();
+        });
+        self.preview = None;
+        cx.notify();
+    }
+
+    fn open_message(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.table.read(cx).delegate().rows.get(row).cloned() else {
+            return;
+        };
+        self.preview = match self.archive.borrow().read_message(&hit.hash) {
+            Ok(raw) => {
+                let parsed = message::parse(&raw);
+                let mut text: String = parsed.text.chars().take(PREVIEW_CHARS).collect();
+                if text.len() < parsed.text.len() {
+                    text.push_str("\n\n[…]");
+                }
+                Some(Preview {
+                    from: people(&parsed.from),
+                    to: people(&parsed.to),
+                    cc: people(&parsed.cc),
+                    date: local_time(parsed.date.or(hit.date)),
+                    subject: parsed.subject.unwrap_or_default(),
+                    attachments: parsed.attachments,
+                    text: text.into(),
+                })
+            }
+            Err(error) => Some(Preview {
+                from: String::new(),
+                to: String::new(),
+                cc: String::new(),
+                date: String::new(),
+                subject: "Poruku nije moguće pročitati iz arhive".to_owned(),
+                attachments: Vec::new(),
+                text: error.to_string().into(),
+            }),
+        };
+        cx.notify();
+    }
+
+    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let Some(preview) = &self.preview else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(muted)
+                .child("Odaberite poruku")
+                .into_any_element();
+        };
+        let line = |label: &'static str, value: &str| {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().w(px(70.)).flex_none().text_color(muted).child(label))
+                .child(div().flex_1().child(value.to_owned()))
+        };
+        let mut header = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(preview.subject.clone()),
+            )
+            .child(line("Od:", &preview.from))
+            .child(line("Za:", &preview.to));
+        if !preview.cc.is_empty() {
+            header = header.child(line("Kopija:", &preview.cc));
+        }
+        header = header.child(line("Datum:", &preview.date));
+        if !preview.attachments.is_empty() {
+            let names: Vec<&str> = preview
+                .attachments
+                .iter()
+                .map(|name| if name.is_empty() { "(bez imena)" } else { name })
+                .collect();
+            header = header.child(line("Privici:", &names.join(", ")));
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id("preview-text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .child(preview.text.clone()),
+            )
+            .into_any_element()
+    }
+}
+
+/// One node per account, with its archived folders below it.
+fn tree_items(archive: &Archive) -> Vec<TreeItem> {
+    let mut items = vec![TreeItem::new(Place::default().tree_id(), "Sve poruke")];
+    for account in archive.accounts().unwrap_or_default() {
+        let place = Place {
+            account: Some(account.id),
+            folder: None,
+        };
+        let mut node = TreeItem::new(place.tree_id(), account.name.clone()).expanded(true);
+        for folder in archive.folders(account.id).unwrap_or_default() {
+            let place = Place {
+                account: Some(account.id),
+                folder: Some(folder.id),
+            };
+            let count = archive
+                .count(&Query {
+                    folder: Some(folder.id),
+                    ..Query::default()
+                })
+                .unwrap_or(0);
+            if count == 0 && !folder.selected {
+                continue;
+            }
+            let label = format!("{} ({count})", imap::display_name(&folder.path));
+            node = node.child(TreeItem::new(place.tree_id(), label));
+        }
+        items.push(node);
+    }
+    items
+}
+
+impl Render for MainView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let folders = tree(&self.tree, move |ix, entry, selected, _, _| {
+            let id = entry.item().id.clone();
+            let view = view.clone();
+            ListItem::new(ix)
+                .selected(selected)
+                .pl(px(12. + 16. * entry.depth() as f32))
+                .child(entry.item().label.clone())
+                .on_click(move |_, _, cx| {
+                    let place = Place::from_tree_id(&id);
+                    view.update(cx, |this, cx| this.select_place(place, cx))
+                        .ok();
+                })
+        });
+
+        let (shown, total) = {
+            let messages = self.table.read(cx).delegate();
+            (messages.rows.len(), messages.total)
+        };
+        let status: SharedString = match &self.problem {
+            Some(problem) => problem.clone(),
+            None if (shown as u64) < total => format!("{total} poruka, učitano {shown}").into(),
+            None => format!("{total} poruka").into(),
+        };
+        let status_color = if self.problem.is_some() {
+            cx.theme().red
+        } else {
+            cx.theme().muted_foreground
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().child(self.title.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().child(Input::new(&self.search)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(status_color)
+                            .child(status),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("main")
+                        .child(
+                            resizable_panel()
+                                .size(px(250.))
+                                .size_range(px(160.)..px(500.))
+                                .child(div().size_full().p_1().child(folders)),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                v_resizable("messages")
+                                    .child(
+                                        resizable_panel()
+                                            .child(DataTable::new(&self.table).stripe(true)),
+                                    )
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(300.))
+                                            .child(self.render_preview(cx)),
+                                    ),
+                            ),
+                        ),
+                ),
+            )
+    }
+}
+
+/// Shown when there is no archive to open.
+struct Problem(SharedString);
+
+impl Render for Problem {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().child("ImapBro"))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .child(self.0.clone()),
+            )
+    }
+}
+
+/// Opens the archive named on the command line and brings its index up to date.
+///
+/// Usage: `imapbro-app <archive> [--search TEXT] [--select ROW]`.
+fn open_archive() -> Result<(Archive, SharedString, Start), String> {
+    let mut path = None;
+    let mut start = Start::default();
+    let mut arguments = std::env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--search") => {
+                start.search = arguments
+                    .next()
+                    .map(|text| text.to_string_lossy().into_owned());
+            }
+            Some("--select") => {
+                start.select = arguments
+                    .next()
+                    .and_then(|row| row.to_str().and_then(|row| row.parse().ok()));
+            }
+            _ => path = Some(PathBuf::from(argument)),
+        }
+    }
+    let path = path.ok_or("Pokrenite s putanjom arhive: imapbro-app <mapa arhive>")?;
+    let mut archive = Archive::open(&path)
+        .map_err(|error| format!("Arhivu {} nije moguće otvoriti: {error}", path.display()))?;
+    archive
+        .index_pending(&mut |_| {})
+        .map_err(|error| format!("Indeks pretrage nije moguće osvježiti: {error}"))?;
+    Ok((
+        archive,
+        format!("ImapBro — {}", path.display()).into(),
+        start,
+    ))
+}
+
+fn main() {
+    let opened = open_archive();
+    application().with_assets(assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1280.), px(800.)),
+                cx,
+            ))),
+            ..TitleBar::window_options()
+        };
+        let opened_window = match opened {
+            Ok((archive, title, start)) => open_window(options, cx, |window, cx| {
+                window.set_window_title(&title);
+                cx.new(|cx| MainView::new(archive, title, start, window, cx))
+            })
+            .map(|_| ()),
+            Err(problem) => open_window(options, cx, |window, cx| {
+                window.set_window_title("ImapBro");
+                cx.new(|_| Problem(problem.into()))
+            })
+            .map(|_| ()),
+        };
+        opened_window.expect("failed to open the window");
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+}
