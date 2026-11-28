@@ -8,6 +8,7 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::*;
 use imapbro_core::archive::{Account, Scope};
@@ -536,17 +537,10 @@ impl Render for RestoreView {
         let mut form = div()
             .id("restore")
             .size_full()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
             .p_4()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("Restore mail to the server")),
-            )
             .child(section(t!("What is restored")))
             .child(div().max_w(px(620.)).child(self.render_accounts(
                 "source",
@@ -618,7 +612,59 @@ impl Render for RestoreView {
         if let Some(rows) = self.plan.clone() {
             form = form.child(self.render_plan(&rows, cx));
         }
-        form
+
+        let card = div()
+            .w(px(940.))
+            .h(px(720.))
+            .max_w_full()
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("Restore mail to the server")),
+                    )
+                    .child(
+                        Button::new("restore-close")
+                            .xsmall()
+                            .icon(Icon::new(assets::IconName::X))
+                            .label(t!("Close"))
+                            .disabled(self.working)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(form.overflow_y_scrollbar()));
+        // Over the window, like the other screens that are about the archive
+        // rather than about a message.
+        div()
+            .id("restore-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .p_4()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.35))
+            .child(card)
     }
 }
 

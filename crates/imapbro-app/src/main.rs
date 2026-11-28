@@ -2537,9 +2537,8 @@ impl Render for MainView {
             )
             .children(self.render_pending(cx))
             .child(
-                div().flex_1().min_h_0().child(match &self.restore {
-                    Some(view) => view.clone().into_any_element(),
-                    None => h_resizable("main")
+                div().flex_1().min_h_0().child(
+                    h_resizable("main")
                         .child(
                             resizable_panel()
                                 .size(px(270.))
@@ -2571,13 +2570,13 @@ impl Render for MainView {
                                     }))
                                     .child(self.render_preview(cx)),
                             ),
-                        )
-                        .into_any_element(),
-                }),
+                        ),
+                ),
             )
             .children(self.render_sync_panel(cx))
             .children(self.render_job_bar(cx))
             .children(self.render_confirm(cx))
+            .children(self.restore.clone())
             .children(self.account_form.clone())
             .children(self.archive_view.clone())
     }
