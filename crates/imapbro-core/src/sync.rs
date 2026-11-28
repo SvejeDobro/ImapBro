@@ -11,7 +11,7 @@ use crate::Archive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::archive::{Account, ArchiveError, Batch, Event, Folder, now};
+use crate::archive::{Account, ArchiveError, Batch, Event, Folder, SyncRun, now};
 use crate::imap::{Connection, ImapError, RemoteMessage, Server};
 use crate::search::IndexProgress;
 
@@ -130,6 +130,12 @@ pub struct Summary {
     pub cancelled: bool,
 }
 
+/// Writes a finished sync of an account to the archive's log.
+fn log_run(archive: &mut Archive, mut run: SyncRun) -> Result<(), SyncError> {
+    run.finished_at = now();
+    Ok(archive.record_sync(&run)?)
+}
+
 /// Syncs every account of the archive (or only one), then indexes what was
 /// fetched. `password` supplies each account's password, or says why there is
 /// none. Failures of single accounts and folders are reported through `update`
@@ -151,6 +157,11 @@ pub async fn sync_archive(
             break;
         }
         update(Update::AccountStarted(&account));
+        let mut run = SyncRun {
+            account_id: account.id,
+            started_at: now(),
+            ..SyncRun::default()
+        };
         let connected = match password(&account) {
             Ok(password) => {
                 Connection::connect(&Server::for_account(&account), &account.username, &password)
@@ -163,10 +174,12 @@ pub async fn sync_archive(
             Ok(connection) => connection,
             Err(error) => {
                 summary.failures += 1;
+                run.error = Some(error.clone());
                 update(Update::AccountFailed {
                     account: &account,
                     error,
                 });
+                log_run(archive, run)?;
                 continue;
             }
         };
@@ -183,9 +196,11 @@ pub async fn sync_archive(
             Err(SyncError::Archive(error)) => return Err(SyncError::Archive(error)),
             Err(error) => {
                 summary.failures += 1;
+                let error = crate::error_chain(&error);
+                run.error = Some(error.clone());
                 update(Update::AccountFailed {
                     account: &account,
-                    error: crate::error_chain(&error),
+                    error,
                 });
             }
             Ok(outcomes) => {
@@ -195,6 +210,10 @@ pub async fn sync_archive(
                 for outcome in outcomes {
                     match outcome.result {
                         Ok(report) => {
+                            run.cancelled |= report.cancelled;
+                            run.fetched += report.fetched;
+                            run.flags_changed += report.flags_changed;
+                            run.gone += report.gone;
                             summary.cancelled |= report.cancelled;
                             summary.fetched += report.fetched;
                             summary.fetched_bytes += report.fetched_bytes;
@@ -208,6 +227,7 @@ pub async fn sync_archive(
                         Err(SyncError::Archive(error)) => return Err(SyncError::Archive(error)),
                         Err(error) => {
                             summary.failures += 1;
+                            run.failed_folders += 1;
                             update(Update::FolderFailed {
                                 folder: &outcome.folder,
                                 error: crate::error_chain(&error),
@@ -218,6 +238,7 @@ pub async fn sync_archive(
             }
         }
         let _ = connection.logout().await;
+        log_run(archive, run)?;
         update(Update::AccountFinished(&account));
     }
 

@@ -425,6 +425,87 @@ pub fn save_folder_choices(dir: &PathBuf, choices: &[(i64, bool)]) -> Result<(),
         .map_err(|error| format!("Odabir nije spremljen: {}", error_chain(&error)))
 }
 
+/// What a move of the archive to another directory has got to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveStep {
+    Copied {
+        copied: u64,
+        total: u64,
+    },
+    /// The copy is written and is being read back.
+    Checking,
+    /// `Ok` means a whole, checked copy is at the destination. The original
+    /// is untouched either way; removing it is the caller's next step.
+    Done(Result<(), String>),
+}
+
+/// Copies the archive to `destination` and checks the copy.
+pub fn spawn_move_archive(dir: PathBuf, destination: PathBuf) -> UnboundedReceiver<MoveStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let done = run_move_archive(&dir, &destination, &sender);
+        if done.is_err() {
+            // Whatever was written there is ours and is no use to anyone.
+            let _ = Archive::remove_files(&destination);
+            let _ = std::fs::remove_dir(&destination);
+        }
+        let _ = sender.unbounded_send(MoveStep::Done(done));
+    });
+    receiver
+}
+
+fn run_move_archive(
+    dir: &PathBuf,
+    destination: &PathBuf,
+    sender: &UnboundedSender<MoveStep>,
+) -> Result<(), String> {
+    // Held to the end, so that nothing is written to the original meanwhile.
+    let archive = open_for_writing(dir)?;
+    archive
+        .copy_to(destination, &mut |copied, total| {
+            let _ = sender.unbounded_send(MoveStep::Copied { copied, total });
+        })
+        .map_err(|error| format!("Kopiranje nije uspjelo: {}", error_chain(&error)))?;
+    let _ = sender.unbounded_send(MoveStep::Checking);
+    let unusable = |error: ArchiveError| format!("Kopija nije ispravna: {}", error_chain(&error));
+    let copy = Archive::open(destination).map_err(unusable)?;
+    let verified = copy
+        .packs()
+        .verify()
+        .map_err(|error| format!("Kopiju nije moguće pročitati: {}", error_chain(&error)))?;
+    if !verified.is_ok() || !copy.replay_report().problems.is_empty() {
+        return Err("Kopija se razlikuje od izvornika; arhiva nije premještena.".to_owned());
+    }
+    if copy.stats().map_err(unusable)? != archive.stats().map_err(unusable)? {
+        return Err("Kopija nema sve što ima izvornik; arhiva nije premještena.".to_owned());
+    }
+    Ok(())
+}
+
+/// Reads every record of the archive and checks it against its hash.
+pub fn spawn_verify(dir: PathBuf) -> oneshot::Receiver<Result<String, String>> {
+    in_background(move || {
+        let archive = Archive::open_read_only(&dir)
+            .map_err(|error| format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)))?;
+        let report = archive
+            .packs()
+            .verify()
+            .map_err(|error| format!("Provjera nije uspjela: {}", error_chain(&error)))?;
+        if report.is_ok() {
+            Ok(format!(
+                "Arhiva je cjelovita: provjereno zapisa: {}, pack datoteka: {}.",
+                report.records, report.packs
+            ))
+        } else {
+            Err(format!(
+                "Oštećenih zapisa: {}. Pokrenite `imapbro verify` za pojedinosti; poruke \
+                 koje su još na poslužitelju sljedeća sinkronizacija može vratiti.",
+                report.problems.len()
+            ))
+        }
+    })
+}
+
 /// Deletes a message from the archive and erases it from the pack files.
 pub fn spawn_delete(dir: PathBuf, hash: ContentHash) -> UnboundedReceiver<JobUpdate> {
     let (sender, receiver) = unbounded();

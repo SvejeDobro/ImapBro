@@ -41,6 +41,10 @@ pub struct Settings {
     /// Per archive, by the archive's directory.
     #[serde(default)]
     pub archives: BTreeMap<String, ArchiveSettings>,
+    /// The archive that was open last; opened again when the app is started
+    /// without being told which.
+    #[serde(default)]
+    pub last_archive: Option<String>,
 }
 
 fn settings_path() -> PathBuf {

@@ -144,6 +144,21 @@ const MIGRATIONS: &[&str] = &[
         task TEXT PRIMARY KEY
     ) WITHOUT ROWID;
 ",
+    "
+    -- How each sync of each account ended, for the user to look back on.
+    CREATE TABLE sync_runs (
+        account_id     INTEGER NOT NULL,
+        started_at     INTEGER NOT NULL,
+        finished_at    INTEGER NOT NULL,
+        fetched        INTEGER NOT NULL,
+        flags_changed  INTEGER NOT NULL,
+        gone           INTEGER NOT NULL,
+        failed_folders INTEGER NOT NULL,
+        cancelled      INTEGER NOT NULL,
+        error          TEXT,
+        PRIMARY KEY (account_id, started_at)
+    ) WITHOUT ROWID;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -339,6 +354,19 @@ pub enum Event {
         hash: ContentHash,
         at: i64,
     },
+    /// A sync of an account ended, well or badly. Kept as a log; nothing
+    /// else depends on it.
+    SyncFinished {
+        account_id: i64,
+        started_at: i64,
+        finished_at: i64,
+        fetched: u64,
+        flags_changed: u64,
+        gone: u64,
+        failed_folders: u64,
+        cancelled: bool,
+        error: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -456,6 +484,25 @@ pub struct Stats {
     pub locations: u64,
     /// Locations still present on the server at the last sync.
     pub live_locations: u64,
+}
+
+/// One sync of one account, as it ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncRun {
+    pub account_id: i64,
+    pub started_at: i64,
+    pub finished_at: i64,
+    /// Messages newly archived.
+    pub fetched: u64,
+    pub flags_changed: u64,
+    /// Messages found to be gone from the server.
+    pub gone: u64,
+    /// Folders that could not be synced.
+    pub failed_folders: u64,
+    /// The user stopped it before it was through.
+    pub cancelled: bool,
+    /// Why the account could not be synced at all.
+    pub error: Option<String>,
 }
 
 /// A folder a message is or was in, and when the archive first saw it there.
@@ -917,6 +964,129 @@ impl Archive {
         let mut batch = Batch::new();
         batch.push(Event::CertificatePinned { account_id, sha256 });
         self.commit(batch)
+    }
+
+    /// Writes down how a sync of an account ended.
+    pub fn record_sync(&mut self, run: &SyncRun) -> Result<()> {
+        let mut batch = Batch::new();
+        batch.push(Event::SyncFinished {
+            account_id: run.account_id,
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            fetched: run.fetched,
+            flags_changed: run.flags_changed,
+            gone: run.gone,
+            failed_folders: run.failed_folders,
+            cancelled: run.cancelled,
+            error: run.error.clone(),
+        });
+        self.commit(batch)
+    }
+
+    /// The most recent syncs, newest first.
+    pub fn sync_runs(&self, limit: u32) -> Result<Vec<SyncRun>> {
+        let mut statement = self.db.prepare(
+            "SELECT account_id, started_at, finished_at, fetched, flags_changed, gone,
+                    failed_folders, cancelled, error
+             FROM sync_runs ORDER BY started_at DESC, account_id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok(SyncRun {
+                account_id: row.get(0)?,
+                started_at: row.get(1)?,
+                finished_at: row.get(2)?,
+                fetched: row.get::<_, i64>(3)? as u64,
+                flags_changed: row.get::<_, i64>(4)? as u64,
+                gone: row.get::<_, i64>(5)? as u64,
+                failed_folders: row.get::<_, i64>(6)? as u64,
+                cancelled: row.get(7)?,
+                error: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How much room the archive takes on the disk: packs and database.
+    pub fn disk_bytes(&self) -> Result<u64> {
+        let mut total = 0;
+        for dir in [self.dir.clone(), self.dir.join(PACKS_DIR)] {
+            for entry in fs::read_dir(&dir).map_err(io_error(&dir))? {
+                let entry = entry.map_err(io_error(&dir))?;
+                let about = entry.metadata().map_err(io_error(&entry.path()))?;
+                if about.is_file() {
+                    total += about.len();
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Copies the whole archive into `destination`, which must be empty or
+    /// not exist yet. The archive must be open for writing, so that nothing
+    /// changes it meanwhile. `progress` is told the bytes copied so far and
+    /// the bytes there are. The copy is an archive of its own; nothing here
+    /// touches the original.
+    pub fn copy_to(&self, destination: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        if self.is_read_only() {
+            return Err(ArchiveError::ReadOnly);
+        }
+        fs::create_dir_all(destination).map_err(io_error(destination))?;
+        let mut existing = fs::read_dir(destination).map_err(io_error(destination))?;
+        if existing.next().is_some() {
+            return Err(ArchiveError::NotEmpty(destination.to_path_buf()));
+        }
+        let total = self.disk_bytes()?;
+        let mut copied = 0;
+        progress(copied, total);
+        let packs = self.dir.join(PACKS_DIR);
+        let packs_copy = destination.join(PACKS_DIR);
+        fs::create_dir(&packs_copy).map_err(io_error(&packs_copy))?;
+        for entry in fs::read_dir(&packs).map_err(io_error(&packs))? {
+            let entry = entry.map_err(io_error(&packs))?;
+            let from = entry.path();
+            if !from.is_file() {
+                continue;
+            }
+            let to = packs_copy.join(entry.file_name());
+            copied += fs::copy(&from, &to).map_err(io_error(&to))?;
+            progress(copied.min(total), total);
+        }
+        // The database may have changes that are still in its write-ahead
+        // log; this writes a whole, tidy copy of it whatever state it is in.
+        let db_copy = destination.join(DB_FILE);
+        let name = db_copy.to_str().ok_or_else(|| ArchiveError::Io {
+            path: db_copy.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not valid Unicode"),
+        })?;
+        self.db.execute("VACUUM INTO ?1", [name])?;
+        progress(total, total);
+        Ok(())
+    }
+
+    /// Removes the files of the archive in `dir` from the disk, and the
+    /// directory itself if nothing else is in it. Fails with
+    /// [`ArchiveError::Locked`] while anything has the archive open for
+    /// writing.
+    pub fn remove_files(dir: &Path) -> Result<()> {
+        let packs = dir.join(PACKS_DIR);
+        if !packs.is_dir() {
+            return Err(ArchiveError::NotAnArchive(dir.to_path_buf()));
+        }
+        drop(acquire_lock(dir)?);
+        for entry in fs::read_dir(&packs).map_err(io_error(&packs))? {
+            let path = entry.map_err(io_error(&packs))?.path();
+            if path.is_file() {
+                fs::remove_file(&path).map_err(io_error(&path))?;
+            }
+        }
+        remove_db_files(dir)?;
+        let lock = dir.join(LOCK_FILE);
+        fs::remove_file(&lock).map_err(io_error(&lock))?;
+        // Whatever else the user keeps there is theirs; then the directory
+        // stays.
+        let _ = fs::remove_dir(&packs);
+        let _ = fs::remove_dir(dir);
+        Ok(())
     }
 
     /// Sets whether a folder is archived.
@@ -1459,6 +1629,35 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                     hash.as_bytes().as_slice(),
                     uid,
                     at
+                ],
+            )?;
+        }
+        Event::SyncFinished {
+            account_id,
+            started_at,
+            finished_at,
+            fetched,
+            flags_changed,
+            gone,
+            failed_folders,
+            cancelled,
+            error,
+        } => {
+            db.execute(
+                "INSERT OR REPLACE INTO sync_runs
+                    (account_id, started_at, finished_at, fetched, flags_changed, gone,
+                     failed_folders, cancelled, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    account_id,
+                    started_at,
+                    finished_at,
+                    *fetched as i64,
+                    *flags_changed as i64,
+                    *gone as i64,
+                    *failed_folders as i64,
+                    cancelled,
+                    error
                 ],
             )?;
         }
@@ -2074,6 +2273,91 @@ mod tests {
         let rebuilt = Archive::rebuild(dir.path()).unwrap();
         assert!(rebuilt.replay_report().problems.is_empty());
         assert_eq!(rebuilt.restored_by_uid(1, "Vraceno", 9).unwrap(), known);
+    }
+
+    #[test]
+    fn the_sync_log_is_kept_newest_first_and_survives_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, _, _) = archive_with_folders(dir.path());
+        let good = SyncRun {
+            account_id: 1,
+            started_at: 100,
+            finished_at: 130,
+            fetched: 7,
+            flags_changed: 2,
+            gone: 1,
+            ..SyncRun::default()
+        };
+        let bad = SyncRun {
+            account_id: 1,
+            started_at: 200,
+            finished_at: 201,
+            error: Some("login refused".into()),
+            ..SyncRun::default()
+        };
+        archive.record_sync(&good).unwrap();
+        archive.record_sync(&bad).unwrap();
+        let log = vec![bad, good];
+        assert_eq!(archive.sync_runs(10).unwrap(), log);
+        assert_eq!(archive.sync_runs(1).unwrap(), log[..1]);
+        drop(archive);
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(rebuilt.sync_runs(10).unwrap(), log);
+    }
+
+    #[test]
+    fn an_archive_is_copied_whole_and_the_original_can_then_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let hash = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(Event::UidValiditySet {
+            folder_id: inbox,
+            uidvalidity: 1,
+            at: 100,
+        });
+        batch.push(Event::LocationSeen {
+            folder_id: inbox,
+            uidvalidity: 1,
+            uid: 1,
+            hash,
+            flags: Vec::new(),
+            internal_date: None,
+            at: 100,
+        });
+        archive.commit(batch).unwrap();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let copy_dir = elsewhere.path().join("kopija");
+        let mut steps = Vec::new();
+        archive
+            .copy_to(&copy_dir, &mut |copied, total| steps.push((copied, total)))
+            .unwrap();
+        let total = archive.disk_bytes().unwrap();
+        assert_eq!(steps.first(), Some(&(0, total)));
+        assert_eq!(steps.last(), Some(&(total, total)));
+        // A place that already holds something is not written over.
+        assert!(matches!(
+            archive.copy_to(&copy_dir, &mut |_, _| {}),
+            Err(ArchiveError::NotEmpty(_))
+        ));
+
+        let copy = Archive::open(&copy_dir).unwrap();
+        assert!(copy.replay_report().problems.is_empty());
+        assert_eq!(copy.stats().unwrap(), archive.stats().unwrap());
+        assert_eq!(copy.read_message(&hash).unwrap(), MESSAGE_A);
+        assert!(copy.packs().verify().unwrap().is_ok());
+
+        // The original cannot be removed while it is open.
+        assert!(matches!(
+            Archive::remove_files(dir.path()),
+            Err(ArchiveError::Locked)
+        ));
+        drop(archive);
+        Archive::remove_files(dir.path()).unwrap();
+        assert!(!dir.path().exists());
+        assert_eq!(copy.read_message(&hash).unwrap(), MESSAGE_A);
     }
 
     #[test]

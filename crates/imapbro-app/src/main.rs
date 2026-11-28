@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account_view;
+mod archive_view;
 mod discover;
 mod folders;
 mod images;
@@ -39,6 +40,7 @@ use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
 use crate::account_view::{AccountsEvent, AccountsView};
+use crate::archive_view::{ArchiveEvent, ArchiveView};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
@@ -631,6 +633,9 @@ struct MainView {
     /// The accounts screen, while it is open over the window.
     account_form: Option<Entity<AccountsView>>,
     _account_subscription: Option<Subscription>,
+    /// The archive screen, while it is open over the window.
+    archive_view: Option<Entity<ArchiveView>>,
+    _archive_subscription: Option<Subscription>,
     /// Folders on the server waiting for the user's yes or no.
     pending: Vec<PendingFolder>,
     /// Whether a job is changing the archive right now.
@@ -722,6 +727,8 @@ impl MainView {
             _restore_subscription: None,
             account_form: None,
             _account_subscription: None,
+            archive_view: None,
+            _archive_subscription: None,
             pending,
             working: false,
             job_status: None,
@@ -1013,6 +1020,87 @@ impl MainView {
             }));
         self.restore = Some(view);
         cx.notify();
+    }
+
+    /// Opens the archive screen.
+    fn open_archive_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working || self.archive_view.is_some() {
+            return;
+        }
+        let dir = self.dir.clone();
+        let archive = self.archive.clone();
+        let view = cx.new(|cx| ArchiveView::new(dir, archive, window, cx));
+        self._archive_subscription = Some(cx.subscribe_in(
+            &view,
+            window,
+            |this, view, event: &ArchiveEvent, window, cx| {
+                match event {
+                    ArchiveEvent::Closed => {
+                        this.archive_view = None;
+                        this._archive_subscription = None;
+                    }
+                    ArchiveEvent::Moved(destination) => {
+                        let note = this.switch_archive(destination, window, cx);
+                        let dir = this.dir.clone();
+                        view.update(cx, |view, cx| view.moved(dir, note, cx));
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        self.archive_view = Some(view);
+        cx.notify();
+    }
+
+    /// Goes over to the checked copy of the archive at `destination` and
+    /// removes the archive that was open until now. Returns what to tell the
+    /// user.
+    fn switch_archive(
+        &mut self,
+        destination: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SharedString {
+        let copy = match Archive::open_read_only(destination) {
+            Ok(copy) => copy,
+            Err(error) => {
+                return format!(
+                    "Kopija je na {}, ali je nije moguće otvoriti ({}); arhiva ostaje gdje je \
+                     bila.",
+                    destination.display(),
+                    error_chain(&error)
+                )
+                .into();
+            }
+        };
+        let old = std::mem::replace(&mut self.dir, destination.to_path_buf());
+        // Replacing the handle closes the old archive's files.
+        *self.archive.borrow_mut() = copy;
+        self.title = format!("ImapBro — {}", self.dir.display()).into();
+        window.set_window_title(&self.title);
+        let mut settings = Settings::load();
+        let key = |dir: &Path| dir.to_string_lossy().into_owned();
+        if let Some(kept) = settings.archives.remove(&key(&old)) {
+            settings.archives.insert(key(&self.dir), kept);
+        }
+        settings.last_archive = Some(key(&self.dir));
+        settings.save();
+        self.reload_folders(cx);
+        self.refresh_list(cx);
+        match Archive::remove_files(&old) {
+            Ok(()) => format!(
+                "Arhiva je premještena u {}. Stara mapa je obrisana.",
+                self.dir.display()
+            ),
+            Err(error) => format!(
+                "Arhiva je premještena u {}, ali staru mapu {} nije bilo moguće obrisati \
+                 ({}); obrišite je ručno.",
+                self.dir.display(),
+                old.display(),
+                error_chain(&error)
+            ),
+        }
+        .into()
     }
 
     /// Opens the accounts screen, on the account selected in the tree.
@@ -1405,6 +1493,7 @@ impl MainView {
         self.page.is_some()
             && self.restore.is_none()
             && self.account_form.is_none()
+            && self.archive_view.is_none()
             && self.confirm_delete.is_none()
             && !self.page_covered
             && self.preview.as_ref().is_some_and(|preview| {
@@ -2341,26 +2430,52 @@ impl Render for MainView {
                             .text_color(status_color)
                             .child(status),
                     )
+                    // The actions stand apart from the search: they are about
+                    // the archive, not about what is being looked for.
                     .child(
-                        Button::new("accounts")
-                            .label("Računi…")
-                            .disabled(self.working || self.restore.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_account_form(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("sync")
-                            .label("Sinkroniziraj")
-                            .disabled(self.working || self.restore.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
-                    )
-                    .child(
-                        Button::new("restore")
-                            .label("Vrati poštu…")
-                            .disabled(self.working || self.restore.is_some())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_restore(window, cx)),
+                        div()
+                            .flex_none()
+                            .ml_3()
+                            .pl_5()
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("sync")
+                                    .primary()
+                                    .icon(Icon::new(assets::IconName::RefreshCw))
+                                    .label("Sinkroniziraj")
+                                    .disabled(self.working || self.restore.is_some())
+                                    .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
+                            )
+                            .child(
+                                Button::new("restore")
+                                    .icon(Icon::new(assets::IconName::Undo2))
+                                    .label("Vrati poštu…")
+                                    .disabled(self.working || self.restore.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_restore(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("accounts")
+                                    .icon(Icon::new(assets::IconName::Users))
+                                    .label("Računi…")
+                                    .disabled(self.working || self.restore.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_account_form(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("archive")
+                                    .icon(Icon::new(assets::IconName::HardDrive))
+                                    .label("Arhiva…")
+                                    .disabled(self.working || self.restore.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_archive_view(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -2408,6 +2523,7 @@ impl Render for MainView {
             .children(self.render_job_bar(cx))
             .children(self.render_confirm(cx))
             .children(self.account_form.clone())
+            .children(self.archive_view.clone())
     }
 }
 
@@ -2457,7 +2573,11 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
             _ => path = Some(PathBuf::from(argument)),
         }
     }
-    let path = path.ok_or("Pokrenite s putanjom arhive: imapbro-app <mapa arhive>")?;
+    let mut settings = Settings::load();
+    // Started without an archive: the one that was open last.
+    let path = path
+        .or_else(|| settings.last_archive.as_deref().map(PathBuf::from))
+        .ok_or("Pokrenite s putanjom arhive: imapbro-app <mapa arhive>")?;
     let cannot_open = |error: ArchiveError| {
         format!(
             "Arhivu {} nije moguće otvoriti: {}",
@@ -2480,6 +2600,11 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
         Err(error) => return Err(cannot_open(error)),
     }
     let archive = Archive::open_read_only(&path).map_err(cannot_open)?;
+    let opened = path.to_string_lossy().into_owned();
+    if settings.last_archive.as_deref() != Some(opened.as_str()) {
+        settings.last_archive = Some(opened);
+        settings.save();
+    }
     let title = format!("ImapBro — {}", path.display()).into();
     Ok((archive, path, title, start))
 }

@@ -196,6 +196,16 @@ backslash escapes inside a heredoc do not survive.
 - "Pronađi poslužitelj" (`discover.rs`) runs only on the user's click and
   sends only the address's domain: to the domain's own autoconfig, to
   Mozilla's provider list, and as connection attempts to `imap.`/`mail.`.
+- Every sync of an account ends with `Event::SyncFinished`, well or badly;
+  the `sync_runs` table is the log the app's "Arhiva" screen shows. It is a
+  record for the user only: nothing reads it to decide anything.
+- Moving an archive (`jobs::spawn_move_archive`) never works on the original:
+  `Archive::copy_to` copies the packs and writes the database with `VACUUM
+  INTO` under the writer's lock, the copy is opened, verified and compared,
+  the window switches to it, and only then `Archive::remove_files` deletes
+  the old directory. A failure at any point leaves the original as it was.
+- The app opens the archive named on the command line, or else the one it had
+  open last (`Settings::last_archive`).
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 
