@@ -12,6 +12,7 @@ mod jobs;
 mod page;
 mod restore_view;
 mod settings;
+mod theme;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -61,6 +62,22 @@ fn local_time(unix_seconds: Option<i64>) -> String {
     unix_seconds
         .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
         .map(|time| time.format(i18n::date_time_format()).to_string())
+        .unwrap_or_default()
+}
+
+/// A date for the message list: without the year while it is this year's.
+fn list_time(unix_seconds: Option<i64>, now: chrono::DateTime<Local>) -> String {
+    use chrono::Datelike as _;
+    unix_seconds
+        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .map(|time| {
+            let format = if time.year() == now.year() {
+                i18n::short_date_time_format()
+            } else {
+                i18n::date_time_format()
+            };
+            time.format(format).to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -166,16 +183,40 @@ impl ListDelegate for Messages {
             _ => t!("(no subject)").to_owned(),
         };
         let mut second = div().flex().items_center().gap_2().child(if row.unread {
-            // Unread on the server at the last sync: bold, like a mail
-            // program shows it.
+            // Unread on the server at the last sync: darker and heavier, like
+            // a mail program shows it.
             div()
                 .flex_1()
                 .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(subject)
         } else {
             div().flex_1().truncate().text_color(muted).child(subject)
         });
+        let mut first = div().flex().items_center().gap_2().child({
+            let sender = div().flex_1().truncate().child(sender);
+            if row.unread {
+                sender.font_weight(FontWeight::BOLD)
+            } else {
+                sender.font_weight(FontWeight::MEDIUM)
+            }
+        });
+        if row.unread {
+            first = first.child(
+                div()
+                    .flex_none()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(cx.theme().primary),
+            );
+        }
+        first = first.child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(muted)
+                .child(list_time(row.date, Local::now())),
+        );
         if row.attachments > 0 {
             second = second.child(
                 Icon::new(assets::IconName::Paperclip)
@@ -186,40 +227,33 @@ impl ListDelegate for Messages {
         Some(
             ListItem::new(ix.row)
                 .selected(self.selected == Some(ix.row))
-                .py_0p5()
+                .h(px(54.))
+                .py_0()
+                .px(px(13.))
                 .rounded_none()
                 .border_b_1()
-                .border_color(cx.theme().border)
+                // Lighter than the lines between the columns: rows are a
+                // list, not a grid.
+                .border_color(cx.theme().border.opacity(0.5))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
                         .w_full()
-                        .text_sm()
-                        // The two lines of a message belong together.
-                        .line_height(px(17.))
+                        .h_full()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap_2()
-                                .child({
-                                    let sender = div().flex_1().truncate().child(sender);
-                                    if row.unread {
-                                        sender.font_weight(FontWeight::BOLD)
-                                    } else {
-                                        sender
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(local_time(row.date)),
-                                ),
-                        )
-                        .child(second),
+                                .flex_col()
+                                .gap(px(2.))
+                                .text_sm()
+                                .line_height(px(18.))
+                                .child(first)
+                                .child(second),
+                        ),
                 ),
         )
     }
@@ -2063,8 +2097,9 @@ impl MainView {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(92.))
+                            .w(px(80.))
                             .flex_none()
+                            .text_sm()
                             .text_color(muted)
                             .child(t!("Attachments:")),
                     )
@@ -2337,6 +2372,12 @@ impl Render for MainView {
             let muted = cx.theme().muted_foreground;
             let icon = row.map_or(assets::IconName::Folder, |row| row.icon);
             let mut name = div().flex_1().truncate().child(entry.item().label.clone());
+            // The selected row is marked in the accent, and not by its
+            // background alone.
+            let mark = if selected { cx.theme().primary } else { muted };
+            if selected {
+                name = name.font_weight(FontWeight::SEMIBOLD);
+            }
             // An account opens and closes on its arrow; the rest of its row
             // selects it, like any other row. Other rows keep the arrow's room
             // empty so that icons line up.
@@ -2378,22 +2419,23 @@ impl Render for MainView {
                 .gap_1()
                 .w_full()
                 .child(arrow)
-                .child(Icon::new(icon).xsmall())
+                .child(Icon::new(icon).xsmall().text_color(mark))
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
-            if let Some(messages) = row.and_then(|row| row.messages) {
+            // An empty folder says so by having no number.
+            if let Some(messages) = row.and_then(|row| row.messages).filter(|count| *count > 0) {
                 line = line.child(
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(muted)
+                        .text_color(mark)
                         .child(messages.to_string()),
                 );
             }
             ListItem::new(ix)
                 .selected(selected)
                 .py_0()
-                .h(px(24.))
+                .h(px(28.))
                 .pl(px(4. + 14. * row.map_or(0, |row| row.depth) as f32))
                 .child(line)
                 .on_click(move |_, _, cx| {
@@ -2735,6 +2777,7 @@ fn main() {
             .filter(|font| !font.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_FONT.to_owned());
         Theme::global_mut(cx).font_family = font.into();
+        theme::apply(cx);
         let options = WindowOptions {
             window_bounds: Some(window_bounds(&settings, cx)),
             ..TitleBar::window_options()

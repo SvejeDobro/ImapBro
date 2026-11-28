@@ -166,6 +166,15 @@ pub fn date_time_format() -> &'static str {
     }
 }
 
+/// How a date and time of the current year are written where room is
+/// short: without the year.
+pub fn short_date_time_format() -> &'static str {
+    match language() {
+        Language::English => "%b %-d, %H:%M",
+        Language::Croatian => "%d.%m. %H:%M",
+    }
+}
+
 /// Text in the user's language; see the module's description.
 macro_rules! t {
     ($text:literal) => {
