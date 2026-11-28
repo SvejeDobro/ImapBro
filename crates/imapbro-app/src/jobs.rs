@@ -482,14 +482,32 @@ fn run_move_archive(
     Ok(())
 }
 
+/// How far a check of the archive has got, or how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyStep {
+    Read { read: u64, total: u64 },
+    Done(Result<String, String>),
+}
+
 /// Reads every record of the archive and checks it against its hash.
-pub fn spawn_verify(dir: PathBuf) -> oneshot::Receiver<Result<String, String>> {
-    in_background(move || {
-        let archive = Archive::open_read_only(&dir)
+pub fn spawn_verify(dir: PathBuf) -> UnboundedReceiver<VerifyStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let done = run_verify(&dir, &sender);
+        let _ = sender.unbounded_send(VerifyStep::Done(done));
+    });
+    receiver
+}
+
+fn run_verify(dir: &PathBuf, sender: &UnboundedSender<VerifyStep>) -> Result<String, String> {
+    {
+        let archive = Archive::open_read_only(dir)
             .map_err(|error| format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)))?;
         let report = archive
             .packs()
-            .verify()
+            .verify_with(&mut |read, total| {
+                let _ = sender.unbounded_send(VerifyStep::Read { read, total });
+            })
             .map_err(|error| format!("Provjera nije uspjela: {}", error_chain(&error)))?;
         if report.is_ok() {
             Ok(format!(
@@ -503,7 +521,7 @@ pub fn spawn_verify(dir: PathBuf) -> oneshot::Receiver<Result<String, String>> {
                 report.problems.len()
             ))
         }
-    })
+    }
 }
 
 /// Deletes a message from the archive and erases it from the pack files.

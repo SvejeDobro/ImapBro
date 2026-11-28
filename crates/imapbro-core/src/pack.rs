@@ -642,8 +642,26 @@ impl PackStore {
     /// Damage is collected in the report; only a failure to list the store
     /// directory is returned as an error.
     pub fn verify(&self) -> Result<VerifyReport> {
+        self.verify_with(&mut |_, _| {})
+    }
+
+    /// [`Self::verify`], telling `progress` now and then how many bytes of
+    /// the packs have been read and how many there are.
+    pub fn verify_with(&self, progress: &mut dyn FnMut(u64, u64)) -> Result<VerifyReport> {
+        /// Records between two reports of progress.
+        const STEP: u64 = 200;
         let mut report = VerifyReport::default();
-        for pack_id in self.pack_ids()? {
+        let pack_ids = self.pack_ids()?;
+        let mut sizes = Vec::with_capacity(pack_ids.len());
+        for pack_id in &pack_ids {
+            sizes.push(self.pack_len(*pack_id)?.unwrap_or(0));
+        }
+        let total: u64 = sizes.iter().sum();
+        let mut before = 0;
+        progress(0, total);
+        for (pack_id, size) in pack_ids.into_iter().zip(sizes) {
+            let pack_start = before;
+            before += size;
             report.packs += 1;
             let scan = match self.scan_inner(pack_id, FIRST_RECORD_OFFSET, true) {
                 Ok(scan) => scan,
@@ -658,10 +676,14 @@ impl PackStore {
                         report.records += 1;
                         report.raw_bytes += info.raw_len;
                         report.stored_bytes += info.stored_len;
+                        if report.records % STEP == 0 {
+                            progress((pack_start + info.end_offset()).min(total), total);
+                        }
                     }
                     Err(error) => report.problems.push(error),
                 }
             }
+            progress(before, total);
         }
         Ok(report)
     }

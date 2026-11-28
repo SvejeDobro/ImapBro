@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use imapbro_core::archive::{Stats, SyncRun};
 
-use crate::jobs::{self, MoveStep};
+use crate::jobs::{self, MoveStep, VerifyStep};
 use crate::{NO_OPEN_VARIABLE, SharedArchive, local_time, readable_size};
 
 /// How many syncs the log shows.
@@ -36,7 +36,7 @@ pub enum ArchiveEvent {
 enum Busy {
     Copying { copied: u64, total: u64 },
     CheckingCopy,
-    Verifying,
+    Verifying { read: u64, total: u64 },
 }
 
 pub struct ArchiveView {
@@ -52,6 +52,8 @@ pub struct ArchiveView {
     busy: Option<Busy>,
     problem: Option<SharedString>,
     note: Option<SharedString>,
+    /// How the last integrity check ended, and whether that is good news.
+    verified: Option<(SharedString, bool)>,
     _task: Option<Task<()>>,
 }
 
@@ -110,6 +112,7 @@ impl ArchiveView {
             busy: None,
             problem: None,
             note: None,
+            verified: None,
             _task: None,
         };
         view.reload();
@@ -248,22 +251,31 @@ impl ArchiveView {
         }
         self.problem = None;
         self.note = None;
+        self.verified = None;
         self.confirming = None;
-        self.busy = Some(Busy::Verifying);
-        let verifying = jobs::spawn_verify(self.dir.clone());
+        self.busy = Some(Busy::Verifying { read: 0, total: 0 });
+        let mut steps = jobs::spawn_verify(self.dir.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
-            let verified = verifying
-                .await
-                .unwrap_or_else(|_| Err("Provjera je prekinuta.".to_owned()));
-            this.update(cx, |this, cx| {
-                this.busy = None;
-                match verified {
-                    Ok(note) => this.note = Some(note.into()),
-                    Err(problem) => this.problem = Some(problem.into()),
+            while let Some(step) = steps.next().await {
+                let updated = this.update(cx, |this, cx| {
+                    match step {
+                        VerifyStep::Read { read, total } => {
+                            this.busy = Some(Busy::Verifying { read, total });
+                        }
+                        VerifyStep::Done(verified) => {
+                            this.busy = None;
+                            match verified {
+                                Ok(note) => this.verified = Some((note.into(), true)),
+                                Err(problem) => this.verified = Some((problem.into(), false)),
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
                 }
-                cx.notify();
-            })
-            .ok();
+            }
         }));
         cx.notify();
     }
@@ -520,15 +532,7 @@ impl Render for ArchiveView {
                         .child("Provjeravam kopiju; stara mapa je još netaknuta…"),
                 );
             }
-            Some(Busy::Verifying) => {
-                body = body.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Čitam i provjeravam svaku poruku u arhivi…"),
-                );
-            }
-            None => {}
+            Some(Busy::Verifying { .. }) | None => {}
         }
         if let Some(problem) = &self.problem {
             body = body.child(
@@ -566,6 +570,45 @@ impl Render for ArchiveView {
                          Na velikoj arhivi traje nekoliko minuta.",
                     )),
             )
+            .children(match (&self.busy, &self.verified) {
+                // Right under the button that started it.
+                (Some(Busy::Verifying { read, total }), _) => {
+                    let percent = if *total == 0 {
+                        0.
+                    } else {
+                        *read as f32 * 100. / *total as f32
+                    };
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Progress::new("verify-progress")
+                                    .color(cx.theme().green)
+                                    .value(percent),
+                            )
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "Provjeravam: {} od {}",
+                                readable_size(*read),
+                                readable_size(*total)
+                            )))
+                            .into_any_element(),
+                    )
+                }
+                (_, Some((text, good))) => Some(
+                    div()
+                        .text_sm()
+                        .text_color(if *good {
+                            cx.theme().green
+                        } else {
+                            cx.theme().red
+                        })
+                        .child(text.clone())
+                        .into_any_element(),
+                ),
+                _ => None,
+            })
             .child(section("Zadnje sinkronizacije"))
             .child(self.render_runs(cx));
 
