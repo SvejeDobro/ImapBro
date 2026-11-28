@@ -36,9 +36,9 @@ const BASE: &str = "imapbro://message/";
 const POLICY: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'";
 
 /// What the page looks like before the message's own styling has its say.
-const BASE_STYLE: &str = "<style>html{background:#fff}body{margin:12px;color:#1b1b1b;\
+const BASE_STYLE: &str = "<style>html{background:#fff}body{margin:20px 24px;color:#1b1b1b;\
     font:14px/1.45 'IBM Plex Sans','Segoe UI',sans-serif;overflow-wrap:anywhere}\
-    img{max-width:100%;height:auto}a{color:#0b57d0}</style>";
+    img{max-width:100%;height:auto}a{color:#2f5fd0}</style>";
 
 /// A picture the page may show.
 pub struct Picture {

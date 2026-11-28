@@ -30,6 +30,7 @@ use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListSta
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
@@ -302,6 +303,10 @@ const SAVE_DIR_VARIABLE: &str = "IMAPBRO_SAVE_DIR";
 struct Preview {
     /// The message in the archive; `None` if it could not be read.
     hash: Option<ContentHash>,
+    /// The first sender's name and address, each if the message gives it.
+    sender_name: Option<String>,
+    sender_address: Option<String>,
+    /// Every sender, as written out for printing.
     from: String,
     to: String,
     cc: String,
@@ -1376,6 +1381,27 @@ impl MainView {
         cx.notify();
     }
 
+    /// What the selection in the folder column is called.
+    fn place_name(&self) -> SharedString {
+        let archive = self.archive.borrow();
+        let Some(account) = self.place.account else {
+            return t!("All messages").into();
+        };
+        if let Some(folder) = self.place.folder {
+            let folders = archive.folders(account).unwrap_or_default();
+            if let Some(folder) = folders.iter().find(|known| known.id == folder) {
+                return imap::display_name(&folder.path).into();
+            }
+        }
+        archive
+            .accounts()
+            .unwrap_or_default()
+            .iter()
+            .find(|known| known.id == account)
+            .map(|account| account.name.clone().into())
+            .unwrap_or_default()
+    }
+
     fn select_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.place = place;
         self.refresh_list(cx);
@@ -1465,6 +1491,11 @@ impl MainView {
                 Some(Preview {
                     hash: Some(hit.hash),
                     from: people(&parsed.from),
+                    sender_name: parsed.from.first().and_then(|sender| sender.name.clone()),
+                    sender_address: parsed
+                        .from
+                        .first()
+                        .and_then(|sender| sender.address.clone()),
                     to: people(&parsed.to),
                     cc: people(&parsed.cc),
                     date: local_time(parsed.date.or(hit.date)),
@@ -1496,6 +1527,8 @@ impl MainView {
             }
             Err(error) => Some(Preview {
                 hash: None,
+                sender_name: None,
+                sender_address: None,
                 from: String::new(),
                 to: String::new(),
                 cc: String::new(),
@@ -2003,135 +2036,41 @@ impl MainView {
             return div()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_3()
                 .text_color(muted)
+                .child(
+                    Icon::new(assets::IconName::Mail)
+                        .size(px(40.))
+                        .text_color(muted.opacity(0.6)),
+                )
                 .child(t!("Select a message"))
                 .into_any_element();
         };
-        let line = |label: &'static str, value: &str| {
-            div()
-                .flex()
-                .gap_2()
-                .text_sm()
-                .child(div().w(px(80.)).flex_none().text_color(muted).child(label))
-                .child(div().flex_1().child(value.to_owned()))
-        };
+        let border = cx.theme().border;
+        // On the window's own background: the details open the message, they
+        // are not a bar above it.
         let mut header = div()
             .flex()
             .flex_col()
-            .gap_0p5()
-            .p_3()
+            .gap_4()
+            .px(px(24.))
+            .pt(px(20.))
             .border_b_1()
-            .border_color(cx.theme().border)
-            // The same shade as the folder column: the message's details
-            // frame the message, they are not part of it.
-            .bg(cx.theme().secondary.opacity(0.45))
-            .child(
-                div()
-                    .pb_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(preview.subject.clone()),
-            )
-            .child(line(t!("From:"), &preview.from))
-            .child(line(t!("To:"), &preview.to));
-        if !preview.cc.is_empty() {
-            header = header.child(line(t!("Cc:"), &preview.cc));
-        }
-        header = header.child(line(t!("Date:"), &preview.date));
-        if !preview.archived.is_empty() {
-            header = header.child(line(t!("Archived:"), &preview.archived));
-        }
-        if !preview.places.is_empty() {
-            header = header.child(line(t!("Folder:"), &preview.places.join("; ")));
-        }
-        if !preview.attachments.is_empty() {
-            let mut files = div().flex().flex_wrap().gap_2();
-            for (index, (name, size)) in preview.attachments.iter().enumerate() {
-                let name = if name.is_empty() {
-                    t!("(no name)")
-                } else {
-                    name
-                };
-                let opens = opens_directly(name);
-                files = files.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(
-                            Button::new(SharedString::from(format!("attachment-{index}")))
-                                .small()
-                                .child({
-                                    let (kind, colour) = file_badge(name);
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(rgb(colour))
-                                                .text_color(rgb(0xFFFFFF))
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .child(kind),
-                                        )
-                                        .child(format!("{name} · {}", readable_size(*size)))
-                                })
-                                .tooltip(if opens { t!("Open") } else { t!("Save as…") })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_attachment(index, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("save-{index}")))
-                                .small()
-                                .ghost()
-                                .label(t!("Save"))
-                                .tooltip(t!("Save as…"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_attachment(index, cx)
-                                })),
-                        ),
-                );
-            }
-            header = header.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(80.))
-                            .flex_none()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(t!("Attachments:")),
-                    )
-                    .child(files),
-            );
-        }
+            .border_color(border);
+        let mut title = div().flex().items_start().gap_2().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(20.))
+                .line_height(px(28.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(preview.subject.clone()),
+        );
         if preview.hash.is_some() {
-            let mut views = vec![(BodyView::Text, t!("Text"))];
-            if preview.html.is_some() {
-                views.insert(0, (BodyView::Original, t!("Original layout")));
-            }
-            views.push((BodyView::Headers, t!("Headers")));
-            views.push((BodyView::Source, t!("Message source")));
-            let mut tools = div().flex().flex_wrap().items_center().gap_1();
-            for (index, (view, label)) in views.into_iter().enumerate() {
-                let mut button = Button::new(SharedString::from(format!("view-{index}")))
-                    .small()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_body(view, cx)));
-                if view != preview.view {
-                    button = button.ghost();
-                }
-                tools = tools.child(button);
-            }
-            tools = tools
-                .child(div().w(px(12.)))
+            title = title
                 .child(
                     Button::new("save-eml")
                         .small()
@@ -2151,7 +2090,186 @@ impl MainView {
                         ))
                         .on_click(cx.listener(|this, _, _, cx| this.print_message(cx))),
                 );
-            header = header.child(tools);
+        }
+        header = header.child(title);
+
+        if preview.hash.is_some() {
+            let name = preview
+                .sender_name
+                .clone()
+                .or_else(|| preview.sender_address.clone())
+                .unwrap_or_default();
+            let mut who = div().flex().items_baseline().gap_2().child(
+                div()
+                    .truncate()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            );
+            if let (Some(_), Some(address)) = (&preview.sender_name, &preview.sender_address) {
+                who = who.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(address.clone()),
+                );
+            }
+            let mut lines = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_sm()
+                .child(who);
+            if !preview.to.is_empty() {
+                lines = lines.child(
+                    div()
+                        .text_color(muted)
+                        .child(t!("To: {people}", people = preview.to)),
+                );
+            }
+            if !preview.cc.is_empty() {
+                lines = lines.child(
+                    div()
+                        .text_color(muted)
+                        .child(t!("Cc: {people}", people = preview.cc)),
+                );
+            }
+            let mut when = div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .text_sm()
+                .child(preview.date.clone());
+            if !preview.archived.is_empty() {
+                when = when.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("Archived {time}", time = preview.archived)),
+                );
+            }
+            header = header.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(avatar::sender(
+                        preview.sender_name.as_deref(),
+                        preview.sender_address.as_deref(),
+                        40.,
+                    ))
+                    .child(lines)
+                    .child(when),
+            );
+        }
+
+        if !preview.places.is_empty() {
+            // One tag per folder the message is or was in.
+            let mut places = div().flex().flex_wrap().items_center().gap_2();
+            for place in &preview.places {
+                places = places.child(
+                    div()
+                        .h(px(24.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(cx.theme().secondary)
+                        .text_xs()
+                        .child(
+                            Icon::new(assets::IconName::Folder)
+                                .xsmall()
+                                .text_color(muted),
+                        )
+                        .child(place.clone()),
+                );
+            }
+            header = header.child(places);
+        }
+
+        if !preview.attachments.is_empty() {
+            let mut files = div().flex().flex_wrap().gap_2();
+            for (index, (name, size)) in preview.attachments.iter().enumerate() {
+                let name = if name.is_empty() {
+                    t!("(no name)")
+                } else {
+                    name
+                };
+                let opens = opens_directly(name);
+                let (kind, colour) = file_badge(name);
+                files = files.child(
+                    div()
+                        .h(px(48.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().secondary.opacity(0.4))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(colour))
+                                .text_color(rgb(0xFFFFFF))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .child(kind),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .text_sm()
+                                .line_height(px(17.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(readable_size(*size)),
+                                ),
+                        )
+                        .child(
+                            // What a click does is what the button says: only
+                            // files that cannot run anything are opened.
+                            Button::new(SharedString::from(format!("attachment-{index}")))
+                                .small()
+                                .ghost()
+                                .text_color(cx.theme().primary)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .label(if opens { t!("Open") } else { t!("Save as…") })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_attachment(index, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("save-{index}")))
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(assets::IconName::Download))
+                                .tooltip(t!("Save as…"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_attachment(index, cx)
+                                })),
+                        ),
+                );
+            }
+            header = header.child(files);
+        }
+
+        if preview.hash.is_some() {
             if preview.view == BodyView::Original && preview.remote_images > 0 {
                 let mut note = div()
                     .flex()
@@ -2181,6 +2299,32 @@ impl MainView {
                 }
                 header = header.child(note);
             }
+
+            // The ways to look at the message, as tabs on the header's edge.
+            let mut views = vec![(BodyView::Text, t!("Text"))];
+            if preview.html.is_some() {
+                views.insert(0, (BodyView::Original, t!("Original layout")));
+            }
+            views.push((BodyView::Headers, t!("Headers")));
+            views.push((BodyView::Source, t!("Message source")));
+            let selected = views
+                .iter()
+                .position(|(view, _)| *view == preview.view)
+                .unwrap_or(0);
+            let kinds: Vec<BodyView> = views.iter().map(|(view, _)| *view).collect();
+            header = header.child(
+                TabBar::new("body-views")
+                    .underline()
+                    .selected_index(selected)
+                    .children(views.iter().map(|(_, label)| Tab::new().label(*label)))
+                    .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                        if let Some(view) = kinds.get(*index) {
+                            this.show_body(*view, cx);
+                        }
+                    })),
+            );
+        } else {
+            header = header.child(div().h(px(4.)));
         }
 
         if self.shows_page()
@@ -2241,7 +2385,7 @@ impl MainView {
                     div()
                         .id("preview-text")
                         .size_full()
-                        .p_3()
+                        .p(px(24.))
                         .child(body)
                         .overflow_y_scrollbar(),
                 ),
@@ -2466,8 +2610,57 @@ impl Render for MainView {
         // The list, with what a right click on a message offers.
         let asker = cx.entity().downgrade();
         let list = self.list.clone();
+        let (shown, total) = {
+            let messages = self.list.read(cx).delegate();
+            (messages.rows.len(), messages.total)
+        };
+        let status: SharedString = match &self.problem {
+            Some(problem) => problem.clone(),
+            None if (shown as u64) < total => t!(
+                "{total} messages, {shown} loaded",
+                total = total,
+                shown = shown
+            )
+            .into(),
+            None => t!("{total} messages", total = total).into(),
+        };
+        let status_color = if self.problem.is_some() {
+            cx.theme().red
+        } else {
+            cx.theme().muted_foreground
+        };
+        // What the list is showing, and how much of it.
+        let strip = div()
+            .h(px(40.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.place_name()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .text_xs()
+                    .text_color(status_color)
+                    .child(status),
+            );
         let messages = div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .child(List::new(&self.list))
             // The menu may reach over the message; the web view would
             // cover it.
@@ -2502,25 +2695,12 @@ impl Render for MainView {
                 )
             });
 
-        let (shown, total) = {
-            let messages = self.list.read(cx).delegate();
-            (messages.rows.len(), messages.total)
-        };
-        let status: SharedString = match &self.problem {
-            Some(problem) => problem.clone(),
-            None if (shown as u64) < total => t!(
-                "{total} messages, {shown} loaded",
-                total = total,
-                shown = shown
-            )
-            .into(),
-            None => t!("{total} messages", total = total).into(),
-        };
-        let status_color = if self.problem.is_some() {
-            cx.theme().red
-        } else {
-            cx.theme().muted_foreground
-        };
+        let messages = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(strip)
+            .child(messages);
 
         div()
             .relative()
@@ -2538,23 +2718,21 @@ impl Render for MainView {
                     .p_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().child(Input::new(&self.search)))
                     .child(
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(status_color)
-                            .child(status),
+                        div().flex_1().max_w(px(560.)).child(
+                            Input::new(&self.search).prefix(
+                                Icon::new(assets::IconName::Search)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                        ),
                     )
                     // The actions stand apart from the search: they are about
                     // the archive, not about what is being looked for.
                     .child(
                         div()
                             .flex_none()
-                            .ml_3()
-                            .pl_5()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
+                            .ml_auto()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2568,6 +2746,7 @@ impl Render for MainView {
                             )
                             .child(
                                 Button::new("restore")
+                                    .outline()
                                     .icon(Icon::new(assets::IconName::Undo2))
                                     .label(t!("Restore mail…"))
                                     .disabled(self.working || self.restore.is_some())
@@ -2577,6 +2756,7 @@ impl Render for MainView {
                             )
                             .child(
                                 Button::new("accounts")
+                                    .outline()
                                     .icon(Icon::new(assets::IconName::Users))
                                     .label(t!("Accounts…"))
                                     .disabled(self.working || self.restore.is_some())
@@ -2586,6 +2766,7 @@ impl Render for MainView {
                             )
                             .child(
                                 Button::new("archive")
+                                    .outline()
                                     .icon(Icon::new(assets::IconName::HardDrive))
                                     .label(t!("Archive…"))
                                     .disabled(self.working || self.restore.is_some())

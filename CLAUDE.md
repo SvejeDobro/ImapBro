@@ -179,6 +179,12 @@ backslash escapes inside a heredoc do not survive.
   a table; per-message actions hang off its right-click menu, and anything
   destructive asks first in an overlay drawn by the app itself, which a script
   can click, unlike a system dialog.
+- Colours come from gpui-kit's theme; ours are one accent
+  (`theme::ACCENT`, put into the theme by `theme::apply`, which must run
+  again after anything that reloads the theme) and the palette of
+  `avatar.rs`, which marks a sender or an account with initials on a colour
+  that is always the same for the same address. Nothing else is a literal
+  colour.
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are
