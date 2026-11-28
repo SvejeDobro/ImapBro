@@ -56,9 +56,12 @@ gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
   stores how far into the packs it has got and catches up on open.
 - Schema changes are new entries in `archive::MIGRATIONS`; shipped entries and
   shipped `Event` variants are never edited.
-- Sync tracks UIDVALIDITY + last UID per folder and refreshes flags and
-  deletions on every run with `UID FETCH 1:* (FLAGS)`; CONDSTORE/QRESYNC is an
-  optimisation, never the only path.
+- Sync lists every UID with flags and size (`UID FETCH 1:* (UID FLAGS
+  RFC822.SIZE)`) and diffs that against the archive: unknown UIDs are fetched,
+  changed flags updated, missing UIDs marked gone. `last_uid` is informational.
+  CONDSTORE/QRESYNC may later make the listing cheaper but never replaces it.
+- Folders are opened with EXAMINE and messages fetched with `BODY.PEEK[]`; a
+  sync must not change anything on the server.
 - A message deleted on the server stays in the archive. Locations carry
   `first_seen_at` / `gone_at` so restore can target a point in time; the
   default restore is the state at the last sync.

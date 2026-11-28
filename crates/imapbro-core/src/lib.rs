@@ -9,6 +9,7 @@ pub mod credentials;
 mod hash;
 pub mod imap;
 pub mod pack;
+pub mod sync;
 
 pub use archive::Archive;
 pub use hash::{ContentHash, ParseHashError};

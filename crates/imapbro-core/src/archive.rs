@@ -7,7 +7,7 @@
 //! whatever the database has not seen: nothing after a clean shutdown, the
 //! last batch after a crash, everything when the database file is missing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -664,6 +664,36 @@ impl Archive {
         });
         self.commit(batch)?;
         Ok(id)
+    }
+
+    /// Sets whether a folder is archived.
+    pub fn select_folder(&mut self, folder_id: i64, selected: bool) -> Result<()> {
+        let mut batch = Batch::new();
+        batch.push(Event::FolderSelected {
+            id: folder_id,
+            selected,
+        });
+        self.commit(batch)
+    }
+
+    /// Flags by UID of the messages that were in the folder at the last sync.
+    pub fn live_locations(
+        &self,
+        folder_id: i64,
+        uidvalidity: u32,
+    ) -> Result<HashMap<u32, Vec<String>>> {
+        let mut statement = self.db.prepare(
+            "SELECT uid, flags FROM locations
+             WHERE folder_id = ?1 AND uidvalidity = ?2 AND gone_at IS NULL",
+        )?;
+        let rows = statement.query_map(params![folder_id, uidvalidity], |row| {
+            let flags: String = row.get(1)?;
+            Ok((
+                row.get(0)?,
+                flags.split_whitespace().map(str::to_owned).collect(),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn next_id(&self, table: &'static str) -> Result<i64> {

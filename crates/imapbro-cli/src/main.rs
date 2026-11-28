@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Security, now};
 use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
 use imapbro_core::pack::{PackStore, TailAction};
+use imapbro_core::sync::{self, SyncOptions};
 use imapbro_core::{Archive, PACKS_DIR, credentials};
 
 /// Environment variable that supplies the account password, for scripts.
@@ -43,6 +44,33 @@ enum Command {
         archive: PathBuf,
         /// Account id, as shown by `info`
         account: i64,
+        #[command(flatten)]
+        connection: ConnectionOptions,
+    },
+    /// Choose which folders of an account are archived
+    ///
+    /// Works on the folders recorded by `folders`; run that first.
+    Select {
+        /// Archive directory
+        archive: PathBuf,
+        /// Account id, as shown by `info`
+        account: i64,
+        /// Folder names, as shown by `folders`
+        folders: Vec<String>,
+        /// Every folder of the account
+        #[arg(long, conflicts_with = "folders")]
+        all: bool,
+        /// Stop archiving these folders; what is already archived stays
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Fetch new mail and record changes in every selected folder
+    Sync {
+        /// Archive directory
+        archive: PathBuf,
+        /// Only this account
+        #[arg(long)]
+        account: Option<i64>,
         #[command(flatten)]
         connection: ConnectionOptions,
     },
@@ -157,6 +185,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             account,
             connection,
         } => block_on(folders(&archive, account, connection.certificates())),
+        Command::Select {
+            archive,
+            account,
+            folders,
+            all,
+            remove,
+        } => select(&archive, account, &folders, all, !remove),
+        Command::Sync {
+            archive,
+            account,
+            connection,
+        } => block_on(sync_archive(&archive, account, connection.certificates())),
         Command::Verify { archive } => verify(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
     }
@@ -288,6 +328,130 @@ async fn folders(dir: &Path, account_id: i64, certificates: CertificateCheck) ->
     }
     let _ = connection.logout().await;
     Ok(ExitCode::SUCCESS)
+}
+
+fn select(
+    dir: &Path,
+    account_id: i64,
+    names: &[String],
+    all: bool,
+    selected: bool,
+) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let known = archive.folders(account_id)?;
+    if known.is_empty() {
+        bail!("no folders are recorded for account {account_id}; run `imapbro folders` first");
+    }
+    if !all && names.is_empty() {
+        bail!("name the folders, or use --all");
+    }
+    let mut chosen = Vec::new();
+    for folder in &known {
+        let display = imap::display_name(&folder.path);
+        if all
+            || names
+                .iter()
+                .any(|name| *name == display || *name == folder.path)
+        {
+            chosen.push((folder, display));
+        }
+    }
+    for name in names {
+        let found = chosen
+            .iter()
+            .any(|(folder, display)| name == display || *name == folder.path);
+        if !found {
+            bail!("account {account_id} has no folder named {name:?}");
+        }
+    }
+    for (folder, display) in chosen {
+        if folder.selected != selected {
+            archive.select_folder(folder.id, selected)?;
+        }
+        let mark = if selected { "x" } else { " " };
+        println!("[{mark}] {display}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn sync_archive(
+    dir: &Path,
+    only: Option<i64>,
+    certificates: CertificateCheck,
+) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let mut clean = report_recovery(&archive);
+    let accounts: Vec<Account> = archive
+        .accounts()?
+        .into_iter()
+        .filter(|account| only.is_none_or(|id| account.id == id))
+        .collect();
+    if accounts.is_empty() {
+        bail!("there is no account to sync");
+    }
+
+    for account in accounts {
+        println!("{}:", account.name);
+        let mut connection = match connect(&account, certificates).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("  error: {error:#}");
+                clean = false;
+                continue;
+            }
+        };
+        let outcomes = sync::sync_account(
+            &mut archive,
+            &mut connection,
+            account.id,
+            &SyncOptions::default(),
+            &mut |folder, progress| {
+                eprintln!(
+                    "  {}: {}/{}",
+                    imap::display_name(&folder.path),
+                    progress.fetched,
+                    progress.to_fetch
+                );
+            },
+        )
+        .await;
+        match outcomes {
+            Err(error) => {
+                eprintln!("  error: {:#}", anyhow::Error::from(error));
+                clean = false;
+            }
+            Ok(outcomes) => {
+                if outcomes.is_empty() {
+                    println!("  no folders are selected; choose some with `imapbro select`");
+                }
+                for outcome in outcomes {
+                    let name = imap::display_name(&outcome.folder.path);
+                    match outcome.result {
+                        Ok(report) => {
+                            let rescanned = if report.uidvalidity_changed {
+                                ", folder was recreated on the server"
+                            } else {
+                                ""
+                            };
+                            println!(
+                                "  {name}: {} new ({} bytes), {} flag changes, {} gone from the server{rescanned}",
+                                report.fetched,
+                                report.fetched_bytes,
+                                report.flags_changed,
+                                report.gone
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("  {name}: error: {:#}", anyhow::Error::from(error));
+                            clean = false;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = connection.logout().await;
+    }
+    Ok(exit_code(clean))
 }
 
 async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Connection> {

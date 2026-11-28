@@ -1,0 +1,620 @@
+//! Bringing the archive up to date with the server.
+//!
+//! For each selected folder the server's full list of UIDs and flags is
+//! compared with what the archive holds. That one cheap listing yields
+//! everything a sync has to do: messages the archive lacks are fetched, flags
+//! that differ are updated, and messages that are gone from the server are
+//! marked as gone (and kept). Messages are committed in batches, so an
+//! interrupted sync continues where it stopped.
+
+use crate::Archive;
+use crate::archive::{ArchiveError, Batch, Event, Folder, now};
+use crate::imap::{Connection, ImapError, RemoteMessage};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Imap(#[from] ImapError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SyncOptions {
+    /// Most messages fetched and committed in one go.
+    pub batch_messages: usize,
+    /// Most message bytes fetched in one go. A single larger message is still
+    /// fetched, on its own.
+    pub batch_bytes: u64,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            batch_messages: 100,
+            batch_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// What a sync did to one folder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FolderReport {
+    /// Messages downloaded and recorded in this folder.
+    pub fetched: u64,
+    pub fetched_bytes: u64,
+    /// Archived messages whose flags changed on the server.
+    pub flags_changed: u64,
+    /// Archived messages that are no longer in the folder on the server.
+    pub gone: u64,
+    /// The server gave the folder a new UIDVALIDITY, so it was scanned afresh.
+    pub uidvalidity_changed: bool,
+    /// Messages that disappeared between being listed and being fetched.
+    pub vanished: u64,
+}
+
+/// How far the download of a folder has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub fetched: u64,
+    pub to_fetch: u64,
+}
+
+/// The result of syncing one folder of an account.
+#[derive(Debug)]
+pub struct FolderOutcome {
+    pub folder: Folder,
+    pub result: Result<FolderReport, SyncError>,
+}
+
+/// Syncs every selected folder of an account.
+///
+/// The folder list is refreshed from the server first. A folder that fails
+/// does not stop the others; its error is in its outcome.
+pub async fn sync_account(
+    archive: &mut Archive,
+    connection: &mut Connection,
+    account_id: i64,
+    options: &SyncOptions,
+    progress: &mut dyn FnMut(&Folder, Progress),
+) -> Result<Vec<FolderOutcome>, SyncError> {
+    for listed in connection.list_folders().await? {
+        if listed.selectable {
+            archive.see_folder(
+                account_id,
+                &listed.name,
+                listed.delimiter.as_deref(),
+                listed.special_use,
+            )?;
+        }
+    }
+
+    let mut outcomes = Vec::new();
+    for folder in archive.folders(account_id)? {
+        if !folder.selected {
+            continue;
+        }
+        let result = sync_folder(archive, connection, &folder, options, &mut |update| {
+            progress(&folder, update)
+        })
+        .await;
+        outcomes.push(FolderOutcome { folder, result });
+    }
+    Ok(outcomes)
+}
+
+/// Syncs one folder.
+pub async fn sync_folder(
+    archive: &mut Archive,
+    connection: &mut Connection,
+    folder: &Folder,
+    options: &SyncOptions,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<FolderReport, SyncError> {
+    let mut report = FolderReport::default();
+
+    let mailbox = connection.examine(&folder.path).await?;
+    let uidvalidity = mailbox.uid_validity;
+    if folder.uidvalidity != Some(uidvalidity) {
+        report.uidvalidity_changed = folder.uidvalidity.is_some();
+        let mut batch = Batch::new();
+        batch.push(Event::UidValiditySet {
+            folder_id: folder.id,
+            uidvalidity,
+            at: now(),
+        });
+        archive.commit(batch)?;
+    }
+
+    let remote = if mailbox.exists == 0 {
+        Vec::new()
+    } else {
+        connection.list_messages().await?
+    };
+    let mut archived = archive.live_locations(folder.id, uidvalidity)?;
+
+    // Compare: what is new, what changed, what is gone.
+    let mut changes = Batch::new();
+    let mut missing: Vec<&RemoteMessage> = Vec::new();
+    for message in &remote {
+        match archived.remove(&message.uid) {
+            Some(mut flags) => {
+                flags.sort();
+                if flags != message.flags {
+                    report.flags_changed += 1;
+                    changes.push(Event::FlagsChanged {
+                        folder_id: folder.id,
+                        uidvalidity,
+                        uid: message.uid,
+                        flags: message.flags.clone(),
+                    });
+                }
+            }
+            None => missing.push(message),
+        }
+    }
+    let mut gone: Vec<u32> = archived.into_keys().collect();
+    gone.sort_unstable();
+    let at = now();
+    for uid in gone {
+        report.gone += 1;
+        changes.push(Event::LocationGone {
+            folder_id: folder.id,
+            uidvalidity,
+            uid,
+            at,
+        });
+    }
+    if !changes.is_empty() {
+        archive.commit(changes)?;
+    }
+
+    // Fetch what the archive lacks, a batch at a time.
+    let to_fetch = missing.len() as u64;
+    let mut start = 0;
+    while start < missing.len() {
+        let mut end = start;
+        let mut bytes = 0u64;
+        while end < missing.len() && end - start < options.batch_messages.max(1) {
+            let size = u64::from(missing[end].size);
+            if end > start && bytes + size > options.batch_bytes {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        let uids: Vec<u32> = missing[start..end]
+            .iter()
+            .map(|message| message.uid)
+            .collect();
+        let fetched = connection.fetch_messages(&uids).await?;
+        report.vanished += uids.len().saturating_sub(fetched.len()) as u64;
+
+        let at = now();
+        let mut batch = Batch::new();
+        for message in fetched {
+            report.fetched += 1;
+            report.fetched_bytes += message.raw.len() as u64;
+            let hash = batch.add_message(message.raw);
+            batch.push(Event::LocationSeen {
+                folder_id: folder.id,
+                uidvalidity,
+                uid: message.uid,
+                hash,
+                flags: message.flags,
+                internal_date: message.internal_date,
+                at,
+            });
+        }
+        archive.commit(batch)?;
+
+        start = end;
+        progress(Progress {
+            fetched: start as u64,
+            to_fetch,
+        });
+    }
+    Ok(report)
+}
+
+/// Tests against the Dovecot container from `dev/docker-compose.yml`.
+/// Run with `cargo test -- --ignored` while it is up.
+#[cfg(test)]
+mod dovecot_tests {
+    use futures_util::TryStreamExt;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::ContentHash;
+    use crate::archive::{AuthKind, NewAccount, Security};
+    use crate::imap::test_server::{PASSWORD, TLS_PORT, fresh_user, tls};
+
+    const RECEIVED: i64 = 1_700_000_000;
+
+    /// A message with CRLF line endings and bytes that are not valid UTF-8.
+    fn message(subject: &str) -> Vec<u8> {
+        let mut raw = format!(
+            "From: Ivan <ivan@example.com>\r\nTo: ana@example.com\r\nSubject: {subject}\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/plain; charset=windows-1250\r\n\
+             Content-Transfer-Encoding: 8bit\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend_from_slice(
+            b"Po\x9atovani,\r\nra\xe8un je u privitku. \x8ea\xb3osno, ali istinito.\r\n",
+        );
+        raw
+    }
+
+    struct Fixture {
+        _dir: TempDir,
+        archive: Archive,
+        connection: Connection,
+        account: i64,
+    }
+
+    impl Fixture {
+        async fn new(test: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let user = fresh_user(test);
+            let mut archive = Archive::create(dir.path().join("arhiva")).unwrap();
+            let account = archive
+                .add_account(
+                    NewAccount {
+                        name: test.to_owned(),
+                        host: "127.0.0.1".to_owned(),
+                        port: TLS_PORT,
+                        username: user.clone(),
+                        security: Security::Tls,
+                        auth: AuthKind::Password,
+                    },
+                    now(),
+                )
+                .unwrap();
+            let connection = Connection::connect(&tls(), &user, PASSWORD).await.unwrap();
+            Self {
+                _dir: dir,
+                archive,
+                connection,
+                account,
+            }
+        }
+
+        async fn append(&mut self, folder: &str, flags: &[&str], raw: &[u8]) {
+            let flags: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+            self.connection
+                .append(folder, &flags, Some(RECEIVED), raw)
+                .await
+                .unwrap();
+        }
+
+        /// Refreshes the folder list and marks the named folders for archiving.
+        async fn select(&mut self, names: &[&str]) {
+            for listed in self.connection.list_folders().await.unwrap() {
+                let id = self
+                    .archive
+                    .see_folder(
+                        self.account,
+                        &listed.name,
+                        listed.delimiter.as_deref(),
+                        listed.special_use,
+                    )
+                    .unwrap();
+                if names.contains(&listed.name.as_str()) {
+                    self.archive.select_folder(id, true).unwrap();
+                }
+            }
+        }
+
+        fn folder(&self, name: &str) -> Folder {
+            self.archive
+                .folders(self.account)
+                .unwrap()
+                .into_iter()
+                .find(|folder| folder.path == name)
+                .unwrap()
+        }
+
+        async fn sync(&mut self, name: &str) -> FolderReport {
+            self.sync_with(name, &SyncOptions::default()).await
+        }
+
+        async fn sync_with(&mut self, name: &str, options: &SyncOptions) -> FolderReport {
+            let folder = self.folder(name);
+            sync_folder(
+                &mut self.archive,
+                &mut self.connection,
+                &folder,
+                options,
+                &mut |_| {},
+            )
+            .await
+            .unwrap()
+        }
+
+        /// Runs a flag change on the server, by UID, in a writable session.
+        async fn store(&mut self, folder: &str, uid: u32, change: &str) {
+            let session = &mut self.connection.session;
+            session.select(folder).await.unwrap();
+            let _: Vec<_> = session
+                .uid_store(uid.to_string(), change)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+        }
+
+        async fn expunge(&mut self) {
+            let _: Vec<_> = self
+                .connection
+                .session
+                .expunge()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn the_first_sync_archives_everything_and_later_ones_only_what_is_new() {
+        let mut fixture = Fixture::new("sync-first").await;
+        let (one, two, three) = (message("prva"), message("druga"), message("treća"));
+        fixture.append("INBOX", &["\\Seen"], &one).await;
+        fixture.append("INBOX", &[], &two).await;
+        fixture
+            .append("INBOX", &["\\Flagged", "\\Seen"], &three)
+            .await;
+        fixture.select(&["INBOX"]).await;
+
+        let first = fixture.sync("INBOX").await;
+        assert_eq!(first.fetched, 3);
+        assert_eq!(
+            first.fetched_bytes,
+            (one.len() + two.len() + three.len()) as u64
+        );
+        assert!(!first.uidvalidity_changed);
+
+        // Byte for byte what was put on the server.
+        for raw in [&one, &two, &three] {
+            let stored = fixture.archive.read_message(&ContentHash::of(raw)).unwrap();
+            assert_eq!(&stored, raw);
+        }
+        let inbox = fixture.folder("INBOX");
+        let locations = fixture.archive.locations(inbox.id).unwrap();
+        assert_eq!(locations.len(), 3);
+        assert_eq!(locations[0].hash, ContentHash::of(&one));
+        assert_eq!(locations[0].flags, vec!["\\Seen"]);
+        assert_eq!(locations[0].internal_date, Some(RECEIVED));
+        assert_eq!(locations[1].flags, Vec::<String>::new());
+        assert_eq!(locations[2].flags, vec!["\\Flagged", "\\Seen"]);
+        assert_eq!(inbox.last_uid, locations[2].uid);
+
+        // Nothing changed on the server: nothing to do, and the messages are
+        // still unread there.
+        assert_eq!(fixture.sync("INBOX").await, FolderReport::default());
+
+        let four = message("četvrta");
+        fixture.append("INBOX", &[], &four).await;
+        let third = fixture.sync("INBOX").await;
+        assert_eq!(
+            third,
+            FolderReport {
+                fetched: 1,
+                fetched_bytes: four.len() as u64,
+                ..FolderReport::default()
+            }
+        );
+        assert_eq!(fixture.archive.stats().unwrap().messages, 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn flag_changes_and_deletions_on_the_server_are_recorded() {
+        let mut fixture = Fixture::new("sync-changes").await;
+        let (kept, deleted) = (message("ostaje"), message("briše se"));
+        fixture.append("INBOX", &[], &kept).await;
+        fixture.append("INBOX", &[], &deleted).await;
+        fixture.select(&["INBOX"]).await;
+        fixture.sync("INBOX").await;
+        let inbox = fixture.folder("INBOX");
+        let before = fixture.archive.locations(inbox.id).unwrap();
+
+        fixture
+            .store("INBOX", before[0].uid, "+FLAGS (\\Seen \\Answered)")
+            .await;
+        fixture
+            .store("INBOX", before[1].uid, "+FLAGS (\\Deleted)")
+            .await;
+        fixture.expunge().await;
+
+        let report = fixture.sync("INBOX").await;
+        assert_eq!(
+            report,
+            FolderReport {
+                flags_changed: 1,
+                gone: 1,
+                ..FolderReport::default()
+            }
+        );
+        let after = fixture.archive.locations(inbox.id).unwrap();
+        assert_eq!(after[0].flags, vec!["\\Answered", "\\Seen"]);
+        assert_eq!(after[0].gone_at, None);
+        assert!(after[1].gone_at.is_some());
+        // Deleted on the server, still in the archive.
+        assert_eq!(
+            fixture
+                .archive
+                .read_message(&ContentHash::of(&deleted))
+                .unwrap(),
+            deleted
+        );
+        assert_eq!(fixture.sync("INBOX").await, FolderReport::default());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn messages_are_fetched_and_committed_in_batches() {
+        let mut fixture = Fixture::new("sync-batches").await;
+        for number in 0..5 {
+            fixture
+                .append("INBOX", &[], &message(&format!("poruka {number}")))
+                .await;
+        }
+        fixture.select(&["INBOX"]).await;
+        let folder = fixture.folder("INBOX");
+        let options = SyncOptions {
+            batch_messages: 2,
+            ..SyncOptions::default()
+        };
+
+        let mut updates = Vec::new();
+        let report = sync_folder(
+            &mut fixture.archive,
+            &mut fixture.connection,
+            &folder,
+            &options,
+            &mut |update| updates.push((update.fetched, update.to_fetch)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.fetched, 5);
+        assert_eq!(updates, vec![(2, 5), (4, 5), (5, 5)]);
+
+        // A byte limit smaller than any message still makes progress.
+        let mut fixture = Fixture::new("sync-tiny-batches").await;
+        fixture.append("INBOX", &[], &message("a")).await;
+        fixture.append("INBOX", &[], &message("b")).await;
+        fixture.select(&["INBOX"]).await;
+        let tiny = SyncOptions {
+            batch_bytes: 1,
+            ..SyncOptions::default()
+        };
+        assert_eq!(fixture.sync_with("INBOX", &tiny).await.fetched, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn an_account_sync_covers_selected_folders_and_stores_shared_messages_once() {
+        let mut fixture = Fixture::new("sync-account").await;
+        let shared = message("u dvije mape");
+        fixture.append("INBOX", &[], &shared).await;
+        fixture.append("Sent", &["\\Seen"], &shared).await;
+        fixture.append("Drafts", &[], &message("skica")).await;
+        fixture.select(&["INBOX", "Sent"]).await;
+
+        let outcomes = sync_account(
+            &mut fixture.archive,
+            &mut fixture.connection,
+            fixture.account,
+            &SyncOptions::default(),
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        let synced: Vec<&str> = outcomes
+            .iter()
+            .map(|outcome| outcome.folder.path.as_str())
+            .collect();
+        assert_eq!(synced, vec!["INBOX", "Sent"]);
+        for outcome in &outcomes {
+            assert_eq!(outcome.result.as_ref().unwrap().fetched, 1);
+        }
+        let stats = fixture.archive.stats().unwrap();
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.locations, 2);
+        assert!(fixture.archive.packs().verify().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_folder_recreated_on_the_server_is_scanned_afresh_without_storing_twice() {
+        let mut fixture = Fixture::new("sync-uidvalidity").await;
+        let (old, both) = (message("samo stara"), message("u obje"));
+        fixture.connection.create_folder("Projekt").await.unwrap();
+        fixture.append("Projekt", &[], &old).await;
+        fixture.append("Projekt", &[], &both).await;
+        fixture.select(&["Projekt"]).await;
+        assert_eq!(fixture.sync("Projekt").await.fetched, 2);
+        let first_validity = fixture.folder("Projekt").uidvalidity;
+
+        // Dovecot drops a session whose open folder is deleted, so leave it.
+        fixture.connection.examine("INBOX").await.unwrap();
+        fixture.connection.session.delete("Projekt").await.unwrap();
+        fixture.connection.create_folder("Projekt").await.unwrap();
+        fixture.append("Projekt", &[], &both).await;
+
+        let report = fixture.sync("Projekt").await;
+        assert!(report.uidvalidity_changed);
+        assert_eq!(report.fetched, 1);
+
+        let folder = fixture.folder("Projekt");
+        assert_ne!(folder.uidvalidity, first_validity);
+        let locations = fixture.archive.locations(folder.id).unwrap();
+        let live: Vec<_> = locations
+            .iter()
+            .filter(|location| location.gone_at.is_none())
+            .collect();
+        assert_eq!(locations.len(), 3);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].hash, ContentHash::of(&both));
+        assert_eq!(live[0].uidvalidity, folder.uidvalidity.unwrap());
+        // Both messages are kept, each stored once.
+        assert_eq!(fixture.archive.stats().unwrap().messages, 2);
+        assert_eq!(
+            fixture
+                .archive
+                .read_message(&ContentHash::of(&old))
+                .unwrap(),
+            old
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_sync_survives_reopening_the_archive_and_rebuilding_the_database() {
+        let mut fixture = Fixture::new("sync-rebuild").await;
+        fixture
+            .append("INBOX", &["\\Seen"], &message("jedna"))
+            .await;
+        fixture.append("INBOX", &[], &message("dvije")).await;
+        fixture.select(&["INBOX"]).await;
+        fixture.sync("INBOX").await;
+        let dir = fixture.archive.dir().to_path_buf();
+        let inbox = fixture.folder("INBOX");
+        let before = fixture.archive.locations(inbox.id).unwrap();
+
+        let Fixture {
+            _dir,
+            archive,
+            mut connection,
+            ..
+        } = fixture;
+        drop(archive);
+        let mut archive = Archive::rebuild(&dir).unwrap();
+        assert!(archive.replay_report().problems.is_empty());
+        assert_eq!(archive.locations(inbox.id).unwrap(), before);
+
+        // The rebuilt archive knows it is up to date.
+        let folder = archive
+            .folders(inbox.account_id)
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.id == inbox.id)
+            .unwrap();
+        let report = sync_folder(
+            &mut archive,
+            &mut connection,
+            &folder,
+            &SyncOptions::default(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(report, FolderReport::default());
+    }
+}
