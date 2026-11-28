@@ -31,6 +31,12 @@ pub enum ArchiveEvent {
     /// The archive has been copied to this directory and checked there. The
     /// window is to switch to it and remove the old one.
     Moved(PathBuf),
+    /// The user wants this window to show another archive: the one in this
+    /// folder, or a new one made there.
+    Other {
+        path: PathBuf,
+        create: bool,
+    },
 }
 
 /// What is running; nothing else can be started meanwhile.
@@ -49,6 +55,8 @@ pub struct ArchiveView {
     runs: Vec<SyncRun>,
     account_names: HashMap<i64, SharedString>,
     destination: Entity<InputState>,
+    /// The folder of another archive to open or make.
+    other: Entity<InputState>,
     /// The user pressed "move" and is being asked whether they mean it.
     confirming: Option<PathBuf>,
     busy: Option<Busy>,
@@ -105,6 +113,8 @@ impl ArchiveView {
     ) -> Self {
         let destination =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. E:\\Mail archive")));
+        let other =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. E:\\Mail archive")));
         let mut view = Self {
             dir,
             archive,
@@ -113,6 +123,7 @@ impl ArchiveView {
             runs: Vec::new(),
             account_names: HashMap::new(),
             destination,
+            other,
             confirming: None,
             busy: None,
             problem: None,
@@ -137,8 +148,40 @@ impl ArchiveView {
             .collect();
     }
 
-    /// Lets the user pick the destination in the system's folder dialog.
-    fn pick_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks the window to show the archive in the folder that was typed, or
+    /// a new one made there.
+    fn open_other(&mut self, create: bool, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.note = None;
+        self.confirming = None;
+        match crate::welcome::typed_folder(&self.other.read(cx).value()) {
+            Ok(path) if path == self.dir => {
+                self.problem = Some(t!("That archive is the one that is open.").into());
+            }
+            Ok(path) => {
+                self.problem = None;
+                cx.emit(ArchiveEvent::Other { path, create });
+            }
+            Err(problem) => self.problem = Some(problem.into()),
+        }
+        cx.notify();
+    }
+
+    /// The window could not do what this screen asked of it.
+    pub fn failed(&mut self, problem: SharedString, cx: &mut Context<Self>) {
+        self.problem = Some(problem);
+        cx.notify();
+    }
+
+    /// Lets the user pick a folder for `field` in the system's folder dialog.
+    fn pick_folder(
+        &mut self,
+        field: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -157,8 +200,7 @@ impl ArchiveView {
             };
             this.update_in(cx, |this, window, cx| {
                 let text = path.to_string_lossy().into_owned();
-                this.destination
-                    .update(cx, |field, cx| field.set_value(text, window, cx));
+                field.update(cx, |field, cx| field.set_value(text, window, cx));
                 this.confirming = None;
                 cx.notify();
             })
@@ -448,40 +490,40 @@ impl Render for ArchiveView {
                 ),
             ));
 
-        body =
-            body.child(section(t!("Moving the archive")))
-                .child(div().text_xs().text_color(muted).child(t!(
-                    "The archive is copied to a new, empty folder, the copy is read and checked, \
+        body = body
+            .child(section(t!("Moving the archive")))
+            .child(div().text_xs().text_color(muted).child(t!(
+                "The archive is copied to a new, empty folder, the copy is read and checked, \
                      and only then is the old folder deleted. Syncing is not possible meanwhile. \
                      The archive should be on a local disk; a network drive is a place for a \
                      backup."
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.destination).disabled(busy)),
-                        )
-                        .child(
-                            Button::new("move-pick")
-                                .icon(Icon::new(IconName::FolderOpen))
-                                .label(t!("Choose…"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.pick_destination(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("move-ask")
-                                .label(t!("Move"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
-                        ),
-                );
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.destination).disabled(busy)),
+                    )
+                    .child(
+                        Button::new("move-pick")
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label(t!("Choose…"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_folder(this.destination.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("move-ask")
+                            .label(t!("Move"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
+                    ),
+            );
         if let Some(destination) = &self.confirming {
             body = body.child(
                 div()
@@ -564,6 +606,39 @@ impl Render for ArchiveView {
         }
 
         body = body
+            .child(section(t!("Another archive")))
+            .child(div().text_xs().text_color(muted).child(t!(
+                "This window can show another archive: one that is already in a folder, or \
+                 a new, empty one. The archive that is open now stays where it is."
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.other).disabled(busy)))
+                    .child(
+                        Button::new("other-pick")
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label(t!("Choose…"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_folder(this.other.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("other-open")
+                            .label(t!("Open"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_other(false, cx))),
+                    )
+                    .child(
+                        Button::new("other-create")
+                            .label(t!("Create new"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_other(true, cx))),
+                    ),
+            )
             .child(section(t!("Maintenance")))
             .child(
                 div()

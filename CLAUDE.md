@@ -58,6 +58,9 @@ real-pointer runs with an `rclick` on something harmless: the first real action
 after start-up can be lost. Build scratch archives from invented mail only;
 never point it at an archive of real mail.
 
+Pass `-ErrorLog <file>` to keep what the app prints to standard error, which
+is where a panic says why the window went away.
+
 Set `IMAPBRO_SAVE_DIR` to make the app save attachments and messages there
 instead of opening the save dialog, which a script cannot drive, and
 `IMAPBRO_NO_OPEN=1` to keep it from launching other programs (attachment
@@ -212,7 +215,23 @@ backslash escapes inside a heredoc do not survive.
   the window switches to it, and only then `Archive::remove_files` deletes
   the old directory. A failure at any point leaves the original as it was.
 - The app opens the archive named on the command line, or else the one it had
-  open last (`Settings::last_archive`).
+  open last (`Settings::last_archive`). With no archive, or one that cannot
+  be opened, the window shows `welcome.rs`, which creates an archive in a
+  folder or opens the one in it; the "Archive" screen does the same for
+  another archive while one is open. `Shell` is the window's root and holds
+  either.
+- Building a web view lets Windows deliver other events while it is being
+  built, and gpui panics if one of them needs the app (a blinking cursor's
+  timer is enough). So `MainView`, which builds one, is created at start-up
+  or from a task of its own, never inside the handler of a click; see
+  `Shell::ask`.
+- An account's name, server and password are changed on the accounts screen
+  (`Event::AccountChanged`); the user name is the mailbox and never changes.
+  Nothing is saved until a login with the new settings has worked.
+- Removing an account (`Event::AccountRemoved`) takes its folders, locations
+  and logs, and the messages no other account has. Those are listed in
+  `unreferenced_messages` for compaction to erase and, unlike deleted
+  messages, are archived again if a sync meets them again.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 

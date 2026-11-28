@@ -14,6 +14,7 @@ mod page;
 mod restore_view;
 mod settings;
 mod theme;
+mod welcome;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -50,6 +51,7 @@ use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
+use crate::welcome::{Welcome, WelcomeEvent};
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -1102,12 +1104,60 @@ impl MainView {
                         let dir = this.dir.clone();
                         view.update(cx, |view, cx| view.moved(dir, note, cx));
                     }
+                    ArchiveEvent::Other { path, create } => {
+                        let opened = if *create {
+                            create_at(path)
+                        } else {
+                            open_at(path)
+                        };
+                        match opened {
+                            Ok(archive) => {
+                                this.use_archive(archive, path.clone(), window, cx);
+                                let note =
+                                    t!("This is now the archive in {path}.", path = path.display());
+                                view.update(cx, |view, cx| {
+                                    view.moved(path.clone(), note.into(), cx)
+                                });
+                            }
+                            Err(problem) => {
+                                view.update(cx, |view, cx| view.failed(problem.into(), cx));
+                            }
+                        }
+                    }
                 }
                 cx.notify();
             },
         ));
         self.archive_view = Some(view);
         cx.notify();
+    }
+
+    /// Shows another archive in this window in place of the one it had.
+    fn use_archive(
+        &mut self,
+        archive: Archive,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Replacing the handle closes the old archive's files.
+        *self.archive.borrow_mut() = archive;
+        self.dir = dir;
+        self.title = format!("ImapBro — {}", self.dir.display()).into();
+        window.set_window_title(&self.title);
+        self.expanded = Settings::load()
+            .archive(&self.dir)
+            .expanded_accounts
+            .clone();
+        self.place = Place::default();
+        self.preview = None;
+        self.pending.clear();
+        self.sync_rows.clear();
+        self.sync_shown = false;
+        self.job_status = None;
+        self.job_problems.clear();
+        self.reload_folders(cx);
+        self.refresh_list(cx);
     }
 
     /// Goes over to the checked copy of the archive at `destination` and
@@ -1131,20 +1181,16 @@ impl MainView {
                 .into();
             }
         };
-        let old = std::mem::replace(&mut self.dir, destination.to_path_buf());
-        // Replacing the handle closes the old archive's files.
-        *self.archive.borrow_mut() = copy;
-        self.title = format!("ImapBro — {}", self.dir.display()).into();
-        window.set_window_title(&self.title);
+        let old = self.dir.clone();
+        // What the window remembers about the archive moves with it.
         let mut settings = Settings::load();
         let key = |dir: &Path| dir.to_string_lossy().into_owned();
         if let Some(kept) = settings.archives.remove(&key(&old)) {
-            settings.archives.insert(key(&self.dir), kept);
+            settings.archives.insert(key(destination), kept);
         }
-        settings.last_archive = Some(key(&self.dir));
+        settings.last_archive = Some(key(destination));
         settings.save();
-        self.reload_folders(cx);
-        self.refresh_list(cx);
+        self.use_archive(copy, destination.to_path_buf(), window, cx);
         match Archive::remove_files(&old) {
             Ok(()) => t!(
                 "The archive was moved to {path}. The old folder was deleted.",
@@ -2847,34 +2893,112 @@ impl Render for MainView {
     }
 }
 
-/// Shown when there is no archive to open.
-struct Problem(SharedString);
+/// What fills the window: an archive, or the question of which archive.
+struct Shell {
+    main: Option<Entity<MainView>>,
+    welcome: Option<Entity<Welcome>>,
+    /// An archive the welcome screen opened, on its way to being shown.
+    chosen: Option<(Archive, PathBuf)>,
+    _subscription: Option<Subscription>,
+}
 
-impl Render for Problem {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child("ImapBro"))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_8()
-                    .child(self.0.clone()),
-            )
+impl Shell {
+    /// Opens the archive at `path`, or asks for one if there is none or it
+    /// cannot be opened.
+    fn new(
+        path: Option<PathBuf>,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut shell = Self {
+            main: None,
+            welcome: None,
+            chosen: None,
+            _subscription: None,
+        };
+        match path.map(|path| open_at(&path).map(|archive| (archive, path))) {
+            Some(Ok((archive, dir))) => shell.show_archive(archive, dir, start, window, cx),
+            Some(Err(problem)) => shell.ask(Some(problem.into()), window, cx),
+            None => shell.ask(None, window, cx),
+        }
+        shell
+    }
+
+    fn show_archive(
+        &mut self,
+        archive: Archive,
+        dir: PathBuf,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = format!("ImapBro — {}", dir.display()).into();
+        window.set_window_title(&title);
+        self.main = Some(cx.new(|cx| MainView::new(archive, dir, title, start, window, cx)));
+        self.welcome = None;
+        self._subscription = None;
+    }
+
+    fn ask(&mut self, problem: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title("ImapBro");
+        let welcome = cx.new(|cx| Welcome::new(problem, window, cx));
+        self._subscription = Some(cx.subscribe_in(
+            &welcome,
+            window,
+            |this, welcome, event: &WelcomeEvent, window, cx| {
+                let WelcomeEvent::Chosen { path, create } = event;
+                let opened = if *create {
+                    create_at(path)
+                } else {
+                    open_at(path)
+                };
+                match opened {
+                    Ok(archive) => {
+                        // The main view builds a web view, and building one
+                        // lets the system deliver other events meanwhile.
+                        // That must not happen inside this event, with the
+                        // welcome screen's blinking cursor still scheduled:
+                        // let the welcome screen go first, then build.
+                        this.chosen = Some((archive, path.clone()));
+                        this.welcome = None;
+                        this._subscription = None;
+                        cx.spawn_in(window, async move |this, cx| {
+                            this.update_in(cx, |this, window, cx| {
+                                if let Some((archive, dir)) = this.chosen.take() {
+                                    this.show_archive(archive, dir, Start::default(), window, cx);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
+                    Err(problem) => {
+                        welcome.update(cx, |welcome, cx| welcome.failed(problem.into(), cx));
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        self.welcome = Some(welcome);
     }
 }
 
-/// Opens the archive named on the command line and brings its index up to date.
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .children(self.main.clone())
+            .children(self.welcome.clone())
+    }
+}
+
+/// What the command line asks for.
 ///
-/// Usage: `imapbro-app <archive> [--search TEXT] [--select ROW]`.
-fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
+/// Usage: `imapbro-app [<archive>] [--search TEXT] [--select ROW]`. Without
+/// an archive, the one that was open last is opened.
+fn arguments() -> (Option<PathBuf>, Start) {
     let mut path = None;
     let mut start = Start::default();
     let mut arguments = std::env::args_os().skip(1);
@@ -2893,13 +3017,13 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
             _ => path = Some(PathBuf::from(argument)),
         }
     }
-    let mut settings = Settings::load();
-    // Started without an archive: the one that was open last.
-    let path = path
-        .or_else(|| settings.last_archive.as_deref().map(PathBuf::from))
-        .ok_or(t!(
-            "Start with the path of an archive: imapbro-app <archive folder>"
-        ))?;
+    let path = path.or_else(|| Settings::load().last_archive.map(PathBuf::from));
+    (path, start)
+}
+
+/// Brings the archive at `path` up to date and opens it for the window to
+/// read, and remembers it as the archive to open next time.
+fn open_at(path: &Path) -> Result<Archive, String> {
     let cannot_open = |error: ArchiveError| {
         t!(
             "The archive {path} cannot be opened: {error}",
@@ -2909,7 +3033,7 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
     };
     // Bring the archive up to date as a writer, then let go of it: the window
     // only reads. If another process is writing, read what there is.
-    match Archive::open(&path) {
+    match Archive::open(path) {
         Ok(mut writer) => {
             writer.index_pending(&mut |_| {}).map_err(|error| {
                 t!(
@@ -2919,16 +3043,31 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
             })?;
         }
         Err(ArchiveError::Locked) => {}
+        Err(ArchiveError::NotAnArchive(_)) => {
+            return Err(t!("There is no archive in {path}.", path = path.display()));
+        }
         Err(error) => return Err(cannot_open(error)),
     }
-    let archive = Archive::open_read_only(&path).map_err(cannot_open)?;
+    let archive = Archive::open_read_only(path).map_err(cannot_open)?;
+    let mut settings = Settings::load();
     let opened = path.to_string_lossy().into_owned();
     if settings.last_archive.as_deref() != Some(opened.as_str()) {
         settings.last_archive = Some(opened);
         settings.save();
     }
-    let title = format!("ImapBro — {}", path.display()).into();
-    Ok((archive, path, title, start))
+    Ok(archive)
+}
+
+/// Makes a new, empty archive in `path` and opens it.
+fn create_at(path: &Path) -> Result<Archive, String> {
+    Archive::create(path).map_err(|error| {
+        t!(
+            "Cannot create an archive in {path}: {error}",
+            path = path.display(),
+            error = error_chain(&error)
+        )
+    })?;
+    open_at(path)
 }
 
 /// The fonts that travel with the app, so that it looks the same everywhere.
@@ -2987,7 +3126,7 @@ fn remember_window(window: &Window) {
 fn main() {
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
     i18n::choose_language(Settings::load().language.as_deref());
-    let opened = open_archive();
+    let (path, start) = arguments();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let settings = Settings::load();
@@ -3005,22 +3144,14 @@ fn main() {
             window_bounds: Some(window_bounds(&settings, cx)),
             ..TitleBar::window_options()
         };
-        let opened_window = match opened {
-            Ok((archive, dir, title, start)) => open_window(options, cx, |window, cx| {
-                window.set_window_title(&title);
-                window.on_window_should_close(cx, |window, _| {
-                    remember_window(window);
-                    true
-                });
-                cx.new(|cx| MainView::new(archive, dir, title, start, window, cx))
-            })
-            .map(|_| ()),
-            Err(problem) => open_window(options, cx, |window, cx| {
-                window.set_window_title("ImapBro");
-                cx.new(|_| Problem(problem.into()))
-            })
-            .map(|_| ()),
-        };
+        let opened_window = open_window(options, cx, |window, cx| {
+            window.on_window_should_close(cx, |window, _| {
+                remember_window(window);
+                true
+            });
+            cx.new(|cx| Shell::new(path, start, window, cx))
+        })
+        .map(|_| ());
         opened_window.expect("failed to open the window");
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

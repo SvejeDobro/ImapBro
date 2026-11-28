@@ -14,7 +14,10 @@ param(
     [int]$Gap = 150,
     [string]$Exe = "$PSScriptRoot\..\..\target\debug\imapbro-app.exe",
     # Extra command-line arguments for the app.
-    [string[]]$Extra = @()
+    [string[]]$Extra = @(),
+    # A file to write what the app prints to standard error into, to see why
+    # it stopped.
+    [string]$ErrorLog = ""
 )
 # Starts the app, drives its window with posted messages and captures it with
 # PrintWindow, then closes it. Nothing here moves the real pointer, takes the
@@ -46,7 +49,9 @@ public static class AppWindow {
 # capture is cropped. -4 = PER_MONITOR_AWARE_V2.
 [AppWindow]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 
-$process = Start-Process -FilePath $Exe -ArgumentList (@("`"$Archive`"") + $Extra) -PassThru
+$start = @{ FilePath = $Exe; ArgumentList = (@("`"$Archive`"") + $Extra); PassThru = $true }
+if ($ErrorLog) { $start.RedirectStandardError = $ErrorLog }
+$process = Start-Process @start
 try {
     $h = [IntPtr]::Zero
     for ($i = 0; $i -lt 80 -and $h -eq [IntPtr]::Zero; $i++) {
