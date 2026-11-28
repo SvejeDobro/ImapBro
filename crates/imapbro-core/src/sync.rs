@@ -8,6 +8,9 @@
 //! interrupted sync continues where it stopped.
 
 use crate::Archive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::archive::{Account, ArchiveError, Batch, Event, Folder, now};
 use crate::imap::{Connection, ImapError, RemoteMessage, Server};
 use crate::search::IndexProgress;
@@ -20,13 +23,23 @@ pub enum SyncError {
     Archive(#[from] ArchiveError),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SyncOptions {
     /// Most messages fetched and committed in one go.
     pub batch_messages: usize,
     /// Most message bytes fetched in one go. A single larger message is still
     /// fetched, on its own.
     pub batch_bytes: u64,
+    /// Set this to true to stop the sync. It stops between batches, so
+    /// everything fetched so far is kept and the next sync carries on from
+    /// there.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl SyncOptions {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for SyncOptions {
@@ -34,6 +47,7 @@ impl Default for SyncOptions {
         Self {
             batch_messages: 100,
             batch_bytes: 32 * 1024 * 1024,
+            cancel: Arc::default(),
         }
     }
 }
@@ -52,6 +66,8 @@ pub struct FolderReport {
     pub uidvalidity_changed: bool,
     /// Messages that disappeared between being listed and being fetched.
     pub vanished: u64,
+    /// The sync was told to stop before the folder was finished.
+    pub cancelled: bool,
 }
 
 /// How far the download of a folder has got.
@@ -78,6 +94,8 @@ pub enum Update<'a> {
         account: &'a Account,
         error: String,
     },
+    /// Every folder of the account has had its turn.
+    AccountFinished(&'a Account),
     /// The account has no folder marked for archiving.
     NothingSelected(&'a Account),
     FolderProgress {
@@ -108,6 +126,8 @@ pub struct Summary {
     /// Folders on the server that nobody has decided about yet. They are not
     /// archived until the user approves them.
     pub undecided_folders: u64,
+    /// The sync was told to stop and did, before it was through.
+    pub cancelled: bool,
 }
 
 /// Syncs every account of the archive (or only one), then indexes what was
@@ -125,6 +145,10 @@ pub async fn sync_archive(
     for account in archive.accounts()? {
         if only.is_some_and(|id| id != account.id) {
             continue;
+        }
+        if options.cancelled() {
+            summary.cancelled = true;
+            break;
         }
         update(Update::AccountStarted(&account));
         let connected = match password(&account) {
@@ -171,6 +195,7 @@ pub async fn sync_archive(
                 for outcome in outcomes {
                     match outcome.result {
                         Ok(report) => {
+                            summary.cancelled |= report.cancelled;
                             summary.fetched += report.fetched;
                             summary.fetched_bytes += report.fetched_bytes;
                             summary.flags_changed += report.flags_changed;
@@ -193,6 +218,7 @@ pub async fn sync_archive(
             }
         }
         let _ = connection.logout().await;
+        update(Update::AccountFinished(&account));
     }
 
     let indexed = archive.index_pending(&mut |progress| update(Update::Indexing(progress)))?;
@@ -233,6 +259,9 @@ pub async fn sync_account(
     for folder in archive.folders(account_id)? {
         if !folder.selected {
             continue;
+        }
+        if options.cancelled() {
+            break;
         }
         let result = sync_folder(archive, connection, &folder, options, &mut |update| {
             progress(&folder, update)
@@ -311,8 +340,19 @@ pub async fn sync_folder(
 
     // Fetch what the archive lacks, a batch at a time.
     let to_fetch = missing.len() as u64;
+    if to_fetch > 0 {
+        // Say how much there is before the first batch arrives.
+        progress(Progress {
+            fetched: 0,
+            to_fetch,
+        });
+    }
     let mut start = 0;
     while start < missing.len() {
+        if options.cancelled() {
+            report.cancelled = true;
+            break;
+        }
         let mut end = start;
         let mut bytes = 0u64;
         while end < missing.len() && end - start < options.batch_messages.max(1) {
@@ -622,7 +662,7 @@ mod dovecot_tests {
         .unwrap();
 
         assert_eq!(report.fetched, 5);
-        assert_eq!(updates, vec![(2, 5), (4, 5), (5, 5)]);
+        assert_eq!(updates, vec![(0, 5), (2, 5), (4, 5), (5, 5)]);
 
         // A byte limit smaller than any message still makes progress.
         let mut fixture = Fixture::new("sync-tiny-batches").await;
@@ -634,6 +674,47 @@ mod dovecot_tests {
             ..SyncOptions::default()
         };
         assert_eq!(fixture.sync_with("INBOX", &tiny).await.fetched, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_cancelled_sync_keeps_what_it_fetched_and_the_next_one_finishes() {
+        let mut fixture = Fixture::new("sync-cancel").await;
+        for number in 0..5 {
+            fixture
+                .append("INBOX", &[], &message(&format!("poruka {number}")))
+                .await;
+        }
+        fixture.select(&["INBOX"]).await;
+        let folder = fixture.folder("INBOX");
+        let options = SyncOptions {
+            batch_messages: 2,
+            ..SyncOptions::default()
+        };
+        // Ask it to stop as soon as the first batch is in.
+        let cancel = options.cancel.clone();
+        let report = sync_folder(
+            &mut fixture.archive,
+            &mut fixture.connection,
+            &folder,
+            &options,
+            &mut |update| {
+                if update.fetched > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(report.cancelled);
+        assert_eq!(report.fetched, 2);
+        assert_eq!(fixture.archive.stats().unwrap().messages, 2);
+
+        let rest = fixture.sync("INBOX").await;
+        assert!(!rest.cancelled);
+        assert_eq!(rest.fetched, 3);
+        assert_eq!(fixture.archive.stats().unwrap().messages, 5);
     }
 
     #[tokio::test]

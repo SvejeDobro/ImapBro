@@ -6,6 +6,8 @@
 //! the command-line tool can use the archive next to an open window.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use imapbro_core::archive::{Account, ArchiveError};
@@ -19,23 +21,61 @@ pub enum JobUpdate {
     Status(String),
     /// Something that went wrong without stopping the job.
     Problem(String),
+    /// A step of a sync, for the progress panel.
+    Sync(SyncStep),
     /// The restore plan a restore job worked out.
     Plan(Vec<PlanRow>),
     /// The job is over; the text sums it up.
     Finished(String),
 }
 
-/// Starts a sync of every account of the archive.
-pub fn spawn_sync(dir: PathBuf) -> UnboundedReceiver<JobUpdate> {
-    let (sender, receiver) = unbounded();
-    std::thread::spawn(move || {
-        let summary = run_sync(dir, &sender);
-        let _ = sender.unbounded_send(JobUpdate::Finished(summary));
-    });
-    receiver
+/// What a sync has just done, account by account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStep {
+    AccountStarted {
+        account: i64,
+    },
+    /// How far the download of one folder has got.
+    Folder {
+        account: i64,
+        folder: String,
+        fetched: u64,
+        to_fetch: u64,
+    },
+    FolderDone {
+        account: i64,
+        folder: String,
+        new: u64,
+    },
+    AccountFailed {
+        account: i64,
+        error: String,
+    },
+    AccountDone {
+        account: i64,
+    },
 }
 
-fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
+/// A sync that is running.
+pub struct SyncJob {
+    pub updates: UnboundedReceiver<JobUpdate>,
+    /// Set to true to stop the sync after the batch it is on.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Starts a sync of every account of the archive.
+pub fn spawn_sync(dir: PathBuf) -> SyncJob {
+    let (sender, updates) = unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let summary = run_sync(dir, stop, &sender);
+        let _ = sender.unbounded_send(JobUpdate::Finished(summary));
+    });
+    SyncJob { updates, cancel }
+}
+
+fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobUpdate>) -> String {
     let send = |update| {
         let _ = sender.unbounded_send(update);
     };
@@ -53,6 +93,10 @@ fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
         Ok(runtime) => runtime,
         Err(error) => return format!("Sinkronizaciju nije moguće pokrenuti: {error}"),
     };
+    let options = SyncOptions {
+        cancel,
+        ..SyncOptions::default()
+    };
 
     let password = |account: &Account| {
         credentials::load_password(&account.host, account.port, &account.username)
@@ -60,33 +104,59 @@ fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
             .ok_or_else(|| "nema spremljene lozinke".to_owned())
     };
     let mut account_name = String::new();
+    let mut account_id = 0;
     let result = runtime.block_on(sync::sync_archive(
         &mut archive,
         None,
         &password,
-        &SyncOptions::default(),
+        &options,
         &mut |update| match update {
             Update::AccountStarted(account) => {
                 account_name = account.name.clone();
+                account_id = account.id;
+                send(JobUpdate::Sync(SyncStep::AccountStarted {
+                    account: account.id,
+                }));
                 send(JobUpdate::Status(format!("{account_name}: spajanje…")));
             }
             Update::AccountFailed { account, error } => {
+                send(JobUpdate::Sync(SyncStep::AccountFailed {
+                    account: account.id,
+                    error: error.clone(),
+                }));
                 send(JobUpdate::Problem(format!("{}: {error}", account.name)));
+            }
+            Update::AccountFinished(account) => {
+                send(JobUpdate::Sync(SyncStep::AccountDone {
+                    account: account.id,
+                }));
             }
             Update::NothingSelected(account) => send(JobUpdate::Problem(format!(
                 "{}: nijedna mapa nije odabrana za arhiviranje",
                 account.name
             ))),
-            Update::FolderProgress { folder, progress } => send(JobUpdate::Status(format!(
-                "{account_name} / {}: {} od {}",
-                imap::display_name(&folder.path),
-                progress.fetched,
-                progress.to_fetch
-            ))),
-            Update::FolderFinished { folder, .. } => send(JobUpdate::Status(format!(
-                "{account_name} / {}",
-                imap::display_name(&folder.path)
-            ))),
+            Update::FolderProgress { folder, progress } => {
+                let name = imap::display_name(&folder.path);
+                send(JobUpdate::Sync(SyncStep::Folder {
+                    account: account_id,
+                    folder: name.clone(),
+                    fetched: progress.fetched,
+                    to_fetch: progress.to_fetch,
+                }));
+                send(JobUpdate::Status(format!(
+                    "{account_name} / {name}: {} od {}",
+                    progress.fetched, progress.to_fetch
+                )));
+            }
+            Update::FolderFinished { folder, report } => {
+                let name = imap::display_name(&folder.path);
+                send(JobUpdate::Sync(SyncStep::FolderDone {
+                    account: account_id,
+                    folder: name.clone(),
+                    new: report.fetched,
+                }));
+                send(JobUpdate::Status(format!("{account_name} / {name}")));
+            }
             Update::FolderFailed { folder, error } => send(JobUpdate::Problem(format!(
                 "{account_name} / {}: {error}",
                 imap::display_name(&folder.path)
@@ -106,6 +176,9 @@ fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
             );
             if summary.failures > 0 {
                 text.push_str(&format!(" · neuspjelo: {}", summary.failures));
+            }
+            if summary.cancelled {
+                text.push_str(" · prekinuto; sljedeća sinkronizacija nastavlja odavde");
             }
             text
         }

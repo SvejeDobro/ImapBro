@@ -225,6 +225,7 @@ impl RestoreView {
                         JobUpdate::Status(status) => this.status = Some(status.into()),
                         JobUpdate::Problem(problem) => this.problems.push(problem.into()),
                         JobUpdate::Plan(rows) => this.plan = Some(rows),
+                        JobUpdate::Sync(_) => {}
                         JobUpdate::Finished(summary) => {
                             this.working = false;
                             this.status = Some(summary.into());

@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Local, TimeZone};
 use futures::StreamExt as _;
@@ -20,6 +21,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
@@ -33,7 +35,7 @@ use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
 use crate::folders::{FolderInfo, FolderNode};
-use crate::jobs::JobUpdate;
+use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
 
@@ -179,6 +181,8 @@ impl ListDelegate for Messages {
                         .flex_col()
                         .w_full()
                         .text_sm()
+                        // The two lines of a message belong together.
+                        .line_height(px(17.))
                         .child(
                             div()
                                 .flex()
@@ -527,6 +531,29 @@ fn pending_folders(archive: &Archive) -> Vec<PendingFolder> {
     pending
 }
 
+/// How one account is doing in the sync that is running or has just run.
+#[derive(Debug, Clone, PartialEq)]
+struct SyncRow {
+    account: i64,
+    label: SharedString,
+    state: SyncState,
+    /// The folder being fetched, or the last one that was.
+    folder: SharedString,
+    /// Progress within that folder.
+    fetched: u64,
+    to_fetch: u64,
+    /// Messages archived for the account in this sync.
+    new: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SyncState {
+    Waiting,
+    Running,
+    Done,
+    Failed(SharedString),
+}
+
 /// What the window shows when it opens, from the command line.
 #[derive(Debug, Default, Clone)]
 struct Start {
@@ -565,6 +592,12 @@ struct MainView {
     job_status: Option<SharedString>,
     /// What went wrong in the running or last job.
     job_problems: Vec<SharedString>,
+    /// The accounts of the running or last sync, for the progress panel.
+    sync_rows: Vec<SyncRow>,
+    /// Whether the progress panel is shown.
+    sync_shown: bool,
+    /// Stops the running sync when set.
+    sync_cancel: Option<Arc<AtomicBool>>,
     _job: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -623,6 +656,9 @@ impl MainView {
             working: false,
             job_status: None,
             job_problems: Vec::new(),
+            sync_rows: Vec::new(),
+            sync_shown: false,
+            sync_cancel: None,
             _job: None,
             _subscriptions: subscriptions,
         };
@@ -646,7 +682,26 @@ impl MainView {
         self.working = true;
         self.job_status = Some("Sinkronizacija…".into());
         self.job_problems.clear();
-        let mut updates = jobs::spawn_sync(self.dir.clone());
+        self.sync_rows = self
+            .archive
+            .borrow()
+            .accounts()
+            .unwrap_or_default()
+            .iter()
+            .map(|account| SyncRow {
+                account: account.id,
+                label: account_label(account).into(),
+                state: SyncState::Waiting,
+                folder: SharedString::default(),
+                fetched: 0,
+                to_fetch: 0,
+                new: 0,
+            })
+            .collect();
+        self.sync_shown = true;
+        let job = jobs::spawn_sync(self.dir.clone());
+        self.sync_cancel = Some(job.cancel);
+        let mut updates = job.updates;
         self._job = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
                 let delivered = this.update(cx, |this, cx| this.job_update(update, cx));
@@ -656,6 +711,149 @@ impl MainView {
             }
         }));
         cx.notify();
+    }
+
+    /// Notes a step of the running sync on its account's row.
+    fn sync_step(&mut self, step: SyncStep) {
+        let account = match &step {
+            SyncStep::AccountStarted { account }
+            | SyncStep::Folder { account, .. }
+            | SyncStep::FolderDone { account, .. }
+            | SyncStep::AccountFailed { account, .. }
+            | SyncStep::AccountDone { account } => *account,
+        };
+        let Some(row) = self.sync_rows.iter_mut().find(|row| row.account == account) else {
+            return;
+        };
+        match step {
+            SyncStep::AccountStarted { .. } => row.state = SyncState::Running,
+            SyncStep::Folder {
+                folder,
+                fetched,
+                to_fetch,
+                ..
+            } => {
+                row.folder = folder.into();
+                row.fetched = fetched;
+                row.to_fetch = to_fetch;
+            }
+            SyncStep::FolderDone { folder, new, .. } => {
+                row.folder = folder.into();
+                row.new += new;
+                row.fetched = 0;
+                row.to_fetch = 0;
+            }
+            SyncStep::AccountFailed { error, .. } => row.state = SyncState::Failed(error.into()),
+            SyncStep::AccountDone { .. } => {
+                // A failed account stays marked as failed.
+                if row.state == SyncState::Running {
+                    row.state = SyncState::Done;
+                }
+            }
+        }
+    }
+
+    /// The panel that shows how each account's sync is going.
+    fn render_sync_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.sync_shown || self.sync_rows.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let stopping = self
+            .sync_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+        let mut head = div().flex().items_center().gap_2().child(
+            div()
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Sinkronizacija"),
+        );
+        if self.working {
+            head = head.child(
+                Button::new("sync-cancel")
+                    .small()
+                    .label(if stopping { "Prekidam…" } else { "Prekini" })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(cancel) = &this.sync_cancel {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        cx.notify();
+                    })),
+            );
+        } else {
+            head = head.child(
+                Button::new("sync-hide")
+                    .small()
+                    .ghost()
+                    .label("Zatvori")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_shown = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut panel = div()
+            .id("sync-panel")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary.opacity(0.45))
+            .text_sm()
+            .child(head);
+        for row in &self.sync_rows {
+            let (state, colour, percent) = match &row.state {
+                SyncState::Waiting => ("čeka".to_owned(), muted, 0.),
+                SyncState::Running if row.to_fetch > 0 => (
+                    format!("{} — {} od {}", row.folder, row.fetched, row.to_fetch),
+                    cx.theme().foreground,
+                    row.fetched as f32 * 100. / row.to_fetch as f32,
+                ),
+                SyncState::Running if row.folder.is_empty() => {
+                    ("spajanje…".to_owned(), cx.theme().foreground, 0.)
+                }
+                SyncState::Running => (
+                    format!("{} — provjera", row.folder),
+                    cx.theme().foreground,
+                    0.,
+                ),
+                SyncState::Done => ("gotovo".to_owned(), muted, 100.),
+                SyncState::Failed(error) => (format!("greška: {error}"), cx.theme().red, 0.),
+            };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().truncate().child(row.label.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("novih poruka: {}", row.new)),
+                            ),
+                    )
+                    .child(
+                        Progress::new(SharedString::from(format!("sync-{}", row.account)))
+                            .value(percent),
+                    )
+                    .child(div().text_xs().text_color(colour).truncate().child(state)),
+            );
+        }
+        Some(panel)
     }
 
     /// Opens the restore screen, starting from what is selected in the tree.
@@ -847,10 +1045,18 @@ impl MainView {
         match update {
             JobUpdate::Status(status) => self.job_status = Some(status.into()),
             JobUpdate::Problem(problem) => self.job_problems.push(problem.into()),
+            JobUpdate::Sync(step) => self.sync_step(step),
             // Only restore jobs make plans, and they report to their own screen.
             JobUpdate::Plan(_) => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
+                self.sync_cancel = None;
+                // Whatever was still waiting or running did not get its turn.
+                for row in &mut self.sync_rows {
+                    if matches!(row.state, SyncState::Waiting | SyncState::Running) {
+                        row.state = SyncState::Failed("nije dovršeno".into());
+                    }
+                }
                 self.job_status = Some(summary.into());
                 // Show what the job brought in.
                 self.reload_folders(cx);
@@ -1923,6 +2129,7 @@ impl Render for MainView {
                         .into_any_element(),
                 }),
             )
+            .children(self.render_sync_panel(cx))
             .children(self.render_job_bar(cx))
             .children(self.render_confirm(cx))
     }
@@ -2010,6 +2217,9 @@ const FONTS: [&[u8]; 5] = [
     include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf"),
 ];
 
+/// The font the app is drawn in unless the settings say otherwise.
+const DEFAULT_FONT: &str = "IBM Plex Sans";
+
 /// Environment variable that names the font to draw the app in, for trying
 /// fonts out; the settings file's `font` does the same for good.
 const FONT_VARIABLE: &str = "IMAPBRO_FONT";
@@ -2060,10 +2270,12 @@ fn main() {
         let _ = cx
             .text_system()
             .add_fonts(FONTS.iter().map(|font| (*font).into()).collect());
-        let font = std::env::var(FONT_VARIABLE).ok().or(settings.font.clone());
-        if let Some(font) = font.filter(|font| !font.trim().is_empty()) {
-            Theme::global_mut(cx).font_family = font.into();
-        }
+        let font = std::env::var(FONT_VARIABLE)
+            .ok()
+            .or(settings.font.clone())
+            .filter(|font| !font.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_FONT.to_owned());
+        Theme::global_mut(cx).font_family = font.into();
         let options = WindowOptions {
             window_bounds: Some(window_bounds(&settings, cx)),
             ..TitleBar::window_options()

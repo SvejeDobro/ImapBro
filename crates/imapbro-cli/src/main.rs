@@ -619,6 +619,7 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
         &mut |update| match update {
             Update::AccountStarted(account) => println!("{}:", account.name),
             Update::AccountFailed { error, .. } => eprintln!("  error: {error}"),
+            Update::AccountFinished(_) => {}
             Update::NothingSelected(_) => {
                 println!("  no folders are selected; choose some with `imapbro select`");
             }
