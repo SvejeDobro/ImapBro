@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The whole workspace as it is developed and shipped: on Windows.
+  windows:
+    name: Windows (fmt, clippy, tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  # The core against a real IMAP server. Docker with Linux containers is
+  # only on the Linux runners; this also keeps the core and the CLI building
+  # off Windows.
+  imap:
+    name: Linux (core against Dovecot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start Dovecot
+        run: docker compose -f dev/docker-compose.yml up -d
+      - name: Build
+        run: cargo test -p imapbro-core -p imapbro-cli --locked --no-run
+      - name: Wait for Dovecot
+        run: |
+          for attempt in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/31993) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs imapbro-dovecot
+          exit 1
+      - name: Tests
+        run: cargo test -p imapbro-core -p imapbro-cli --locked
+      - name: Tests against Dovecot
+        # The one other ignored test writes to the system credential store,
+        # which a runner does not have.
+        run: >
+          cargo test -p imapbro-core --locked -- --ignored
+          --skip a_password_can_be_stored_read_and_removed
