@@ -56,6 +56,12 @@ real-pointer runs with an `rclick` on something harmless: the first real action
 after start-up can be lost. Build scratch archives from invented mail only;
 never point it at an archive of real mail.
 
+Set `IMAPBRO_SAVE_DIR` to make the app save attachments there instead of
+opening the save dialog, which a script cannot drive.
+
+When patching files from the shell, put the patch in a script file first:
+backslash escapes inside a heredoc do not survive.
+
 ## Design decisions
 
 - An archive is one directory the user picks: `archive.db` (SQLite) and
@@ -122,6 +128,16 @@ never point it at an archive of real mail.
 - `Archive::open_read_only` takes no lock and follows what a writer commits.
   The app browses through a read-only archive and takes the writer only while
   it syncs, restores or indexes, so the CLI can run next to an open window.
+- A message's HTML is drawn by gpui-kit's native `TextView::html`, not by a web
+  view: nothing in it can run, and nothing loads unless our image resolver
+  hands it over. The resolver serves only the message's own `cid:` images from
+  the archive; every other image source is blank, so opening a message never
+  tells its sender anything. Links open in the system browser on click.
+- An image with a Content-ID that is not marked as an attachment is part of
+  the body, not a file (`message::is_inline_image`); it is not listed, counted
+  or searched as an attachment.
+- Attachments are saved where the user chooses and shown in the file manager,
+  never opened by the app.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 
