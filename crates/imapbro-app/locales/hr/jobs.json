@@ -18,6 +18,7 @@
   "Damaged records: {count}. Run `imapbro verify` for details; the next sync can bring back messages that are still on the server.": "Oštećenih zapisa: {count}. Pokrenite `imapbro verify` za pojedinosti; poruke koje su još na poslužitelju sljedeća sinkronizacija može vratiti.",
   "Indexing: {indexed} of {total}": "Indeksiranje: {indexed} od {total}",
   "Login failed: {error}": "Prijava nije uspjela: {error}",
+  "Messages permanently deleted: {count}; {size} KB freed.": "Trajno izbrisano poruka: {count}; oslobođeno {size} KB.",
   "Messages restored: {restored}": "Vraćeno poruka: {restored}",
   "Mozilla's list of mail providers": "Mozillin popis pružatelja pošte",
   "No password is saved for the account; enter it.": "Za račun nema spremljene lozinke; upišite je.",

@@ -714,15 +714,15 @@ fn run_verify(dir: &PathBuf, sender: &UnboundedSender<VerifyStep>) -> Result<Str
 }
 
 /// Deletes a message from the archive and erases it from the pack files.
-pub fn spawn_delete(dir: PathBuf, hash: ContentHash) -> UnboundedReceiver<JobUpdate> {
+pub fn spawn_delete(dir: PathBuf, hashes: Vec<ContentHash>) -> UnboundedReceiver<JobUpdate> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
-        let _ = sender.unbounded_send(JobUpdate::Finished(run_delete(dir, hash)));
+        let _ = sender.unbounded_send(JobUpdate::Finished(run_delete(dir, hashes)));
     });
     receiver
 }
 
-fn run_delete(dir: PathBuf, hash: ContentHash) -> String {
+fn run_delete(dir: PathBuf, hashes: Vec<ContentHash>) -> String {
     let mut archive = match Archive::open(&dir) {
         Ok(archive) => archive,
         Err(ArchiveError::Locked) => {
@@ -735,14 +735,26 @@ fn run_delete(dir: PathBuf, hash: ContentHash) -> String {
             );
         }
     };
-    if let Err(error) = archive.delete_message(&hash, imapbro_core::archive::now()) {
-        return t!(
-            "The message was not deleted: {error}",
-            error = error_chain(&error)
-        );
+    let several = hashes.len() > 1;
+    for hash in &hashes {
+        match archive.delete_message(hash, imapbro_core::archive::now()) {
+            // Gone already, by another window or the command line.
+            Ok(()) | Err(ArchiveError::UnknownMessage(_)) => {}
+            Err(error) => {
+                return t!(
+                    "The message was not deleted: {error}",
+                    error = error_chain(&error)
+                );
+            }
+        }
     }
     // Deleting takes the message out of the archive; this takes it off the disk.
     match archive.compact() {
+        Ok(report) if report.packs_skipped == 0 && several => t!(
+            "Messages permanently deleted: {count}; {size} KB freed.",
+            count = hashes.len(),
+            size = report.bytes_reclaimed.div_ceil(1000)
+        ),
         Ok(report) if report.packs_skipped == 0 => t!(
             "The message was permanently deleted; {size} KB freed.",
             size = report.bytes_reclaimed.div_ceil(1000)

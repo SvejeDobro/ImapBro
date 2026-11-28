@@ -1,4 +1,6 @@
 {
+  "A destination folder can be changed: type its full name as the server writes it, e.g. Archive/2026. Then prepare the plan again. An empty field brings back the proposed folder.": "Odredišnu mapu možete promijeniti: upišite njezin puni naziv kako ga piše poslužitelj, npr. Arhiva/2026. Zatim ponovno pripremite plan. Prazno polje vraća predloženu mapu.",
+  "A destination folder was changed. Prepare the plan again to see and run the restore.": "Odredišna mapa je promijenjena. Ponovno pripremite plan da biste vidjeli i pokrenuli vraćanje.",
   "Cancel": "Odustani",
   "Choose at least one folder to restore.": "Odaberite barem jednu mapu za vraćanje.",
   "Clear all": "Poništi sve",
@@ -25,7 +27,8 @@
   "already there: {count}": "već tamo: {count}",
   "e.g. 2026-10-31 or 2026-10-31 14:30": "npr. 31.10.2026. ili 31.10.2026. 14:30",
   "e.g. Restored": "npr. Vraćeno",
+  "new folder": "nova mapa",
+  "proposed folder": "predložena mapa",
   "to restore: {count} ({size})": "vratiti {count} ({size})",
-  "{count} messages": "{count} poruka",
-  "{folder} (new folder)": "{folder} (nova mapa)"
+  "{count} messages": "{count} poruka"
 }

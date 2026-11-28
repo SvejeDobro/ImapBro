@@ -1,6 +1,6 @@
 //! The restore screen: choose what goes where, look at the plan, run it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -48,6 +48,13 @@ pub struct RestoreView {
     /// Destination folder to restore below, if not empty.
     into: Entity<InputState>,
     plan: Option<Vec<PlanRow>>,
+    /// The destination of each row of `plan`, for the user to change.
+    destinations: Vec<DestinationField>,
+    /// Destinations the user typed, by the source folder's shown name. They
+    /// outlive the plan, which most changes to the form throw away.
+    mapped: BTreeMap<String, String>,
+    /// What `mapped` was when the shown plan was asked for.
+    planned_with: BTreeMap<String, String>,
     status: Option<SharedString>,
     problems: Vec<SharedString>,
     working: bool,
@@ -58,6 +65,29 @@ pub struct RestoreView {
 }
 
 impl EventEmitter<RestoreEvent> for RestoreView {}
+
+/// The field a plan row's destination is edited in.
+struct DestinationField {
+    /// The source folder as the plan shows it.
+    source: String,
+    /// The destination the plan chose by itself; `None` if the plan was made
+    /// with the user's own destination for this folder, so the usual one is
+    /// not known.
+    proposed: Option<String>,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// The destination the user wants for a folder, given what its field holds:
+/// none for an empty field or for the plan's own proposal left as it was.
+fn typed_destination(proposed: Option<&str>, typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || proposed == Some(typed) {
+        None
+    } else {
+        Some(typed.to_owned())
+    }
+}
 
 /// Reads `31.12.2026.`, `31.12.2026. 14:30` or the same with `2026-12-31`, as
 /// local time. A date alone means the end of that day.
@@ -138,6 +168,9 @@ impl RestoreView {
             at,
             into,
             plan: None,
+            destinations: Vec::new(),
+            mapped: BTreeMap::new(),
+            planned_with: BTreeMap::new(),
             status: None,
             problems: Vec::new(),
             working: false,
@@ -151,8 +184,69 @@ impl RestoreView {
         self.folders.get(&self.source).map_or(&[], Vec::as_slice)
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    /// The typed destinations stay in `mapped` for the next plan.
+    fn forget_plan(&mut self) {
         self.plan = None;
+        self.destinations.clear();
+    }
+
+    /// Whether a destination was changed after the shown plan was made, so
+    /// that the plan no longer says what a restore would do.
+    fn plan_is_stale(&self) -> bool {
+        self.mapped != self.planned_with
+    }
+
+    /// Shows a plan, with a field for each row's destination.
+    fn show_plan(&mut self, rows: Vec<PlanRow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.destinations = rows
+            .iter()
+            .map(|row| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(t!("proposed folder"))
+                        .default_value(row.destination.clone())
+                });
+                let subscription = cx.subscribe_in(&input, window, Self::destination_edited);
+                DestinationField {
+                    source: row.source.clone(),
+                    proposed: (!self.mapped.contains_key(&row.source))
+                        .then(|| row.destination.clone()),
+                    input,
+                    _subscription: subscription,
+                }
+            })
+            .collect();
+        self.plan = Some(rows);
+    }
+
+    fn destination_edited(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Change) || self.working {
+            return;
+        }
+        let Some(field) = self.destinations.iter().find(|field| field.input == *input) else {
+            return;
+        };
+        let wanted = typed_destination(field.proposed.as_deref(), &input.read(cx).value());
+        if self.mapped.get(&field.source) == wanted.as_ref() {
+            return;
+        }
+        let source = field.source.clone();
+        match wanted {
+            Some(destination) => self.mapped.insert(source, destination),
+            None => self.mapped.remove(&source),
+        };
+        self.restored = false;
+        cx.notify();
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.forget_plan();
         self.restored = false;
         if !self.working {
             self.status = None;
@@ -168,6 +262,16 @@ impl RestoreView {
             // pick another destination afterwards.
             self.destination = account;
             self.chosen = default_choice(self.source_folders());
+            // Other folders: what was typed for the old ones means nothing.
+            self.mapped.clear();
+        }
+    }
+
+    fn set_destination(&mut self, account: i64) {
+        if self.destination != account {
+            self.destination = account;
+            // Another server may name and nest its folders differently.
+            self.mapped.clear();
         }
     }
 
@@ -200,12 +304,16 @@ impl RestoreView {
             folders,
             scope,
             into: (!into.is_empty()).then_some(into),
-            mappings: Vec::new(),
+            mappings: self
+                .mapped
+                .iter()
+                .map(|(source, destination)| (source.clone(), destination.clone()))
+                .collect(),
         })
     }
 
     /// Works out the plan, and with `execute` carries it out.
-    fn start(&mut self, execute: bool, cx: &mut Context<Self>) {
+    fn start(&mut self, execute: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.working {
             return;
         }
@@ -219,17 +327,22 @@ impl RestoreView {
             }
         };
         self.working = true;
+        if self.plan_is_stale() {
+            // Should the new plan fail, the old one must not pass for it.
+            self.forget_plan();
+        }
+        self.planned_with = self.mapped.clone();
         self.restored = false;
         self.problems.clear();
         self.status = Some(t!("Preparing…").into());
         let mut updates = jobs::spawn_restore(self.dir.clone(), request, execute);
-        self._job = Some(cx.spawn(async move |this, cx| {
+        self._job = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.next().await {
-                let delivered = this.update(cx, |this, cx| {
+                let delivered = this.update_in(cx, |this, window, cx| {
                     match update {
                         JobUpdate::Status(status) => this.status = Some(status.into()),
                         JobUpdate::Problem(problem) => this.problems.push(problem.into()),
-                        JobUpdate::Plan(rows) => this.plan = Some(rows),
+                        JobUpdate::Plan(rows) => this.show_plan(rows, window, cx),
                         JobUpdate::Sync(_) => {}
                         JobUpdate::Finished(summary) => {
                             this.working = false;
@@ -237,7 +350,7 @@ impl RestoreView {
                             if execute {
                                 this.restored = true;
                                 // What was planned is on the server now.
-                                this.plan = None;
+                                this.forget_plan();
                                 cx.emit(RestoreEvent::Restored);
                             }
                         }
@@ -472,15 +585,30 @@ impl RestoreView {
                     .child(t!("The archive has no messages for this selection.")),
             );
         }
-        for row in rows {
-            let destination = if row.new_folder {
-                t!("{folder} (new folder)", folder = row.destination)
-            } else {
-                row.destination.clone()
+        for (index, row) in rows.iter().enumerate() {
+            let mut destination = div().flex_1().min_w_0().flex().items_center().gap_2();
+            destination = match self.destinations.get(index) {
+                Some(field) => destination.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&field.input).small().disabled(self.working)),
+                ),
+                None => destination.child(row.destination.clone()),
             };
+            if row.new_folder {
+                destination = destination.child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(t!("new folder")),
+                );
+            }
             table = table.child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_3()
                     .px_3()
                     .py_1()
@@ -488,7 +616,7 @@ impl RestoreView {
                     .border_color(cx.theme().border)
                     .child(div().w(px(220.)).flex_none().child(row.source.clone()))
                     .child(div().flex_none().text_color(muted).child("→"))
-                    .child(div().flex_1().child(destination))
+                    .child(destination)
                     .child(div().w(px(230.)).flex_none().child(t!(
                         "to restore: {count} ({size})",
                         count = row.to_restore,
@@ -506,7 +634,11 @@ impl RestoreView {
         // The button comes before the table so that it is in view however
         // many folders the plan has.
         let mut block = div().flex().flex_col().gap_2();
-        if total > 0 {
+        if self.plan_is_stale() {
+            block = block.child(div().text_color(cx.theme().red).child(t!(
+                "A destination folder was changed. Prepare the plan again to see and run the restore."
+            )));
+        } else if total > 0 {
             block = block.child(
                 div().flex().child(
                     Button::new("run")
@@ -517,12 +649,17 @@ impl RestoreView {
                             size = readable_size(bytes)
                         ))
                         .disabled(self.working)
-                        .on_click(cx.listener(|this, _, _, cx| this.start(true, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.start(true, window, cx))),
                 ),
             );
         } else if !rows.is_empty() {
             block = block.child(div().text_color(muted).child(t!(
                 "Everything is already at the destination; there is nothing to restore."
+            )));
+        }
+        if !rows.is_empty() {
+            block = block.child(div().text_sm().text_color(muted).child(t!(
+                "A destination folder can be changed: type its full name as the server writes it, e.g. Archive/2026. Then prepare the plan again. An empty field brings back the proposed folder."
             )));
         }
         block.child(table)
@@ -554,7 +691,7 @@ impl Render for RestoreView {
             .child(div().max_w(px(620.)).child(self.render_accounts(
                 "destination",
                 self.destination,
-                |this, id| this.destination = id,
+                Self::set_destination,
                 false,
                 cx,
             )))
@@ -593,7 +730,7 @@ impl Render for RestoreView {
                         Button::new("plan")
                             .label(t!("Prepare plan"))
                             .disabled(self.working)
-                            .on_click(cx.listener(|this, _, _, cx| this.start(false, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.start(false, window, cx))),
                     )
                     .child(
                         Button::new("close")
@@ -671,7 +808,7 @@ impl Render for RestoreView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring in GPUI's own `test` attribute.
-    use super::{default_choice, parse_local_time};
+    use super::{default_choice, parse_local_time, typed_destination};
     use crate::folders::{FolderInfo, arrange};
     use chrono::{Local, TimeZone};
 
@@ -702,6 +839,26 @@ mod tests {
         assert_eq!(parse_local_time("jučer"), None);
         assert_eq!(parse_local_time("31.13.2026."), None);
         assert_eq!(parse_local_time(""), None);
+    }
+
+    #[test]
+    fn a_destination_is_a_mapping_only_if_it_differs_from_the_proposal() {
+        // Left alone, or typed back to what was proposed.
+        assert_eq!(typed_destination(Some("Sent"), "Sent"), None);
+        assert_eq!(typed_destination(Some("Sent"), " Sent "), None);
+        // Emptied: back to the usual mapping.
+        assert_eq!(typed_destination(Some("Sent"), "  "), None);
+        assert_eq!(typed_destination(None, ""), None);
+        assert_eq!(
+            typed_destination(Some("Sent"), " Arhiva/Poslano "),
+            Some("Arhiva/Poslano".to_owned())
+        );
+        // A plan made with the user's destination proposes nothing itself, so
+        // what the field holds stays the user's choice.
+        assert_eq!(
+            typed_destination(None, "Arhiva/Poslano"),
+            Some("Arhiva/Poslano".to_owned())
+        );
     }
 
     #[test]

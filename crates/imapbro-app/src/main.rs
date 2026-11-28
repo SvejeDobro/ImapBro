@@ -109,13 +109,105 @@ fn people(list: &[Person]) -> String {
         .join(", ")
 }
 
-/// The message list: the rows of the current query, loaded a page at a time.
+/// A run of rows of the message list that belong to one month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Month {
+    /// Year and month; `None` gathers the messages without a date.
+    when: Option<(i32, u32)>,
+    /// The first row of the run, and how many rows it has.
+    start: usize,
+    len: usize,
+}
+
+/// Splits rows into runs by the month of their date, in the order they are
+/// in. The list is sorted by date, so every month comes out as one run.
+fn months(dates: impl Iterator<Item = Option<i64>>) -> Vec<Month> {
+    use chrono::Datelike as _;
+    let mut runs: Vec<Month> = Vec::new();
+    for (row, date) in dates.enumerate() {
+        let when = date
+            .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+            .map(|time| (time.year(), time.month()));
+        match runs.last_mut() {
+            Some(run) if run.when == when => run.len += 1,
+            _ => runs.push(Month {
+                when,
+                start: row,
+                len: 1,
+            }),
+        }
+    }
+    runs
+}
+
+/// A month as the list's headers name it.
+fn month_label(when: Option<(i32, u32)>) -> String {
+    let Some((year, month)) = when else {
+        return t!("No date").to_owned();
+    };
+    let name = match month {
+        1 => t!("January"),
+        2 => t!("February"),
+        3 => t!("March"),
+        4 => t!("April"),
+        5 => t!("May"),
+        6 => t!("June"),
+        7 => t!("July"),
+        8 => t!("August"),
+        9 => t!("September"),
+        10 => t!("October"),
+        11 => t!("November"),
+        _ => t!("December"),
+    };
+    format!("{name} {year}")
+}
+
+/// What a click on `row` does to the rows that are marked: alone it marks
+/// just that row, with Ctrl it adds or removes the row, with Shift it marks
+/// everything from the row the marking started at.
+fn mark(
+    marked: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    row: usize,
+    ctrl: bool,
+    shift: bool,
+) {
+    match (*anchor, shift, ctrl) {
+        (Some(from), true, _) => {
+            if !ctrl {
+                marked.clear();
+            }
+            marked.extend(from.min(row)..=from.max(row));
+        }
+        (_, _, true) => {
+            if !marked.remove(&row) {
+                marked.insert(row);
+            }
+            *anchor = Some(row);
+        }
+        _ => {
+            marked.clear();
+            marked.insert(row);
+            *anchor = Some(row);
+        }
+    }
+}
+
+/// The message list: the rows of the current query, loaded a page at a time
+/// and shown under a header for each month.
 struct Messages {
     archive: SharedArchive,
     query: Query,
     rows: Vec<Hit>,
     total: u64,
+    /// The months the rows fall into; the list's sections.
+    months: Vec<Month>,
+    /// The row that was clicked last; its message is the one shown.
     selected: Option<usize>,
+    /// Every row that is marked, for what acts on several messages.
+    marked: BTreeSet<usize>,
+    /// The row a Shift-click marks from.
+    anchor: Option<usize>,
     /// The row the pointer was on when the right button went down.
     right_clicked: Option<usize>,
 }
@@ -127,7 +219,10 @@ impl Messages {
             query: Query::default(),
             rows: Vec::new(),
             total: 0,
+            months: Vec::new(),
             selected: None,
+            marked: BTreeSet::new(),
+            anchor: None,
             right_clicked: None,
         };
         messages.show(Query::default());
@@ -136,12 +231,50 @@ impl Messages {
 
     /// Replaces the list with the first page of a query's results.
     fn show(&mut self, query: Query) {
-        let archive = self.archive.borrow();
-        self.total = archive.count(&query).unwrap_or(0);
-        self.rows = archive.search(&query, PAGE, 0).unwrap_or_default();
+        {
+            let archive = self.archive.borrow();
+            self.total = archive.count(&query).unwrap_or(0);
+            self.rows = archive.search(&query, PAGE, 0).unwrap_or_default();
+        }
         self.query = query;
         self.selected = None;
+        self.marked.clear();
+        self.anchor = None;
         self.right_clicked = None;
+        self.regroup();
+    }
+
+    fn regroup(&mut self) {
+        self.months = months(self.rows.iter().map(|row| row.date));
+    }
+
+    /// The row of the list a position in its sections stands for.
+    fn flat(&self, ix: IndexPath) -> Option<usize> {
+        let month = self.months.get(ix.section)?;
+        (ix.row < month.len).then_some(month.start + ix.row)
+    }
+
+    /// Where in the list's sections a row is.
+    fn path(&self, row: usize) -> Option<IndexPath> {
+        let section = self
+            .months
+            .iter()
+            .position(|month| (month.start..month.start + month.len).contains(&row))?;
+        Some(IndexPath::new(row - self.months[section].start).section(section))
+    }
+
+    /// The messages an action on "the selection" is about: the marked rows
+    /// if `row` is one of several, else that row alone.
+    fn acted_on(&self, row: usize) -> Vec<(ContentHash, String)> {
+        let rows: Vec<usize> = if self.marked.len() > 1 && self.marked.contains(&row) {
+            self.marked.iter().copied().collect()
+        } else {
+            vec![row]
+        };
+        rows.into_iter()
+            .filter_map(|row| self.rows.get(row))
+            .map(|hit| (hit.hash, hit.subject.clone().unwrap_or_default()))
+            .collect()
     }
 
     fn load_next_page(&mut self) {
@@ -156,14 +289,42 @@ impl Messages {
             self.total = self.rows.len() as u64;
         }
         self.rows.extend(more);
+        self.regroup();
     }
 }
 
 impl ListDelegate for Messages {
     type Item = ListItem;
 
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.rows.len()
+    fn sections_count(&self, _: &App) -> usize {
+        self.months.len().max(1)
+    }
+
+    fn items_count(&self, section: usize, _: &App) -> usize {
+        self.months.get(section).map_or(0, |month| month.len)
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let month = self.months.get(section)?;
+        Some(
+            div()
+                .h(px(28.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .bg(cx.theme().secondary.opacity(0.45))
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.5))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(month_label(month.when).to_uppercase()),
+        )
     }
 
     /// Two lines per message, as mail programs list them: who and when, then
@@ -174,7 +335,8 @@ impl ListDelegate for Messages {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
-        let row = self.rows.get(ix.row)?;
+        let flat = self.flat(ix)?;
+        let row = self.rows.get(flat)?;
         let muted = cx.theme().muted_foreground;
         let sender = row
             .from
@@ -229,8 +391,17 @@ impl ListDelegate for Messages {
             );
         }
         Some(
-            ListItem::new(ix.row)
-                .selected(self.selected == Some(ix.row))
+            ListItem::new(flat)
+                .selected(self.marked.contains(&flat))
+                // The list itself draws only the row it has selected; the
+                // other marked rows are tinted here.
+                .bg(
+                    if self.marked.contains(&flat) && self.selected != Some(flat) {
+                        cx.theme().list_active
+                    } else {
+                        cx.theme().transparent
+                    },
+                )
                 .h(px(54.))
                 .py_0()
                 .px(px(13.))
@@ -270,10 +441,26 @@ impl ListDelegate for Messages {
     fn set_selected_index(
         &mut self,
         ix: Option<IndexPath>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
-        self.selected = ix.map(|ix| ix.row);
+        self.selected = ix.and_then(|ix| self.flat(ix));
+        match self.selected {
+            Some(row) => {
+                let keys = window.modifiers();
+                mark(
+                    &mut self.marked,
+                    &mut self.anchor,
+                    row,
+                    keys.secondary(cx),
+                    keys.shift,
+                );
+            }
+            None => {
+                self.marked.clear();
+                self.anchor = None;
+            }
+        }
         cx.notify();
     }
 
@@ -283,7 +470,7 @@ impl ListDelegate for Messages {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
-        self.right_clicked = ix.map(|ix| ix.row);
+        self.right_clicked = ix.and_then(|ix| self.flat(ix));
         cx.notify();
     }
 
@@ -663,7 +850,7 @@ struct MainView {
     expanded: BTreeSet<i64>,
     list: Entity<ListState<Messages>>,
     /// The message the user is being asked about deleting, with its subject.
-    confirm_delete: Option<(ContentHash, SharedString)>,
+    confirm_delete: Option<(Vec<ContentHash>, SharedString)>,
     /// The web view that shows a message as its sender laid it out; `None`
     /// where the system has none, and the message is then drawn the simple
     /// way.
@@ -734,8 +921,10 @@ impl MainView {
                 }
             }),
             cx.subscribe_in(&list, window, |this, _, event: &ListEvent, _, cx| {
-                if let ListEvent::Select(ix) | ListEvent::Confirm(ix) = event {
-                    this.open_message(ix.row, cx);
+                if let ListEvent::Select(ix) | ListEvent::Confirm(ix) = event
+                    && let Some(row) = this.list.read(cx).delegate().flat(*ix)
+                {
+                    this.open_message(row, cx);
                 }
             }),
         ];
@@ -795,7 +984,8 @@ impl MainView {
         }
         if let Some(row) = start.select {
             view.list.update(cx, |list, cx| {
-                list.set_selected_index(Some(IndexPath::new(row)), window, cx)
+                let path = list.delegate().path(row);
+                list.set_selected_index(path, window, cx)
             });
             view.open_message(row, cx);
         }
@@ -1671,29 +1861,64 @@ impl MainView {
             })
     }
 
-    /// Asks before deleting the message in a row of the list.
-    fn ask_delete(&mut self, hash: ContentHash, subject: SharedString, cx: &mut Context<Self>) {
+    /// Asks before deleting messages of the list; `messages` are their
+    /// hashes and subjects.
+    fn ask_delete(&mut self, messages: Vec<(ContentHash, String)>, cx: &mut Context<Self>) {
+        let Some((_, subject)) = messages.first().cloned() else {
+            return;
+        };
         if !self.working {
-            self.confirm_delete = Some((hash, subject));
+            let hashes = messages.into_iter().map(|(hash, _)| hash).collect();
+            self.confirm_delete = Some((hashes, subject.into()));
             cx.notify();
         }
     }
 
+    /// Asks before deleting the marked messages; what the Delete key does.
+    fn ask_delete_marked(&mut self, cx: &mut Context<Self>) {
+        let messages = {
+            let list = self.list.read(cx).delegate();
+            match list.selected.or(list.marked.first().copied()) {
+                Some(row) if list.marked.contains(&row) => list.acted_on(row),
+                _ => Vec::new(),
+            }
+        };
+        self.ask_delete(messages, cx);
+    }
+
+    /// Marks every message that is loaded in the list.
+    fn mark_all(&mut self, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| {
+            let messages = list.delegate_mut();
+            messages.marked = (0..messages.rows.len()).collect();
+            cx.notify();
+        });
+    }
+
     /// Deletes the message the user has just confirmed.
     fn delete_confirmed(&mut self, cx: &mut Context<Self>) {
-        let Some((hash, _)) = self.confirm_delete.take() else {
+        let Some((hashes, _)) = self.confirm_delete.take() else {
             return;
         };
         if self.working {
             return;
+        }
+        // What is being deleted is no longer something to look at.
+        if self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.hash)
+            .is_some_and(|shown| hashes.contains(&shown))
+        {
+            self.preview = None;
         }
         // Erasing the message from its pack file can take a moment for a big
         // archive, so it runs like any other job; when it ends the folders
         // and the list are read again.
         self.working = true;
         self.job_problems.clear();
-        self.job_status = Some(t!("Deleting the message…").into());
-        let mut updates = jobs::spawn_delete(self.dir.clone(), hash);
+        self.job_status = Some(t!("Deleting…").into());
+        let mut updates = jobs::spawn_delete(self.dir.clone(), hashes);
         self._job = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
                 let delivered = this.update(cx, |this, cx| this.job_update(update, cx));
@@ -1707,8 +1932,11 @@ impl MainView {
 
     /// The question that sits over the window until it is answered.
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (_, subject) = self.confirm_delete.as_ref()?;
-        let subject = if subject.trim().is_empty() {
+        let (hashes, subject) = self.confirm_delete.as_ref()?;
+        let several = hashes.len() > 1;
+        let subject = if several {
+            SharedString::from(t!("Messages marked: {count}", count = hashes.len()))
+        } else if subject.trim().is_empty() {
             SharedString::from(t!("(no subject)"))
         } else {
             subject.clone()
@@ -1736,22 +1964,27 @@ impl MainView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().background)
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t!("Delete the message from the archive?")),
-                        )
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                            if several {
+                                t!("Delete the marked messages from the archive?")
+                            } else {
+                                t!("Delete the message from the archive?")
+                            },
+                        ))
                         .child(div().truncate().child(subject))
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t!(
-                                    "The message is permanently deleted from the archive and \
-                                     from the disk, and is not archived again. This cannot be \
-                                     undone. Nothing changes on the server."
-                                )),
+                                .child(if several {
+                                    t!("The messages are permanently deleted from the archive \
+                                         and from the disk, and are not archived again. This \
+                                         cannot be undone. Nothing changes on the server.")
+                                } else {
+                                    t!("The message is permanently deleted from the archive \
+                                         and from the disk, and is not archived again. This \
+                                         cannot be undone. Nothing changes on the server.")
+                                }),
                         )
                         .child(
                             div()
@@ -2732,6 +2965,15 @@ impl Render for MainView {
             .flex_1()
             .min_h_0()
             .child(List::new(&self.list))
+            // Delete removes what is marked; Ctrl+A marks everything loaded.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if keys.key == "delete" {
+                    this.ask_delete_marked(cx);
+                } else if keys.key == "a" && keys.modifiers.secondary(cx) {
+                    this.mark_all(cx);
+                }
+            }))
             // The menu may reach over the message; the web view would
             // cover it.
             .on_mouse_down(
@@ -2742,24 +2984,34 @@ impl Render for MainView {
                 }),
             )
             .context_menu(move |menu, _, cx| {
+                // A right click on one of several marked rows is about all
+                // of them; anywhere else it is about the row under it.
                 let clicked = {
                     let messages = list.read(cx).delegate();
                     messages
                         .right_clicked
-                        .and_then(|row| messages.rows.get(row))
-                        .map(|hit| (hit.hash, hit.subject.clone().unwrap_or_default()))
+                        .map(|row| messages.acted_on(row))
+                        .unwrap_or_default()
                 };
-                let Some((hash, subject)) = clicked else {
+                if clicked.is_empty() {
                     return menu;
+                }
+                let label = if clicked.len() > 1 {
+                    t!(
+                        "Delete {count} messages from the archive…",
+                        count = clicked.len()
+                    )
+                } else {
+                    t!("Delete from the archive…").to_owned()
                 };
                 let asker = asker.clone();
                 menu.item(
-                    PopupMenuItem::new(t!("Delete from the archive…"))
+                    PopupMenuItem::new(label)
                         .icon(Icon::new(assets::IconName::Trash))
                         .on_click(move |_, _, cx| {
-                            let subject = SharedString::from(subject.clone());
+                            let clicked = clicked.clone();
                             asker
-                                .update(cx, |this, cx| this.ask_delete(hash, subject, cx))
+                                .update(cx, |this, cx| this.ask_delete(clicked, cx))
                                 .ok();
                         }),
                 )
@@ -3160,4 +3412,67 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use chrono::{Local, TimeZone};
+
+    use super::{mark, months};
+
+    #[test]
+    fn rows_are_grouped_by_month_in_the_order_they_come() {
+        let at = |year, month, day| {
+            Local
+                .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                .single()
+                .map(|time| time.timestamp())
+        };
+        let dates = [
+            at(2026, 11, 27),
+            at(2026, 11, 2),
+            at(2026, 10, 31),
+            at(2025, 10, 5),
+            None,
+            None,
+        ];
+        let runs: Vec<_> = months(dates.into_iter())
+            .into_iter()
+            .map(|run| (run.when, run.start, run.len))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                (Some((2026, 11)), 0, 2),
+                (Some((2026, 10)), 2, 1),
+                (Some((2025, 10)), 3, 1),
+                (None, 4, 2),
+            ]
+        );
+        assert!(months(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn clicks_mark_one_row_some_rows_or_a_range() {
+        let mut marked = BTreeSet::new();
+        let mut anchor = None;
+        let mut click = |row, ctrl, shift| {
+            mark(&mut marked, &mut anchor, row, ctrl, shift);
+            marked.iter().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(click(3, false, false), vec![3]);
+        // Ctrl adds a row, and takes it away again.
+        assert_eq!(click(7, true, false), vec![3, 7]);
+        assert_eq!(click(3, true, false), vec![7]);
+        // Shift marks from where the marking last started, either way round.
+        assert_eq!(click(5, false, true), vec![3, 4, 5]);
+        assert_eq!(click(1, false, true), vec![1, 2, 3]);
+        // Ctrl and Shift together add a range to what is marked.
+        assert_eq!(click(9, true, false), vec![1, 2, 3, 9]);
+        assert_eq!(click(11, true, true), vec![1, 2, 3, 9, 10, 11]);
+        // A plain click starts over.
+        assert_eq!(click(2, false, false), vec![2]);
+    }
 }
