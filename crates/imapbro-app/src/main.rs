@@ -811,16 +811,41 @@ impl MainView {
             .sync_cancel
             .as_ref()
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
-        let mut head = div().flex().items_center().gap_2().child(
-            div()
-                .flex_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Sinkronizacija"),
-        );
+        let done = self
+            .sync_rows
+            .iter()
+            .filter(|row| row.state == SyncState::Done)
+            .count();
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Icon::new(assets::IconName::RefreshCw)
+                    .small()
+                    .text_color(cx.theme().green),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Sinkronizacija"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("računa gotovo: {done} od {}", self.sync_rows.len())),
+            );
         if self.working {
             head = head.child(
                 Button::new("sync-cancel")
-                    .small()
+                    .xsmall()
                     .label(if stopping { "Prekidam…" } else { "Prekini" })
                     .disabled(stopping)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -833,8 +858,9 @@ impl MainView {
         } else {
             head = head.child(
                 Button::new("sync-hide")
-                    .small()
+                    .xsmall()
                     .ghost()
+                    .icon(Icon::new(assets::IconName::X))
                     .label("Zatvori")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_shown = false;
@@ -842,20 +868,14 @@ impl MainView {
                     })),
             );
         }
-        let mut panel = div()
-            .id("sync-panel")
+        let mut rows = div()
+            .id("sync-rows")
             .flex()
             .flex_col()
             .gap_2()
-            .px_3()
-            .py_2()
-            .max_h(px(260.))
-            .overflow_y_scroll()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary.opacity(0.45))
-            .text_sm()
-            .child(head);
+            .p_3()
+            .max_h(px(240.))
+            .overflow_y_scroll();
         for row in &self.sync_rows {
             let (state, colour, percent) = match &row.state {
                 SyncState::Waiting => ("čeka".to_owned(), muted, 0.),
@@ -875,17 +895,29 @@ impl MainView {
                 SyncState::Done => ("gotovo".to_owned(), muted, 100.),
                 SyncState::Failed(error) => (format!("greška: {error}"), cx.theme().red, 0.),
             };
-            panel = panel.child(
+            rows = rows.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().flex_1().truncate().child(row.label.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(row.label.clone()),
+                            )
                             .child(
                                 div()
                                     .flex_none()
@@ -896,12 +928,23 @@ impl MainView {
                     )
                     .child(
                         Progress::new(SharedString::from(format!("sync-{}", row.account)))
+                            .color(cx.theme().green)
                             .value(percent),
                     )
                     .child(div().text_xs().text_color(colour).truncate().child(state)),
             );
         }
-        Some(panel)
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .border_t_2()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary.opacity(0.45))
+                .text_sm()
+                .child(head)
+                .child(rows),
+        )
     }
 
     /// Opens the restore screen, starting from what is selected in the tree.
@@ -1731,19 +1774,20 @@ impl MainView {
             div()
                 .flex()
                 .gap_2()
-                .child(div().w(px(92.)).flex_none().text_color(muted).child(label))
+                .text_sm()
+                .child(div().w(px(80.)).flex_none().text_color(muted).child(label))
                 .child(div().flex_1().child(value.to_owned()))
         };
         let mut header = div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0p5()
             .p_3()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .text_lg()
+                    .pb_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(preview.subject.clone()),
             )

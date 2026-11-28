@@ -162,6 +162,9 @@ impl RestoreView {
     fn set_source(&mut self, account: i64) {
         if self.source != account {
             self.source = account;
+            // Mail usually goes back where it came from; the user can still
+            // pick another destination afterwards.
+            self.destination = account;
             self.chosen = default_choice(self.source_folders());
         }
     }
