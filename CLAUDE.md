@@ -1,0 +1,60 @@
+# ImapBro
+
+Desktop e-mail archive: IMAP → local archive → search → restore to IMAP.
+Rust core, CLI, and (later) a GPUI desktop app. Single user per installation,
+multiple IMAP accounts per archive.
+
+The original concept document is in `docs/` (local only, not in the repo).
+
+## Layout
+
+- `crates/imapbro-core` — everything that touches the archive: storage, sync,
+  search, restore. No UI dependencies. The only code that writes to an archive.
+- `crates/imapbro-cli` — the `imapbro` binary, a thin front end over the core.
+- The GPUI app will be a third crate, added once the core is complete.
+
+## Commands
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo run -p imapbro-cli -- verify <archive-dir>
+```
+
+## Design decisions
+
+- An archive is one directory the user picks: `archive.db` (SQLite), `packs/`,
+  `index/` (tantivy). It lives on a local disk; a NAS is a copy target, not a
+  place for the live archive.
+- Messages are stored as unmodified RFC 822 bytes in append-only pack files
+  (`core::pack`), zstd-compressed, addressed by SHA-256 of the whole message.
+  No MIME-part deduplication.
+- Packs are the source of truth. SQLite and the search index are derived and
+  must stay rebuildable from packs alone; anything the database needs to
+  recover goes into the packs as journal records.
+- Nothing in a pack is ever rewritten or deleted. Recovery may cut off an
+  unfinished record at the end of the newest pack and nothing else.
+- Write order: append to pack, `sync`, then commit to SQLite.
+- Sync tracks UIDVALIDITY + last UID per folder and refreshes flags and
+  deletions on every run with `UID FETCH 1:* (FLAGS)`; CONDSTORE/QRESYNC is an
+  optimisation, never the only path.
+- A message deleted on the server stays in the archive. Locations carry
+  `first_seen_at` / `gone_at` so restore can target a point in time; the
+  default restore is the state at the last sync.
+- Restore deduplicates through a local restore log (hash → target folder →
+  APPENDUID), with Message-ID + size only as a fallback.
+- Authentication is modelled as `Password | OAuth2`; only `Password` is
+  implemented. Passwords live in the OS keyring, never in the database or logs.
+
+## Out of scope for v1
+
+OAuth2 (M365, Gmail), SMTP journaling, PST, compliance features, archive
+encryption (the pack format has a codec byte reserved for it), IMAP IDLE,
+system tray.
+
+## Conventions
+
+- Code, comments and commit messages in English; the user talks in Croatian.
+- No `unsafe`. Message content is untrusted input.
+- No `LICENSE` file until the licensing model is decided.
