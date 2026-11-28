@@ -317,4 +317,7 @@ system tray.
 - Releases will be packaged and signed as the owner's other app is: Inno
   Setup, per user, and Azure Artifact Signing through signtool, run from the
   owner's machine and not from CI. Nothing of that is in the repository yet;
-  do not build an installer or sign anything unless asked.
+  do not build an installer or sign anything unless asked. This repository is
+  public: the Azure tenant and application ids, like the signing secret, stay
+  out of it. Signing scripts read them from a local file that is not checked
+  in, or from the environment.
