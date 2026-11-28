@@ -1,24 +1,46 @@
 //! The restore screen: choose what goes where, look at the plan, run it.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::*;
 use imapbro_core::archive::{Account, Scope};
 use imapbro_core::restore::Request;
 
 use crate::jobs::{self, JobUpdate, PlanRow};
-use crate::readable_size;
+use crate::{account_label, readable_size};
 
 pub enum RestoreEvent {
     /// The user is done with the screen.
     Closed,
     /// A restore ran, so the archive has new entries in its restore log.
     Restored,
+}
+
+/// A folder of the source account that can be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderChoice {
+    /// The folder name as stored in the archive.
+    pub path: String,
+    /// The name as people read it.
+    pub shown: String,
+    /// SPECIAL-USE role such as `\Trash`, if the server declared one.
+    pub role: Option<String>,
+    /// Messages archived from the folder.
+    pub messages: u64,
+}
+
+impl FolderChoice {
+    /// Whether the folder is left out unless the user asks for it: nobody
+    /// wants their spam and their deleted mail back by default.
+    fn off_by_default(&self) -> bool {
+        matches!(self.role.as_deref(), Some("\\Junk" | "\\Trash"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,17 +53,17 @@ enum ScopeChoice {
 pub struct RestoreView {
     dir: PathBuf,
     accounts: Vec<Account>,
+    /// The folders of each account, by account id.
+    folders: HashMap<i64, Vec<FolderChoice>>,
     source: i64,
     destination: i64,
+    /// The folders of the source account to restore, by stored name.
+    chosen: BTreeSet<String>,
     scope: ScopeChoice,
     /// The date for [`ScopeChoice::At`].
     at: Entity<InputState>,
     /// Destination folder to restore below, if not empty.
     into: Entity<InputState>,
-    /// The folder that was selected when the screen opened: name as stored
-    /// and as shown.
-    folder: Option<(String, String)>,
-    only_folder: bool,
     plan: Option<Vec<PlanRow>>,
     status: Option<SharedString>,
     problems: Vec<SharedString>,
@@ -75,12 +97,24 @@ fn parse_local_time(text: &str) -> Option<i64> {
         .map(|local| local.timestamp())
 }
 
+/// The folders restored unless the user changes the selection.
+fn default_choice(folders: &[FolderChoice]) -> BTreeSet<String> {
+    folders
+        .iter()
+        .filter(|folder| !folder.off_by_default())
+        .map(|folder| folder.path.clone())
+        .collect()
+}
+
 impl RestoreView {
+    /// `folder` is the stored name of a folder of `account` to start with as
+    /// the only one chosen.
     pub fn new(
         dir: PathBuf,
         accounts: Vec<Account>,
+        folders: HashMap<i64, Vec<FolderChoice>>,
         account: Option<i64>,
-        folder: Option<(String, String)>,
+        folder: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -105,16 +139,20 @@ impl RestoreView {
             cx.subscribe_in(&at, window, forget_plan),
             cx.subscribe_in(&into, window, forget_plan),
         ];
+        let chosen = match folder {
+            Some(only) => BTreeSet::from([only]),
+            None => default_choice(folders.get(&source).map_or(&[], Vec::as_slice)),
+        };
         Self {
             dir,
             accounts,
+            folders,
             source,
             destination: source,
+            chosen,
             scope: ScopeChoice::Current,
             at,
             into,
-            only_folder: folder.is_some(),
-            folder,
             plan: None,
             status: None,
             problems: Vec::new(),
@@ -125,6 +163,10 @@ impl RestoreView {
         }
     }
 
+    fn source_folders(&self) -> &[FolderChoice] {
+        self.folders.get(&self.source).map_or(&[], Vec::as_slice)
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.plan = None;
         self.restored = false;
@@ -133,6 +175,13 @@ impl RestoreView {
             self.problems.clear();
         }
         cx.notify();
+    }
+
+    fn set_source(&mut self, account: i64) {
+        if self.source != account {
+            self.source = account;
+            self.chosen = default_choice(self.source_folders());
+        }
     }
 
     fn request(&self, cx: &App) -> Result<Request, String> {
@@ -147,11 +196,17 @@ impl RestoreView {
                 )
             }
         };
+        // In the order the folders are listed, not the order of clicking.
+        let folders: Vec<String> = self
+            .source_folders()
+            .iter()
+            .filter(|folder| self.chosen.contains(&folder.path))
+            .map(|folder| folder.path.clone())
+            .collect();
+        if folders.is_empty() {
+            return Err("Odaberite barem jednu mapu za vraćanje.".to_owned());
+        }
         let into = self.into.read(cx).value().trim().to_owned();
-        let folders = match (&self.folder, self.only_folder) {
-            (Some((stored, _)), true) => vec![stored.clone()],
-            _ => Vec::new(),
-        };
         Ok(Request {
             source_account: self.source,
             destination_account: self.destination,
@@ -235,6 +290,73 @@ impl RestoreView {
         row
     }
 
+    /// The source account's folders as switches, plus all-or-nothing buttons.
+    fn render_folders(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let folders = self.source_folders();
+        if folders.is_empty() {
+            return div()
+                .text_color(muted)
+                .child("Iz ovog računa još ništa nije arhivirano.");
+        }
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (index, folder) in folders.iter().enumerate() {
+            let path = folder.path.clone();
+            let mut button = Button::new(SharedString::from(format!("folder-{index}")))
+                .label(format!("{} ({})", folder.shown, folder.messages))
+                .disabled(self.working)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.chosen.remove(&path) {
+                        this.chosen.insert(path.clone());
+                    }
+                    this.changed(cx);
+                }));
+            if self.chosen.contains(&folder.path) {
+                button = button.primary();
+            }
+            row = row.child(button);
+        }
+        let all: BTreeSet<String> = folders.iter().map(|folder| folder.path.clone()).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("folders-all")
+                            .small()
+                            .ghost()
+                            .label("Označi sve")
+                            .disabled(self.working)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chosen = all.clone();
+                                this.changed(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("folders-none")
+                            .small()
+                            .ghost()
+                            .label("Poništi sve")
+                            .disabled(self.working)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chosen.clear();
+                                this.changed(cx);
+                            })),
+                    )
+                    .child(div().text_sm().text_color(muted).child(format!(
+                        "Odabrano mapa: {} od {}. Neželjena pošta i smeće nisu odabrani dok ih sami ne označite.",
+                        self.chosen.len(),
+                        folders.len()
+                    ))),
+            )
+    }
+
     fn render_plan(&self, rows: &[PlanRow], cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let total: u64 = rows.iter().map(|row| row.to_restore).sum();
@@ -284,7 +406,9 @@ impl RestoreView {
                     ),
             );
         }
-        let mut block = div().flex().flex_col().gap_2().child(table);
+        // The button comes before the table so that it is in view however
+        // many folders the plan has.
+        let mut block = div().flex().flex_col().gap_2();
         if total > 0 {
             block = block.child(
                 div().flex().child(
@@ -302,7 +426,7 @@ impl RestoreView {
                     .child("Sve je već na odredištu; nema se što vratiti."),
             );
         }
-        block
+        block.child(table)
     }
 }
 
@@ -312,7 +436,7 @@ impl Render for RestoreView {
         let accounts: Vec<(i64, SharedString)> = self
             .accounts
             .iter()
-            .map(|account| (account.id, account.name.clone().into()))
+            .map(|account| (account.id, account_label(account).into()))
             .collect();
         let section = |title: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(title);
 
@@ -335,9 +459,11 @@ impl Render for RestoreView {
                 "source",
                 accounts.clone(),
                 self.source,
-                |this, id| this.source = id,
+                Self::set_source,
                 cx,
             ))
+            .child(section("Mape koje se vraćaju"))
+            .child(self.render_folders(cx))
             .child(section("Na račun"))
             .child(self.choice(
                 "destination",
@@ -369,18 +495,6 @@ impl Render for RestoreView {
             ));
         if self.scope == ScopeChoice::At {
             form = form.child(div().w(px(360.)).child(Input::new(&self.at)));
-        }
-        if let Some((_, shown)) = &self.folder {
-            form = form.child(section("Mape")).child(self.choice(
-                "folders",
-                vec![
-                    (true, format!("Samo mapa {shown}").into()),
-                    (false, "Sve mape računa".into()),
-                ],
-                self.only_folder,
-                |this, only| this.only_folder = only,
-                cx,
-            ));
         }
         form = form
             .child(section("Vrati u podmapu (neobavezno)"))
@@ -422,7 +536,7 @@ impl Render for RestoreView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring in GPUI's own `test` attribute.
-    use super::parse_local_time;
+    use super::{FolderChoice, default_choice, parse_local_time};
     use chrono::{Local, TimeZone};
 
     #[test]
@@ -452,5 +566,25 @@ mod tests {
         assert_eq!(parse_local_time("jučer"), None);
         assert_eq!(parse_local_time("31.13.2026."), None);
         assert_eq!(parse_local_time(""), None);
+    }
+
+    #[test]
+    fn junk_and_trash_are_left_out_unless_asked_for() {
+        let folder = |path: &str, role: Option<&str>| FolderChoice {
+            path: path.to_owned(),
+            shown: path.to_owned(),
+            role: role.map(str::to_owned),
+            messages: 1,
+        };
+        let folders = [
+            folder("INBOX", None),
+            folder("Sent", Some("\\Sent")),
+            folder("Junk", Some("\\Junk")),
+            folder("Trash", Some("\\Trash")),
+            // Only the server's word counts, not the name.
+            folder("Spam stari", None),
+        ];
+        let chosen: Vec<String> = default_choice(&folders).into_iter().collect();
+        assert_eq!(chosen, vec!["INBOX", "Sent", "Spam stari"]);
     }
 }

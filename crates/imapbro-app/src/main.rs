@@ -20,17 +20,17 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, T
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, h_resizable, resizable_panel,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_resizable, resizable_panel,
     v_resizable,
 };
 use gpui_kit::*;
-use imapbro_core::archive::ArchiveError;
+use imapbro_core::archive::{Account, ArchiveError};
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
 use crate::jobs::JobUpdate;
-use crate::restore_view::{RestoreEvent, RestoreView};
+use crate::restore_view::{FolderChoice, RestoreEvent, RestoreView};
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -53,6 +53,15 @@ fn readable_size(bytes: u64) -> String {
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{} KB", bytes / 1_000),
         _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+/// An account as it is named everywhere: its name and the mailbox it is for.
+fn account_label(account: &Account) -> String {
+    if account.name.eq_ignore_ascii_case(&account.username) {
+        account.username.clone()
+    } else {
+        format!("{} · {}", account.name, account.username)
     }
 }
 
@@ -79,7 +88,7 @@ impl Messages {
             columns: vec![
                 Column::new("date", "Datum").width(px(140.)),
                 Column::new("from", "Pošiljatelj").width(px(240.)),
-                Column::new("subject", "Predmet").width(px(460.)),
+                Column::new("subject", "Predmet").width(px(400.)),
                 Column::new("attachments", "Privici").width(px(70.)),
                 Column::new("size", "Veličina").width(px(90.)).text_right(),
             ],
@@ -219,6 +228,90 @@ fn count_remote_images(html: &str) -> usize {
         .count()
 }
 
+/// Environment variable that keeps the app from launching other programs,
+/// so that a script can open an attachment without a viewer popping up.
+const NO_OPEN_VARIABLE: &str = "IMAPBRO_NO_OPEN";
+
+fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// The icon for a kind of file, by the extension of its name.
+fn file_icon(name: &str) -> assets::IconName {
+    use assets::IconName as Icon;
+    match extension(name).as_str() {
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" => Icon::FileText,
+        "xls" | "xlsx" | "ods" | "csv" => Icon::FileSpreadsheet,
+        "ppt" | "pptx" | "odp" => Icon::FileChartColumn,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic" => {
+            Icon::FileImage
+        }
+        "zip" | "rar" | "7z" | "gz" | "tar" | "bz2" => Icon::FileArchive,
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" => Icon::FileMusic,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => Icon::FileVideoCamera,
+        "html" | "htm" | "xml" | "json" | "js" | "css" => Icon::FileCode,
+        "eml" | "msg" => Icon::Mail,
+        "exe" | "msi" | "bat" | "cmd" | "ps1" | "vbs" | "scr" | "com" | "lnk" | "jar" => {
+            Icon::FileTerminal
+        }
+        _ => Icon::File,
+    }
+}
+
+/// Whether a click may hand the file straight to the program that shows it.
+/// Only kinds of file that are documents, pictures or media: anything that
+/// can run, install or script something is saved instead, and looked at by
+/// the user first.
+fn opens_directly(name: &str) -> bool {
+    matches!(
+        extension(name).as_str(),
+        "pdf"
+            | "txt"
+            | "csv"
+            | "rtf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "mp4"
+            | "mov"
+    )
+}
+
+/// Where attachments opened with a click are written; emptied at start-up.
+fn opened_attachments_dir() -> PathBuf {
+    std::env::temp_dir().join("ImapBro").join("privici")
+}
+
+/// Marks a file as having come from the internet, as browsers and mail
+/// programs do on Windows. Office then opens it in Protected View and Windows
+/// warns before running it. Does nothing where the file system cannot hold it.
+fn mark_as_downloaded(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
 /// A file name that is safe to create: no path parts, no reserved characters.
 fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
@@ -295,8 +388,12 @@ fn pending_folders(archive: &Archive) -> Vec<PendingFolder> {
             if !folder.decided {
                 pending.push(PendingFolder {
                     id: folder.id,
-                    label: format!("{} / {}", account.name, imap::display_name(&folder.path))
-                        .into(),
+                    label: format!(
+                        "{} / {}",
+                        account_label(&account),
+                        imap::display_name(&folder.path)
+                    )
+                    .into(),
                 });
             }
         }
@@ -432,24 +529,40 @@ impl MainView {
         if self.working || self.restore.is_some() {
             return;
         }
-        let (accounts, folder) = {
+        let (accounts, folders, folder) = {
             let archive = self.archive.borrow();
             let accounts = archive.accounts().unwrap_or_default();
-            let folder = self
-                .place
-                .account
-                .zip(self.place.folder)
-                .and_then(|(account, id)| {
-                    let folders = archive.folders(account).unwrap_or_default();
-                    let found = folders.into_iter().find(|folder| folder.id == id)?;
-                    let shown = imap::display_name(&found.path);
-                    Some((found.path, shown))
-                });
-            (accounts, folder)
+            let mut folders: HashMap<i64, Vec<FolderChoice>> = HashMap::new();
+            let mut folder = None;
+            for account in &accounts {
+                for known in archive.folders(account.id).unwrap_or_default() {
+                    let messages = archive
+                        .count(&Query {
+                            folder: Some(known.id),
+                            ..Query::default()
+                        })
+                        .unwrap_or(0);
+                    // A folder nothing was archived from has nothing to restore.
+                    if messages == 0 {
+                        continue;
+                    }
+                    if self.place.folder == Some(known.id) {
+                        folder = Some(known.path.clone());
+                    }
+                    folders.entry(account.id).or_default().push(FolderChoice {
+                        shown: imap::display_name(&known.path),
+                        path: known.path,
+                        role: known.special_use,
+                        messages,
+                    });
+                }
+            }
+            (accounts, folders, folder)
         };
         let dir = self.dir.clone();
         let account = self.place.account;
-        let view = cx.new(|cx| RestoreView::new(dir, accounts, account, folder, window, cx));
+        let view =
+            cx.new(|cx| RestoreView::new(dir, accounts, folders, account, folder, window, cx));
         self._restore_subscription =
             Some(cx.subscribe(&view, |this, _, event: &RestoreEvent, cx| {
                 match event {
@@ -733,8 +846,52 @@ impl MainView {
     fn write_attachment(&mut self, path: &Path, data: &[u8], cx: &mut Context<Self>) {
         self.job_problems.clear();
         self.job_status = Some(match std::fs::write(path, data) {
-            Ok(()) => format!("Privitak spremljen: {}", path.display()).into(),
+            Ok(()) => {
+                mark_as_downloaded(path);
+                format!("Privitak spremljen: {}", path.display()).into()
+            }
             Err(error) => format!("Privitak nije spremljen u {}: {error}", path.display()).into(),
+        });
+        cx.notify();
+    }
+
+    /// Opens an attachment in the program for its kind of file. Kinds that
+    /// could run something are offered for saving instead.
+    fn open_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(hash) = self.preview.as_ref().and_then(|preview| preview.hash) else {
+            return;
+        };
+        let attachment = self
+            .archive
+            .borrow()
+            .read_message(&hash)
+            .ok()
+            .and_then(|raw| message::attachment(&raw, index));
+        let Some(attachment) = attachment else {
+            self.job_status = Some("Privitak nije moguće pročitati iz arhive.".into());
+            cx.notify();
+            return;
+        };
+        let name = safe_file_name(&attachment.name);
+        if !opens_directly(&name) {
+            self.save_attachment(index, cx);
+            return;
+        }
+        // A folder per message and attachment, so equal names never collide.
+        let dir = opened_attachments_dir().join(format!("{}-{index}", &hash.to_string()[..12]));
+        let path = dir.join(&name);
+        let written =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &attachment.data));
+        self.job_problems.clear();
+        self.job_status = Some(match written {
+            Ok(()) => {
+                mark_as_downloaded(&path);
+                if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                    cx.open_with_system(&path);
+                }
+                format!("Otvoren privitak: {name}").into()
+            }
+            Err(error) => format!("Privitak nije moguće otvoriti: {error}").into(),
         });
         cx.notify();
     }
@@ -800,12 +957,30 @@ impl MainView {
             let mut files = div().flex().flex_wrap().gap_2();
             for (index, (name, size)) in preview.attachments.iter().enumerate() {
                 let name = if name.is_empty() { "(bez imena)" } else { name };
+                let opens = opens_directly(name);
                 files = files.child(
-                    Button::new(SharedString::from(format!("attachment-{index}")))
-                        .small()
-                        .label(format!("{name} · {}", readable_size(*size)))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.save_attachment(index, cx)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new(SharedString::from(format!("attachment-{index}")))
+                                .small()
+                                .icon(Icon::new(file_icon(name)))
+                                .label(format!("{name} · {}", readable_size(*size)))
+                                .tooltip(if opens { "Otvori" } else { "Spremi kao…" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_attachment(index, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("save-{index}")))
+                                .small()
+                                .ghost()
+                                .label("Spremi")
+                                .tooltip("Spremi kao…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_attachment(index, cx)
+                                })),
                         ),
                 );
             }
@@ -900,7 +1075,7 @@ fn tree_items(archive: &Archive) -> Vec<TreeItem> {
             account: Some(account.id),
             folder: None,
         };
-        let mut node = TreeItem::new(place.tree_id(), account.name.clone()).expanded(true);
+        let mut node = TreeItem::new(place.tree_id(), account_label(&account)).expanded(true);
         for folder in archive.folders(account.id).unwrap_or_default() {
             let place = Place {
                 account: Some(account.id),
@@ -932,7 +1107,8 @@ impl Render for MainView {
             ListItem::new(ix)
                 .selected(selected)
                 .pl(px(12. + 16. * entry.depth() as f32))
-                .child(entry.item().label.clone())
+                // One line per item: a long name is cut short, not wrapped.
+                .child(div().w_full().truncate().child(entry.item().label.clone()))
                 .on_click(move |_, _, cx| {
                     let place = Place::from_tree_id(&id);
                     view.update(cx, |this, cx| this.select_place(place, cx))
@@ -1000,7 +1176,7 @@ impl Render for MainView {
                     None => h_resizable("main")
                         .child(
                             resizable_panel()
-                                .size(px(250.))
+                                .size(px(300.))
                                 .size_range(px(160.)..px(500.))
                                 .child(div().size_full().p_1().child(folders)),
                         )
@@ -1099,6 +1275,7 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
 }
 
 fn main() {
+    let _ = std::fs::remove_dir_all(opened_attachments_dir());
     let opened = open_archive();
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
