@@ -4,10 +4,12 @@
 //! restore. The crate has no UI dependencies; the CLI and the desktop app are
 //! thin front ends over it.
 
+pub mod archive;
 mod hash;
 pub mod pack;
 
-pub use hash::ContentHash;
+pub use archive::Archive;
+pub use hash::{ContentHash, ParseHashError};
 
 /// Name of the directory, inside an archive directory, that holds pack files.
 pub const PACKS_DIR: &str = "packs";

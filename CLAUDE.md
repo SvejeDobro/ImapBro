@@ -19,7 +19,7 @@ The original concept document is in `docs/` (local only, not in the repo).
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo run -p imapbro-cli -- verify <archive-dir>
+cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
 ```
 
 ## Design decisions
@@ -35,7 +35,16 @@ cargo run -p imapbro-cli -- verify <archive-dir>
   recover goes into the packs as journal records.
 - Nothing in a pack is ever rewritten or deleted. Recovery may cut off an
   unfinished record at the end of the newest pack and nothing else.
-- Write order: append to pack, `sync`, then commit to SQLite.
+- All state changes go through `Archive::commit` as `Event`s. `archive::apply`
+  is the only code that changes the account, folder and location tables, for
+  live commits and replay alike. A new kind of state change means a new `Event`
+  variant, never a direct SQL write.
+- Events carry their own ids and timestamps; `apply` must not read the clock or
+  generate ids, or replay stops being deterministic.
+- Write order: append to pack, `sync`, then commit to SQLite. The database
+  stores how far into the packs it has got and catches up on open.
+- Schema changes are new entries in `archive::MIGRATIONS`; shipped entries and
+  shipped `Event` variants are never edited.
 - Sync tracks UIDVALIDITY + last UID per folder and refreshes flags and
   deletions on every run with `UID FETCH 1:* (FLAGS)`; CONDSTORE/QRESYNC is an
   optimisation, never the only path.

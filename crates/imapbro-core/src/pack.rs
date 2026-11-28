@@ -47,6 +47,9 @@ const RECORD_HEADER_LEN: usize = 60;
 const RECORD_HEADER_LEN_U64: u64 = RECORD_HEADER_LEN as u64;
 const ZSTD_LEVEL: i32 = 3;
 
+/// Offset of the first record in every pack.
+pub const FIRST_RECORD_OFFSET: u64 = FILE_HEADER_LEN;
+
 /// Default size at which a pack is closed and a new one is started.
 pub const DEFAULT_MAX_PACK_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -170,6 +173,13 @@ pub struct RecordInfo {
     pub raw_len: u64,
     /// Payload length on disk.
     pub stored_len: u64,
+}
+
+impl RecordInfo {
+    /// Offset just past this record, where the next one starts.
+    pub fn end_offset(&self) -> u64 {
+        self.location.offset + RECORD_HEADER_LEN_U64 + self.stored_len
+    }
 }
 
 /// A record read back from a pack, payload decompressed and hash-checked.
@@ -533,8 +543,18 @@ impl PackStore {
     ///
     /// Iteration ends after the first error.
     pub fn scan(&self, pack_id: u32) -> Result<impl Iterator<Item = Result<RecordInfo>> + use<>> {
+        self.scan_from(pack_id, FIRST_RECORD_OFFSET)
+    }
+
+    /// Like [`Self::scan`], starting at `offset`, which must be the offset of a
+    /// record or the end of the pack.
+    pub fn scan_from(
+        &self,
+        pack_id: u32,
+        offset: u64,
+    ) -> Result<impl Iterator<Item = Result<RecordInfo>> + use<>> {
         Ok(self
-            .scan_inner(pack_id, false)?
+            .scan_inner(pack_id, offset, false)?
             .map(|item| item.map(|(info, _)| info)))
     }
 
@@ -546,29 +566,51 @@ impl PackStore {
         &self,
         pack_id: u32,
     ) -> Result<impl Iterator<Item = Result<Record>> + use<>> {
-        Ok(self.scan_inner(pack_id, true)?.map(|item| {
-            item.map(|(info, data)| Record {
-                info,
-                data: data.unwrap_or_default(),
-            })
-        }))
+        Ok(self
+            .scan_inner(pack_id, FIRST_RECORD_OFFSET, true)?
+            .map(|item| {
+                item.map(|(info, data)| Record {
+                    info,
+                    data: data.unwrap_or_default(),
+                })
+            }))
     }
 
-    fn scan_inner(&self, pack_id: u32, load: bool) -> Result<PackScan> {
+    fn scan_inner(&self, pack_id: u32, start: u64, load: bool) -> Result<PackScan> {
         let path = self.pack_path(pack_id);
         let file = File::open(&path).map_err(io_error(&path))?;
         let len = file.metadata().map_err(io_error(&path))?.len();
         let mut reader = BufReader::new(file);
         check_file_header(&mut reader, &path, pack_id)?;
+        if start < FIRST_RECORD_OFFSET || start > len {
+            return Err(PackError::Corrupt {
+                pack_id,
+                offset: start,
+                damage: Damage::Truncated,
+            });
+        }
+        reader
+            .seek(SeekFrom::Start(start))
+            .map_err(io_error(&path))?;
         Ok(PackScan {
             pack_id,
             path,
             reader,
             len,
-            offset: FILE_HEADER_LEN,
+            offset: start,
             load,
             done: false,
         })
+    }
+
+    /// Size of a pack file in bytes, or `None` if there is no such pack.
+    pub fn pack_len(&self, pack_id: u32) -> Result<Option<u64>> {
+        let path = self.pack_path(pack_id);
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(Some(metadata.len())),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(io_error(&path)(source)),
+        }
     }
 
     /// Reads every record of every pack and checks it against its hash.
@@ -579,7 +621,7 @@ impl PackStore {
         let mut report = VerifyReport::default();
         for pack_id in self.pack_ids()? {
             report.packs += 1;
-            let scan = match self.scan_inner(pack_id, true) {
+            let scan = match self.scan_inner(pack_id, FIRST_RECORD_OFFSET, true) {
                 Ok(scan) => scan,
                 Err(error) => {
                     report.problems.push(error);

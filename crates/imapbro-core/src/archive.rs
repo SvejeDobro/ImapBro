@@ -1,0 +1,1473 @@
+//! An archive directory: pack files plus the database derived from them.
+//!
+//! Every change goes through [`Archive::commit`]. New messages are appended to
+//! the packs as message records and everything else as a journal record of
+//! [`Event`]s; only then is the same change applied to SQLite. The database
+//! remembers how far into the packs it has got, so opening an archive replays
+//! whatever the database has not seen: nothing after a clean shutdown, the
+//! last batch after a crash, everything when the database file is missing.
+
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::pack::{
+    FIRST_RECORD_OFFSET, PackError, PackOptions, PackStore, RecordInfo, RecordKind, RecordLocation,
+};
+use crate::{ContentHash, PACKS_DIR};
+
+const DB_FILE: &str = "archive.db";
+const LOCK_FILE: &str = "archive.lock";
+const JOURNAL_VERSION: u32 = 1;
+
+/// Schema migrations, applied in order. `PRAGMA user_version` is the number of
+/// migrations already applied. Never edit an entry that has shipped; add one.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE replay_state (
+        id        INTEGER PRIMARY KEY CHECK (id = 1),
+        pack_id   INTEGER NOT NULL,
+        offset    INTEGER NOT NULL
+    );
+    INSERT INTO replay_state VALUES (1, 0, 0);
+
+    CREATE TABLE accounts (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL,
+        host       TEXT NOT NULL,
+        port       INTEGER NOT NULL,
+        username   TEXT NOT NULL,
+        security   TEXT NOT NULL,
+        auth       TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE folders (
+        id          INTEGER PRIMARY KEY,
+        account_id  INTEGER NOT NULL REFERENCES accounts(id),
+        path        TEXT NOT NULL,
+        delimiter   TEXT,
+        special_use TEXT,
+        selected    INTEGER NOT NULL DEFAULT 0,
+        uidvalidity INTEGER,
+        last_uid    INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (account_id, path)
+    );
+
+    -- No foreign key from locations to messages: a location whose message
+    -- record was lost to disk damage is still worth knowing about.
+    CREATE TABLE messages (
+        hash        BLOB PRIMARY KEY,
+        pack_id     INTEGER NOT NULL,
+        pack_offset INTEGER NOT NULL,
+        size        INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE locations (
+        folder_id     INTEGER NOT NULL REFERENCES folders(id),
+        uidvalidity   INTEGER NOT NULL,
+        uid           INTEGER NOT NULL,
+        message_hash  BLOB NOT NULL,
+        flags         TEXT NOT NULL,
+        internal_date INTEGER,
+        first_seen_at INTEGER NOT NULL,
+        gone_at       INTEGER,
+        PRIMARY KEY (folder_id, uidvalidity, uid)
+    ) WITHOUT ROWID;
+
+    CREATE INDEX locations_by_message ON locations (message_hash);
+"];
+
+pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    #[error(transparent)]
+    Pack(#[from] PackError),
+    #[error("database error")]
+    Db(#[from] rusqlite::Error),
+    #[error("I/O error on {}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{} is not an ImapBro archive", .0.display())]
+    NotAnArchive(PathBuf),
+    #[error("{} is not empty; an archive needs a directory of its own", .0.display())]
+    NotEmpty(PathBuf),
+    #[error("the archive is in use by another ImapBro process")]
+    Locked,
+    #[error("the database is ahead of the pack files; rebuild it from the packs")]
+    DatabaseAhead,
+    #[error("the archive was written by a newer version of ImapBro (schema {0})")]
+    NewerSchema(i64),
+    #[error("journal record at pack {pack_id}, offset {offset} cannot be decoded")]
+    Journal {
+        pack_id: u32,
+        offset: u64,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("journal record at pack {pack_id}, offset {offset} has unsupported version {version}")]
+    JournalVersion {
+        pack_id: u32,
+        offset: u64,
+        version: u32,
+    },
+    #[error("message {0} is not in the archive")]
+    UnknownMessage(ContentHash),
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ArchiveError + '_ {
+    move |source| ArchiveError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Current time as Unix seconds, the unit of every timestamp in the archive.
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// How the connection to the IMAP server is protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Security {
+    /// TLS from the first byte (usually port 993).
+    Tls,
+    /// Plain connection upgraded with STARTTLS (usually port 143).
+    StartTls,
+    /// No encryption. Only on the user's explicit request.
+    Plain,
+}
+
+impl Security {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tls => "tls",
+            Self::StartTls => "start_tls",
+            Self::Plain => "plain",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "tls" => Some(Self::Tls),
+            "start_tls" => Some(Self::StartTls),
+            "plain" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+}
+
+/// How the account authenticates. Secrets are never stored in the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    Password,
+    OAuth2,
+}
+
+impl AuthKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::OAuth2 => "oauth2",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "password" => Some(Self::Password),
+            "oauth2" => Some(Self::OAuth2),
+            _ => None,
+        }
+    }
+}
+
+/// One change to the archive's state, as written to the journal.
+///
+/// Events carry every value they need, including ids and timestamps, so that
+/// replaying the journal always produces the same database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    AccountAdded {
+        id: i64,
+        name: String,
+        host: String,
+        port: u16,
+        username: String,
+        security: Security,
+        auth: AuthKind,
+        at: i64,
+    },
+    /// A folder exists on the server. Repeating it updates the folder.
+    FolderSeen {
+        id: i64,
+        account_id: i64,
+        path: String,
+        delimiter: Option<String>,
+        special_use: Option<String>,
+    },
+    /// The user chose whether the folder is archived.
+    FolderSelected { id: i64, selected: bool },
+    /// The folder's UIDVALIDITY was learned or has changed. UIDs seen under
+    /// any other UIDVALIDITY no longer exist on the server.
+    UidValiditySet {
+        folder_id: i64,
+        uidvalidity: u32,
+        at: i64,
+    },
+    /// A message was found in a folder.
+    LocationSeen {
+        folder_id: i64,
+        uidvalidity: u32,
+        uid: u32,
+        hash: ContentHash,
+        flags: Vec<String>,
+        internal_date: Option<i64>,
+        at: i64,
+    },
+    FlagsChanged {
+        folder_id: i64,
+        uidvalidity: u32,
+        uid: u32,
+        flags: Vec<String>,
+    },
+    /// The message is no longer in the folder on the server. It stays archived.
+    LocationGone {
+        folder_id: i64,
+        uidvalidity: u32,
+        uid: u32,
+        at: i64,
+    },
+}
+
+#[derive(Serialize)]
+struct JournalOut<'a> {
+    v: u32,
+    events: &'a [Event],
+}
+
+#[derive(Deserialize)]
+struct JournalVersionOnly {
+    v: u32,
+}
+
+#[derive(Deserialize)]
+struct JournalIn {
+    events: Vec<Event>,
+}
+
+/// Messages and events that are committed together.
+#[derive(Debug, Default)]
+pub struct Batch {
+    messages: Vec<(ContentHash, Vec<u8>)>,
+    events: Vec<Event>,
+}
+
+impl Batch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds raw RFC 822 bytes and returns their hash. A message the archive
+    /// already holds is not stored again.
+    pub fn add_message(&mut self, raw: Vec<u8>) -> ContentHash {
+        let hash = ContentHash::of(&raw);
+        self.messages.push((hash, raw));
+        hash
+    }
+
+    pub fn push(&mut self, event: Event) {
+        self.events.push(event);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.events.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAccount {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub security: Security,
+    pub auth: AuthKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub security: Security,
+    pub auth: AuthKind,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub id: i64,
+    pub account_id: i64,
+    pub path: String,
+    pub delimiter: Option<String>,
+    pub special_use: Option<String>,
+    pub selected: bool,
+    pub uidvalidity: Option<u32>,
+    /// Highest UID archived under the current UIDVALIDITY.
+    pub last_uid: u32,
+}
+
+/// One place a message is or was: a UID in a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub folder_id: i64,
+    pub uidvalidity: u32,
+    pub uid: u32,
+    pub hash: ContentHash,
+    pub flags: Vec<String>,
+    pub internal_date: Option<i64>,
+    pub first_seen_at: i64,
+    /// When the message was found missing on the server, if it was.
+    pub gone_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub accounts: u64,
+    pub folders: u64,
+    /// Distinct messages stored.
+    pub messages: u64,
+    /// Total size of the stored messages, uncompressed.
+    pub message_bytes: u64,
+    /// Places messages are or were, across all folders.
+    pub locations: u64,
+    /// Locations still present on the server at the last sync.
+    pub live_locations: u64,
+}
+
+/// What opening the archive had to replay from the packs.
+#[derive(Debug, Default)]
+pub struct ReplayReport {
+    /// Pack records applied to the database.
+    pub records: u64,
+    /// Records that could not be applied. The database lacks their content.
+    pub problems: Vec<ArchiveError>,
+}
+
+pub struct Archive {
+    dir: PathBuf,
+    packs: PackStore,
+    db: Connection,
+    replay: ReplayReport,
+    // Held for the lifetime of the archive; the OS releases it on close.
+    _lock: File,
+}
+
+impl Archive {
+    /// Creates a new archive in `dir`, which must be empty or not exist yet.
+    pub fn create(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(io_error(dir))?;
+        if fs::read_dir(dir).map_err(io_error(dir))?.next().is_some() {
+            return Err(ArchiveError::NotEmpty(dir.to_path_buf()));
+        }
+        let packs_dir = dir.join(PACKS_DIR);
+        fs::create_dir(&packs_dir).map_err(io_error(&packs_dir))?;
+        Self::open_with(dir, PackOptions::default(), false)
+    }
+
+    /// Opens an existing archive for reading and writing.
+    ///
+    /// Brings the database up to date with the packs first; see
+    /// [`Self::replay_report`]. Fails with [`ArchiveError::Locked`] if another
+    /// process has the archive open.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(dir.as_ref(), PackOptions::default(), false)
+    }
+
+    /// Throws the database away and rebuilds it from the packs.
+    pub fn rebuild(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(dir.as_ref(), PackOptions::default(), true)
+    }
+
+    fn open_with(dir: &Path, options: PackOptions, discard_db: bool) -> Result<Self> {
+        let packs_dir = dir.join(PACKS_DIR);
+        if !packs_dir.is_dir() {
+            return Err(ArchiveError::NotAnArchive(dir.to_path_buf()));
+        }
+        let lock = acquire_lock(dir)?;
+        let db_path = dir.join(DB_FILE);
+        if discard_db {
+            for suffix in ["", "-wal", "-shm"] {
+                let path = dir.join(format!("{DB_FILE}{suffix}"));
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => return Err(io_error(&path)(source)),
+                }
+            }
+        }
+        let packs = PackStore::open(&packs_dir, options)?;
+        let db = open_db(&db_path)?;
+        let mut archive = Self {
+            dir: dir.to_path_buf(),
+            packs,
+            db,
+            replay: ReplayReport::default(),
+            _lock: lock,
+        };
+        archive.replay = archive.replay_packs()?;
+        Ok(archive)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// What opening this archive replayed from the packs.
+    pub fn replay_report(&self) -> &ReplayReport {
+        &self.replay
+    }
+
+    /// The pack store behind the archive, for inspection.
+    pub fn packs(&self) -> &PackStore {
+        &self.packs
+    }
+
+    /// Applies records the database has not seen yet.
+    fn replay_packs(&mut self) -> Result<ReplayReport> {
+        let (seen_pack, seen_offset): (u32, u64) = self.db.query_row(
+            "SELECT pack_id, offset FROM replay_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+        )?;
+        if seen_pack > 0 {
+            match self.packs.pack_len(seen_pack)? {
+                Some(len) if seen_offset <= len => {}
+                _ => return Err(ArchiveError::DatabaseAhead),
+            }
+        }
+
+        let mut report = ReplayReport::default();
+        for pack_id in self.packs.pack_ids()? {
+            if pack_id < seen_pack {
+                continue;
+            }
+            let start = if pack_id == seen_pack {
+                seen_offset
+            } else {
+                FIRST_RECORD_OFFSET
+            };
+            let scan = match self.packs.scan_from(pack_id, start) {
+                Ok(scan) => scan,
+                Err(error) => {
+                    report.problems.push(error.into());
+                    continue;
+                }
+            };
+
+            let mut tx = self.db.transaction()?;
+            let mut position = start;
+            for item in scan {
+                let info = match item {
+                    Ok(info) => info,
+                    Err(error) => {
+                        // The scan cannot go past a damaged record header.
+                        report.problems.push(error.into());
+                        break;
+                    }
+                };
+                position = info.end_offset();
+                match info.kind {
+                    RecordKind::Message => insert_message(&tx, &info)?,
+                    RecordKind::Journal => {
+                        let events = match read_journal(&self.packs, &info) {
+                            Ok(events) => events,
+                            Err(error) => {
+                                report.problems.push(error);
+                                continue;
+                            }
+                        };
+                        let savepoint = tx.savepoint()?;
+                        match apply_all(&savepoint, &events) {
+                            Ok(()) => savepoint.commit()?,
+                            Err(error) if is_constraint_violation(&error) => {
+                                // Dropping the savepoint undoes the partial batch.
+                                report.problems.push(error.into());
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+                report.records += 1;
+            }
+            set_replay_state(&tx, pack_id, position)?;
+            tx.commit()?;
+        }
+        Ok(report)
+    }
+
+    /// Stores the batch's new messages and applies its events, durably.
+    ///
+    /// If an event cannot be applied (it refers to a folder that does not
+    /// exist, say), none of the batch's events take effect and the error is
+    /// returned; the batch's messages stay stored either way.
+    pub fn commit(&mut self, batch: Batch) -> Result<()> {
+        let mut stored = Vec::new();
+        let mut in_batch = HashSet::new();
+        for (hash, raw) in &batch.messages {
+            if in_batch.insert(*hash) && !self.has_message(hash)? {
+                stored.push(self.packs.append(RecordKind::Message, raw)?);
+            }
+        }
+
+        let mut tx = self.db.transaction()?;
+        for info in &stored {
+            insert_message(&tx, info)?;
+        }
+        let mut last = stored.last().copied();
+
+        // Try the events on the database before they go into the journal, so
+        // that a batch the database rejects never becomes part of the packs.
+        let mut rejected = None;
+        if !batch.events.is_empty() {
+            let savepoint = tx.savepoint()?;
+            match apply_all(&savepoint, &batch.events) {
+                Ok(()) => {
+                    let journal = serde_json::to_vec(&JournalOut {
+                        v: JOURNAL_VERSION,
+                        events: &batch.events,
+                    })
+                    .expect("events serialize to JSON");
+                    last = Some(self.packs.append(RecordKind::Journal, &journal)?);
+                    savepoint.commit()?;
+                }
+                Err(error) => rejected = Some(error),
+            }
+        }
+
+        if let Some(last) = last {
+            self.packs.sync()?;
+            set_replay_state(&tx, last.location.pack_id, last.end_offset())?;
+            tx.commit()?;
+        }
+        match rejected {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn has_message(&self, hash: &ContentHash) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE hash = ?1)",
+            [hash.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Returns a message's raw RFC 822 bytes, checked against its hash.
+    pub fn read_message(&self, hash: &ContentHash) -> Result<Vec<u8>> {
+        let location = self
+            .db
+            .query_row(
+                "SELECT pack_id, pack_offset FROM messages WHERE hash = ?1",
+                [hash.as_bytes().as_slice()],
+                |row| {
+                    Ok(RecordLocation {
+                        pack_id: row.get(0)?,
+                        offset: row.get::<_, i64>(1)? as u64,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(ArchiveError::UnknownMessage(*hash))?;
+        Ok(self.packs.read(location)?.data)
+    }
+
+    /// Adds an account and returns its id.
+    pub fn add_account(&mut self, account: NewAccount, at: i64) -> Result<i64> {
+        let id = self.next_id("accounts")?;
+        let mut batch = Batch::new();
+        batch.push(Event::AccountAdded {
+            id,
+            name: account.name,
+            host: account.host,
+            port: account.port,
+            username: account.username,
+            security: account.security,
+            auth: account.auth,
+            at,
+        });
+        self.commit(batch)?;
+        Ok(id)
+    }
+
+    /// Records that a folder exists on the server and returns its id, adding
+    /// the folder if the archive does not know the path yet.
+    pub fn see_folder(
+        &mut self,
+        account_id: i64,
+        path: &str,
+        delimiter: Option<&str>,
+        special_use: Option<&str>,
+    ) -> Result<i64> {
+        let known = self
+            .db
+            .query_row(
+                "SELECT id, delimiter, special_use FROM folders
+                 WHERE account_id = ?1 AND path = ?2",
+                params![account_id, path],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let id = match known {
+            Some((id, known_delimiter, known_special_use))
+                if known_delimiter.as_deref() == delimiter
+                    && known_special_use.as_deref() == special_use =>
+            {
+                return Ok(id);
+            }
+            Some((id, ..)) => id,
+            None => self.next_id("folders")?,
+        };
+        let mut batch = Batch::new();
+        batch.push(Event::FolderSeen {
+            id,
+            account_id,
+            path: path.to_owned(),
+            delimiter: delimiter.map(str::to_owned),
+            special_use: special_use.map(str::to_owned),
+        });
+        self.commit(batch)?;
+        Ok(id)
+    }
+
+    fn next_id(&self, table: &'static str) -> Result<i64> {
+        Ok(self.db.query_row(
+            &format!("SELECT COALESCE(MAX(id), 0) + 1 FROM {table}"),
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, name, host, port, username, security, auth, created_at
+             FROM accounts ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Account {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                host: row.get(2)?,
+                port: row.get(3)?,
+                username: row.get(4)?,
+                security: parse_column(row, 5, Security::parse)?,
+                auth: parse_column(row, 6, AuthKind::parse)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn folders(&self, account_id: i64) -> Result<Vec<Folder>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, account_id, path, delimiter, special_use, selected, uidvalidity, last_uid
+             FROM folders WHERE account_id = ?1 ORDER BY path",
+        )?;
+        let rows = statement.query_map([account_id], |row| {
+            Ok(Folder {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                path: row.get(2)?,
+                delimiter: row.get(3)?,
+                special_use: row.get(4)?,
+                selected: row.get(5)?,
+                uidvalidity: row.get(6)?,
+                last_uid: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every location recorded for a folder, including ones gone from the
+    /// server and ones from an earlier UIDVALIDITY.
+    pub fn locations(&self, folder_id: i64) -> Result<Vec<Location>> {
+        let mut statement = self.db.prepare(
+            "SELECT folder_id, uidvalidity, uid, message_hash, flags, internal_date,
+                    first_seen_at, gone_at
+             FROM locations WHERE folder_id = ?1 ORDER BY uidvalidity, uid",
+        )?;
+        let rows = statement.query_map([folder_id], |row| {
+            let flags: String = row.get(4)?;
+            Ok(Location {
+                folder_id: row.get(0)?,
+                uidvalidity: row.get(1)?,
+                uid: row.get(2)?,
+                hash: ContentHash::from_bytes(row.get(3)?),
+                flags: flags.split_whitespace().map(str::to_owned).collect(),
+                internal_date: row.get(5)?,
+                first_seen_at: row.get(6)?,
+                gone_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM accounts),
+                    (SELECT COUNT(*) FROM folders),
+                    (SELECT COUNT(*) FROM messages),
+                    (SELECT COALESCE(SUM(size), 0) FROM messages),
+                    (SELECT COUNT(*) FROM locations),
+                    (SELECT COUNT(*) FROM locations WHERE gone_at IS NULL)",
+            [],
+            |row| {
+                Ok(Stats {
+                    accounts: row.get::<_, i64>(0)? as u64,
+                    folders: row.get::<_, i64>(1)? as u64,
+                    messages: row.get::<_, i64>(2)? as u64,
+                    message_bytes: row.get::<_, i64>(3)? as u64,
+                    locations: row.get::<_, i64>(4)? as u64,
+                    live_locations: row.get::<_, i64>(5)? as u64,
+                })
+            },
+        )?)
+    }
+}
+
+fn acquire_lock(dir: &Path) -> Result<File> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_error(&path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(ArchiveError::Locked),
+        Err(TryLockError::Error(source)) => Err(io_error(&path)(source)),
+    }
+}
+
+fn open_db(path: &Path) -> Result<Connection> {
+    let mut db = Connection::open(path)?;
+    // The database can always be replayed from the packs, so it does not need
+    // to survive power loss on its own; WAL with NORMAL keeps it consistent.
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+
+    let applied: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if applied > MIGRATIONS.len() as i64 {
+        return Err(ArchiveError::NewerSchema(applied));
+    }
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(applied as usize) {
+        let tx = db.transaction()?;
+        tx.execute_batch(migration)?;
+        tx.pragma_update(None, "user_version", index as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(db)
+}
+
+fn is_constraint_violation(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)
+}
+
+fn parse_column<T>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    parse: fn(&str) -> Option<T>,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(index)?;
+    parse(&text).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("unexpected value {text:?}").into(),
+        )
+    })
+}
+
+fn set_replay_state(db: &Connection, pack_id: u32, offset: u64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE replay_state SET pack_id = ?1, offset = ?2 WHERE id = 1",
+        params![pack_id, offset as i64],
+    )?;
+    Ok(())
+}
+
+fn insert_message(db: &Connection, info: &RecordInfo) -> rusqlite::Result<()> {
+    // The same message can be stored twice if a crash hid the first copy from
+    // the database for a while; the first copy stays the one in use.
+    db.execute(
+        "INSERT OR IGNORE INTO messages (hash, pack_id, pack_offset, size)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            info.hash.as_bytes().as_slice(),
+            info.location.pack_id,
+            info.location.offset as i64,
+            info.raw_len as i64
+        ],
+    )?;
+    Ok(())
+}
+
+fn read_journal(packs: &PackStore, info: &RecordInfo) -> Result<Vec<Event>> {
+    let record = packs.read(info.location)?;
+    let undecodable = |source| ArchiveError::Journal {
+        pack_id: info.location.pack_id,
+        offset: info.location.offset,
+        source,
+    };
+    let version: JournalVersionOnly = serde_json::from_slice(&record.data).map_err(undecodable)?;
+    if version.v != JOURNAL_VERSION {
+        return Err(ArchiveError::JournalVersion {
+            pack_id: info.location.pack_id,
+            offset: info.location.offset,
+            version: version.v,
+        });
+    }
+    let journal: JournalIn = serde_json::from_slice(&record.data).map_err(undecodable)?;
+    Ok(journal.events)
+}
+
+fn apply_all(db: &Connection, events: &[Event]) -> rusqlite::Result<()> {
+    events.iter().try_for_each(|event| apply(db, event))
+}
+
+/// Applies one event to the database. This is the only code that changes the
+/// account, folder and location tables, for live commits and replay alike.
+fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
+    match event {
+        Event::AccountAdded {
+            id,
+            name,
+            host,
+            port,
+            username,
+            security,
+            auth,
+            at,
+        } => {
+            db.execute(
+                "INSERT INTO accounts (id, name, host, port, username, security, auth, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    name,
+                    host,
+                    port,
+                    username,
+                    security.as_str(),
+                    auth.as_str(),
+                    at
+                ],
+            )?;
+        }
+        Event::FolderSeen {
+            id,
+            account_id,
+            path,
+            delimiter,
+            special_use,
+        } => {
+            db.execute(
+                "INSERT INTO folders (id, account_id, path, delimiter, special_use)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (id) DO UPDATE SET
+                    path = excluded.path,
+                    delimiter = excluded.delimiter,
+                    special_use = excluded.special_use",
+                params![id, account_id, path, delimiter, special_use],
+            )?;
+        }
+        Event::FolderSelected { id, selected } => {
+            db.execute(
+                "UPDATE folders SET selected = ?2 WHERE id = ?1",
+                params![id, selected],
+            )?;
+        }
+        Event::UidValiditySet {
+            folder_id,
+            uidvalidity,
+            at,
+        } => {
+            db.execute(
+                "UPDATE locations SET gone_at = ?3
+                 WHERE folder_id = ?1 AND uidvalidity <> ?2 AND gone_at IS NULL",
+                params![folder_id, uidvalidity, at],
+            )?;
+            db.execute(
+                "UPDATE folders SET uidvalidity = ?2, last_uid = 0
+                 WHERE id = ?1 AND uidvalidity IS NOT ?2",
+                params![folder_id, uidvalidity],
+            )?;
+        }
+        Event::LocationSeen {
+            folder_id,
+            uidvalidity,
+            uid,
+            hash,
+            flags,
+            internal_date,
+            at,
+        } => {
+            db.execute(
+                "INSERT INTO locations (folder_id, uidvalidity, uid, message_hash, flags,
+                                        internal_date, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (folder_id, uidvalidity, uid) DO UPDATE SET
+                    flags = excluded.flags,
+                    gone_at = NULL",
+                params![
+                    folder_id,
+                    uidvalidity,
+                    uid,
+                    hash.as_bytes().as_slice(),
+                    flags.join(" "),
+                    internal_date,
+                    at
+                ],
+            )?;
+            db.execute(
+                "UPDATE folders SET last_uid = MAX(last_uid, ?3)
+                 WHERE id = ?1 AND uidvalidity = ?2",
+                params![folder_id, uidvalidity, uid],
+            )?;
+        }
+        Event::FlagsChanged {
+            folder_id,
+            uidvalidity,
+            uid,
+            flags,
+        } => {
+            db.execute(
+                "UPDATE locations SET flags = ?4
+                 WHERE folder_id = ?1 AND uidvalidity = ?2 AND uid = ?3",
+                params![folder_id, uidvalidity, uid, flags.join(" ")],
+            )?;
+        }
+        Event::LocationGone {
+            folder_id,
+            uidvalidity,
+            uid,
+            at,
+        } => {
+            db.execute(
+                "UPDATE locations SET gone_at = ?4
+                 WHERE folder_id = ?1 AND uidvalidity = ?2 AND uid = ?3 AND gone_at IS NULL",
+                params![folder_id, uidvalidity, uid, at],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MESSAGE_A: &[u8] = b"Subject: prva\r\n\r\nPrva poruka.\r\n";
+    const MESSAGE_B: &[u8] = b"Subject: druga\r\n\r\nDruga poruka.\r\n";
+    const MESSAGE_C: &[u8] = b"Subject: treca\r\n\r\nTreca poruka.\r\n";
+
+    fn new_account() -> NewAccount {
+        NewAccount {
+            name: "Ured".into(),
+            host: "mail.example.com".into(),
+            port: 993,
+            username: "ured@example.com".into(),
+            security: Security::Tls,
+            auth: AuthKind::Password,
+        }
+    }
+
+    fn seen(folder_id: i64, uid: u32, hash: ContentHash, flags: &[&str], at: i64) -> Event {
+        Event::LocationSeen {
+            folder_id,
+            uidvalidity: 7,
+            uid,
+            hash,
+            flags: flags.iter().map(|flag| flag.to_string()).collect(),
+            internal_date: Some(1_700_000_000 + i64::from(uid)),
+            at,
+        }
+    }
+
+    /// An archive with one account, an Inbox and a Sent folder, both at
+    /// UIDVALIDITY 7. Returns the archive and the two folder ids.
+    fn archive_with_folders(dir: &Path) -> (Archive, i64, i64) {
+        let mut archive = Archive::create(dir).unwrap();
+        let account = archive.add_account(new_account(), 100).unwrap();
+        let inbox = archive
+            .see_folder(account, "INBOX", Some("/"), None)
+            .unwrap();
+        let sent = archive
+            .see_folder(account, "Poslano", Some("/"), Some("\\Sent"))
+            .unwrap();
+        let mut batch = Batch::new();
+        for folder_id in [inbox, sent] {
+            batch.push(Event::FolderSelected {
+                id: folder_id,
+                selected: true,
+            });
+            batch.push(Event::UidValiditySet {
+                folder_id,
+                uidvalidity: 7,
+                at: 100,
+            });
+        }
+        archive.commit(batch).unwrap();
+        (archive, inbox, sent)
+    }
+
+    /// Everything the database knows, for comparing two states.
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        accounts: Vec<Account>,
+        folders: Vec<Folder>,
+        locations: Vec<Location>,
+        stats: Stats,
+    }
+
+    fn snapshot(archive: &Archive) -> Snapshot {
+        let accounts = archive.accounts().unwrap();
+        let folders: Vec<Folder> = accounts
+            .iter()
+            .flat_map(|account| archive.folders(account.id).unwrap())
+            .collect();
+        let locations = folders
+            .iter()
+            .flat_map(|folder| archive.locations(folder.id).unwrap())
+            .collect();
+        Snapshot {
+            accounts,
+            folders,
+            locations,
+            stats: archive.stats().unwrap(),
+        }
+    }
+
+    fn record_count(archive: &Archive, kind: RecordKind) -> usize {
+        let packs = archive.packs();
+        packs
+            .pack_ids()
+            .unwrap()
+            .into_iter()
+            .flat_map(|pack_id| packs.scan(pack_id).unwrap())
+            .filter(|info| info.as_ref().unwrap().kind == kind)
+            .count()
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+
+    fn remove_db(dir: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(dir.join(format!("{DB_FILE}{suffix}")));
+        }
+    }
+
+    #[test]
+    fn create_needs_an_empty_directory_and_open_needs_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_dir = dir.path().join("arhiva");
+
+        assert!(matches!(
+            Archive::open(&archive_dir),
+            Err(ArchiveError::NotAnArchive(_))
+        ));
+        drop(Archive::create(&archive_dir).unwrap());
+        assert!(matches!(
+            Archive::create(&archive_dir),
+            Err(ArchiveError::NotEmpty(_))
+        ));
+        assert_eq!(
+            Archive::open(&archive_dir)
+                .unwrap()
+                .stats()
+                .unwrap()
+                .messages,
+            0
+        );
+    }
+
+    #[test]
+    fn a_second_process_cannot_open_an_archive_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::create(dir.path()).unwrap();
+
+        assert!(matches!(
+            Archive::open(dir.path()),
+            Err(ArchiveError::Locked)
+        ));
+        drop(first);
+        assert!(Archive::open(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn committed_messages_and_locations_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 1, a, &["\\Seen"], 200));
+        batch.push(seen(inbox, 2, b, &[], 200));
+        archive.commit(batch).unwrap();
+
+        assert_eq!(archive.read_message(&a).unwrap(), MESSAGE_A);
+        assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
+        assert!(matches!(
+            archive.read_message(&ContentHash::of(MESSAGE_C)),
+            Err(ArchiveError::UnknownMessage(_))
+        ));
+
+        let locations = archive.locations(inbox).unwrap();
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].hash, a);
+        assert_eq!(locations[0].flags, vec!["\\Seen"]);
+        assert_eq!(locations[0].first_seen_at, 200);
+        assert_eq!(locations[0].gone_at, None);
+        assert_eq!(locations[1].flags, Vec::<String>::new());
+
+        let folders = archive.folders(1).unwrap();
+        let inbox_row = folders.iter().find(|folder| folder.id == inbox).unwrap();
+        assert_eq!(inbox_row.uidvalidity, Some(7));
+        assert_eq!(inbox_row.last_uid, 2);
+        assert!(inbox_row.selected);
+    }
+
+    #[test]
+    fn a_message_in_several_folders_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, sent) = archive_with_folders(dir.path());
+
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        archive.commit(batch).unwrap();
+
+        let mut batch = Batch::new();
+        let again = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(sent, 5, again, &[], 300));
+        archive.commit(batch).unwrap();
+
+        assert_eq!(again, a);
+        assert_eq!(record_count(&archive, RecordKind::Message), 1);
+        let stats = archive.stats().unwrap();
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.message_bytes, MESSAGE_A.len() as u64);
+        assert_eq!(stats.locations, 2);
+    }
+
+    #[test]
+    fn flag_changes_and_deletions_update_the_location_but_keep_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(inbox, 2, b, &[], 200));
+        archive.commit(batch).unwrap();
+
+        let mut batch = Batch::new();
+        batch.push(Event::FlagsChanged {
+            folder_id: inbox,
+            uidvalidity: 7,
+            uid: 1,
+            flags: vec!["\\Seen".into(), "\\Flagged".into()],
+        });
+        batch.push(Event::LocationGone {
+            folder_id: inbox,
+            uidvalidity: 7,
+            uid: 2,
+            at: 300,
+        });
+        archive.commit(batch).unwrap();
+
+        let locations = archive.locations(inbox).unwrap();
+        assert_eq!(locations[0].flags, vec!["\\Seen", "\\Flagged"]);
+        assert_eq!(locations[0].gone_at, None);
+        assert_eq!(locations[1].gone_at, Some(300));
+        assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
+        let stats = archive.stats().unwrap();
+        assert_eq!((stats.locations, stats.live_locations), (2, 1));
+    }
+
+    #[test]
+    fn a_new_uidvalidity_retires_old_locations_and_restarts_uid_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 40, a, &[], 200));
+        archive.commit(batch).unwrap();
+
+        let mut batch = Batch::new();
+        batch.push(Event::UidValiditySet {
+            folder_id: inbox,
+            uidvalidity: 8,
+            at: 300,
+        });
+        batch.push(Event::LocationSeen {
+            folder_id: inbox,
+            uidvalidity: 8,
+            uid: 1,
+            hash: a,
+            flags: vec![],
+            internal_date: None,
+            at: 300,
+        });
+        archive.commit(batch).unwrap();
+
+        let locations = archive.locations(inbox).unwrap();
+        assert_eq!(locations.len(), 2);
+        assert_eq!(
+            (locations[0].uidvalidity, locations[0].gone_at),
+            (7, Some(300))
+        );
+        assert_eq!((locations[1].uidvalidity, locations[1].gone_at), (8, None));
+        let folder = &archive.folders(1).unwrap()[0];
+        assert_eq!((folder.uidvalidity, folder.last_uid), (Some(8), 1));
+        assert_eq!(archive.stats().unwrap().messages, 1);
+    }
+
+    #[test]
+    fn seeing_a_known_folder_again_changes_nothing_unless_it_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, sent) = archive_with_folders(dir.path());
+        let journal_records = record_count(&archive, RecordKind::Journal);
+
+        assert_eq!(
+            archive.see_folder(1, "INBOX", Some("/"), None).unwrap(),
+            inbox
+        );
+        assert_eq!(record_count(&archive, RecordKind::Journal), journal_records);
+
+        assert_eq!(
+            archive
+                .see_folder(1, "Poslano", Some("."), Some("\\Sent"))
+                .unwrap(),
+            sent
+        );
+        assert_eq!(
+            record_count(&archive, RecordKind::Journal),
+            journal_records + 1
+        );
+        let folders = archive.folders(1).unwrap();
+        let sent_row = folders.iter().find(|folder| folder.id == sent).unwrap();
+        assert_eq!(sent_row.delimiter.as_deref(), Some("."));
+        assert!(sent_row.selected);
+        assert_eq!(sent_row.uidvalidity, Some(7));
+    }
+
+    #[test]
+    fn a_rejected_batch_changes_no_state_and_leaves_no_journal_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let before = snapshot(&archive);
+        let journal_records = record_count(&archive, RecordKind::Journal);
+
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(999, 1, a, &[], 200));
+        let result = archive.commit(batch);
+
+        assert!(matches!(result, Err(ArchiveError::Db(_))));
+        assert_eq!(record_count(&archive, RecordKind::Journal), journal_records);
+        assert!(archive.locations(inbox).unwrap().is_empty());
+        // The message itself was fetched and is kept.
+        assert_eq!(archive.read_message(&a).unwrap(), MESSAGE_A);
+        assert_eq!(archive.accounts().unwrap(), before.accounts);
+        assert_eq!(archive.folders(1).unwrap(), before.folders);
+
+        let mut batch = Batch::new();
+        batch.push(seen(inbox, 1, a, &[], 250));
+        archive.commit(batch).unwrap();
+        let after = snapshot(&archive);
+        drop(archive);
+
+        let reopened = Archive::open(dir.path()).unwrap();
+        assert!(reopened.replay_report().problems.is_empty());
+        assert_eq!(snapshot(&reopened), after);
+    }
+
+    #[test]
+    fn the_database_is_rebuilt_identically_from_the_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, sent) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 1, a, &["\\Seen"], 200));
+        batch.push(seen(inbox, 2, b, &[], 200));
+        batch.push(seen(sent, 9, a, &["\\Seen"], 200));
+        archive.commit(batch).unwrap();
+        let mut batch = Batch::new();
+        batch.push(Event::LocationGone {
+            folder_id: inbox,
+            uidvalidity: 7,
+            uid: 2,
+            at: 300,
+        });
+        archive.commit(batch).unwrap();
+        let before = snapshot(&archive);
+        drop(archive);
+
+        // Reopening an up-to-date archive replays nothing.
+        let reopened = Archive::open(dir.path()).unwrap();
+        assert_eq!(reopened.replay_report().records, 0);
+        assert_eq!(snapshot(&reopened), before);
+        drop(reopened);
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert!(rebuilt.replay_report().problems.is_empty());
+        assert!(rebuilt.replay_report().records > 0);
+        assert_eq!(snapshot(&rebuilt), before);
+        assert_eq!(rebuilt.read_message(&b).unwrap(), MESSAGE_B);
+        drop(rebuilt);
+
+        // A missing database file is rebuilt by a plain open as well.
+        remove_db(dir.path());
+        assert_eq!(snapshot(&Archive::open(dir.path()).unwrap()), before);
+    }
+
+    #[test]
+    fn opening_catches_the_database_up_with_newer_pack_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        archive.commit(batch).unwrap();
+        drop(archive);
+
+        // Keep the database as it is now, then commit more: the kept copy is
+        // what a crash between the pack write and the database write leaves.
+        fs::copy(dir.path().join(DB_FILE), backup.path().join(DB_FILE)).unwrap();
+        let mut archive = Archive::open(dir.path()).unwrap();
+        let mut batch = Batch::new();
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 2, b, &[], 300));
+        archive.commit(batch).unwrap();
+        let after = snapshot(&archive);
+        drop(archive);
+        remove_db(dir.path());
+        fs::copy(backup.path().join(DB_FILE), dir.path().join(DB_FILE)).unwrap();
+
+        let caught_up = Archive::open(dir.path()).unwrap();
+        assert_eq!(caught_up.replay_report().records, 2);
+        assert!(caught_up.replay_report().problems.is_empty());
+        assert_eq!(snapshot(&caught_up), after);
+        assert_eq!(caught_up.read_message(&b).unwrap(), MESSAGE_B);
+    }
+
+    #[test]
+    fn a_database_ahead_of_the_packs_is_refused_until_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        archive.commit(batch).unwrap();
+        let older = snapshot(&archive);
+        drop(archive);
+
+        let packs_dir = dir.path().join(PACKS_DIR);
+        copy_dir(&packs_dir, backup.path());
+        let mut archive = Archive::open(dir.path()).unwrap();
+        let mut batch = Batch::new();
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 2, b, &[], 300));
+        archive.commit(batch).unwrap();
+        drop(archive);
+        copy_dir(backup.path(), &packs_dir);
+
+        assert!(matches!(
+            Archive::open(dir.path()),
+            Err(ArchiveError::DatabaseAhead)
+        ));
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(snapshot(&rebuilt), older);
+    }
+
+    #[test]
+    fn replay_reports_a_damaged_journal_record_and_applies_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        archive.commit(batch).unwrap();
+        let damaged = {
+            let packs = archive.packs();
+            packs
+                .scan(1)
+                .unwrap()
+                .map(|info| info.unwrap())
+                .filter(|info| info.kind == RecordKind::Journal)
+                .last()
+                .unwrap()
+        };
+        let mut batch = Batch::new();
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 2, b, &[], 300));
+        archive.commit(batch).unwrap();
+        drop(archive);
+
+        let pack_path = dir.path().join(PACKS_DIR).join("000001.pack");
+        let mut bytes = fs::read(&pack_path).unwrap();
+        let last_payload_byte = damaged.end_offset() as usize - 1;
+        bytes[last_payload_byte] ^= 0xFF;
+        fs::write(&pack_path, bytes).unwrap();
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(rebuilt.replay_report().problems.len(), 1);
+        let locations = rebuilt.locations(inbox).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uid, 2);
+        // The message whose location was lost is still stored.
+        assert_eq!(rebuilt.read_message(&a).unwrap(), MESSAGE_A);
+    }
+}
