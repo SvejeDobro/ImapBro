@@ -6,9 +6,10 @@ mod folders;
 mod images;
 mod jobs;
 mod restore_view;
+mod settings;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,8 +23,8 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, TitleBar, h_resizable,
-    resizable_panel,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, Theme, TitleBar,
+    h_resizable, resizable_panel,
 };
 use gpui_kit::*;
 use imapbro_core::archive::{Account, ArchiveError, now};
@@ -34,6 +35,7 @@ use imapbro_core::{Archive, ContentHash, error_chain, imap};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::jobs::JobUpdate;
 use crate::restore_view::{RestoreEvent, RestoreView};
+use crate::settings::{Settings, WindowPlace};
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -167,7 +169,10 @@ impl ListDelegate for Messages {
         Some(
             ListItem::new(ix.row)
                 .selected(self.selected == Some(ix.row))
-                .py_1()
+                .py_0p5()
+                .rounded_none()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .child(
                     div()
                         .flex()
@@ -539,6 +544,8 @@ struct MainView {
     tree: Entity<TreeState>,
     /// How each row of the tree is drawn, by the row's id.
     tree_rows: TreeRows,
+    /// The accounts whose folders are shown; remembered between runs.
+    expanded: BTreeSet<i64>,
     list: Entity<ListState<Messages>>,
     /// The message the user is being asked about deleting, with its subject.
     confirm_delete: Option<(ContentHash, SharedString)>,
@@ -571,7 +578,8 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (items, rows) = tree_items(&archive);
+        let expanded = Settings::load().archive(&dir).expanded_accounts.clone();
+        let (items, rows) = tree_items(&archive, &expanded);
         let pending = pending_folders(&archive);
         let archive: SharedArchive = Rc::new(RefCell::new(archive));
         let tree = cx.new(|cx| TreeState::new(cx).items(items));
@@ -602,6 +610,7 @@ impl MainView {
             title,
             tree,
             tree_rows: Rc::new(rows),
+            expanded,
             list,
             confirm_delete: None,
             search,
@@ -695,11 +704,26 @@ impl MainView {
         cx.notify();
     }
 
+    /// Shows or hides an account's folders, and remembers the choice.
+    fn toggle_account(&mut self, account: i64, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&account) {
+            self.expanded.insert(account);
+        }
+        let mut settings = Settings::load();
+        settings.archive(&self.dir).expanded_accounts = self.expanded.clone();
+        settings.save();
+        self.reload_folders(cx);
+        cx.notify();
+    }
+
     /// Re-reads accounts and folders after the archive has changed.
     fn reload_folders(&mut self, cx: &mut Context<Self>) {
         let ((items, rows), pending) = {
             let archive = self.archive.borrow();
-            (tree_items(&archive), pending_folders(&archive))
+            (
+                tree_items(&archive, &self.expanded),
+                pending_folders(&archive),
+            )
         };
         self.pending = pending;
         self.tree_rows = Rc::new(rows);
@@ -1594,8 +1618,8 @@ struct TreeRow {
     depth: usize,
     /// Messages in the folder; `None` for rows that are not folders.
     messages: Option<u64>,
-    /// Accounts stand out from their folders.
-    strong: bool,
+    /// For an account's row: its id and whether its folders are shown.
+    account: Option<(i64, bool)>,
 }
 
 type TreeRows = Rc<HashMap<SharedString, TreeRow>>;
@@ -1629,11 +1653,15 @@ fn account_folders(archive: &Archive, account: i64) -> Vec<FolderNode> {
     folders::arrange(folders)
 }
 
-/// One row per account with its folders below it, and how to draw each.
+/// One row per account, with its folders below it if the account is open,
+/// and how to draw each.
 ///
 /// The rows are a flat list that is merely drawn as a tree: clicking a folder
 /// that has subfolders should select it, not fold it away.
-fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRow>) {
+fn tree_items(
+    archive: &Archive,
+    expanded: &BTreeSet<i64>,
+) -> (Vec<TreeItem>, HashMap<SharedString, TreeRow>) {
     let mut rows = HashMap::new();
     let mut items = Vec::new();
     let mut add = |id: String, label: String, row: TreeRow| {
@@ -1648,7 +1676,7 @@ fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRo
             icon: assets::IconName::Mails,
             depth: 0,
             messages: None,
-            strong: false,
+            account: None,
         },
     );
     for account in archive.accounts().unwrap_or_default() {
@@ -1656,6 +1684,7 @@ fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRo
             account: Some(account.id),
             folder: None,
         };
+        let open = expanded.contains(&account.id);
         add(
             place.tree_id(),
             account_label(&account),
@@ -1663,9 +1692,12 @@ fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRo
                 icon: assets::IconName::Mailbox,
                 depth: 0,
                 messages: None,
-                strong: true,
+                account: Some((account.id, open)),
             },
         );
+        if !open {
+            continue;
+        }
         for node in account_folders(archive, account.id) {
             let id = match node.id {
                 Some(folder) => Place {
@@ -1683,7 +1715,7 @@ fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRo
                     icon: node.role.icon(),
                     depth: node.depth + 1,
                     messages: node.id.map(|_| node.messages),
-                    strong: false,
+                    account: None,
                 },
             );
         }
@@ -1702,14 +1734,47 @@ impl Render for MainView {
             let muted = cx.theme().muted_foreground;
             let icon = row.map_or(assets::IconName::Folder, |row| row.icon);
             let mut name = div().flex_1().truncate().child(entry.item().label.clone());
-            if row.is_some_and(|row| row.strong) {
-                name = name.font_weight(FontWeight::SEMIBOLD);
-            }
+            // An account opens and closes on its arrow; the rest of its row
+            // selects it, like any other row. Other rows keep the arrow's room
+            // empty so that icons line up.
+            let arrow = match row.and_then(|row| row.account) {
+                Some((account, open)) => {
+                    name = name.font_weight(FontWeight::SEMIBOLD);
+                    let toggler = view.clone();
+                    div()
+                        .id(SharedString::from(format!("toggle-{account}")))
+                        .flex_none()
+                        .size(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().border))
+                        .child(
+                            Icon::new(if open {
+                                assets::IconName::ChevronDown
+                            } else {
+                                assets::IconName::ChevronRight
+                            })
+                            .xsmall()
+                            .text_color(muted),
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            toggler
+                                .update(cx, |this, cx| this.toggle_account(account, cx))
+                                .ok();
+                        })
+                }
+                None => div().id("no-toggle").flex_none().size(px(16.)),
+            };
             let mut line = div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .w_full()
+                .child(arrow)
                 .child(Icon::new(icon).xsmall())
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
@@ -1726,7 +1791,7 @@ impl Render for MainView {
                 .selected(selected)
                 .py_0()
                 .h(px(24.))
-                .pl(px(6. + 16. * row.map_or(0, |row| row.depth) as f32))
+                .pl(px(4. + 14. * row.map_or(0, |row| row.depth) as f32))
                 .child(line)
                 .on_click(move |_, _, cx| {
                     let place = Place::from_tree_id(&id);
@@ -1829,7 +1894,14 @@ impl Render for MainView {
                             resizable_panel()
                                 .size(px(270.))
                                 .size_range(px(160.)..px(500.))
-                                .child(div().size_full().p_1().text_sm().child(folders)),
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .p_1()
+                                        .text_sm()
+                                        .bg(cx.theme().secondary.opacity(0.45))
+                                        .child(folders),
+                                ),
                         )
                         .child(
                             resizable_panel()
@@ -1919,22 +1991,80 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
     Ok((archive, path, title, start))
 }
 
+/// The fonts that travel with the app, so that it looks the same everywhere.
+const FONTS: [&[u8]; 5] = [
+    include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf"),
+];
+
+/// Environment variable that names the font to draw the app in, for trying
+/// fonts out; the settings file's `font` does the same for good.
+const FONT_VARIABLE: &str = "IMAPBRO_FONT";
+
+/// Where the window opens: where it was closed, if that is known and sane.
+fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
+    match settings.window {
+        Some(place) if place.width >= 600. && place.height >= 400. => {
+            let bounds = Bounds {
+                origin: point(px(place.x), px(place.y)),
+                size: size(px(place.width), px(place.height)),
+            };
+            if place.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }
+        }
+        _ => WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx)),
+    }
+}
+
+/// Remembers where the window is, when it is about to close.
+fn remember_window(window: &Window) {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) => (bounds, true),
+        // Full screen is not a place to come back to.
+        WindowBounds::Fullscreen(bounds) => (bounds, false),
+    };
+    let mut settings = Settings::load();
+    settings.window = Some(WindowPlace {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        maximized,
+    });
+    settings.save();
+}
+
 fn main() {
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
     let opened = open_archive();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        let settings = Settings::load();
+        let _ = cx
+            .text_system()
+            .add_fonts(FONTS.iter().map(|font| (*font).into()).collect());
+        let font = std::env::var(FONT_VARIABLE).ok().or(settings.font.clone());
+        if let Some(font) = font.filter(|font| !font.trim().is_empty()) {
+            Theme::global_mut(cx).font_family = font.into();
+        }
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1280.), px(800.)),
-                cx,
-            ))),
+            window_bounds: Some(window_bounds(&settings, cx)),
             ..TitleBar::window_options()
         };
         let opened_window = match opened {
             Ok((archive, dir, title, start)) => open_window(options, cx, |window, cx| {
                 window.set_window_title(&title);
+                window.on_window_should_close(cx, |window, _| {
+                    remember_window(window);
+                    true
+                });
                 cx.new(|cx| MainView::new(archive, dir, title, start, window, cx))
             })
             .map(|_| ()),

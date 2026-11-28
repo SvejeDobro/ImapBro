@@ -5,7 +5,7 @@ param(
     #   click:x,y   dclick:x,y   context:x,y (right click)   move:x,y
     #   wheel:x,y,delta (120 = one notch up)
     #   key:VK      keyn:VKxN    (VK in hex: 0D Enter, 1B Esc, 09 Tab, 08 Backspace)
-    #   text:abc    wait:ms      shot:file.png
+    #   text:abc    wait:ms      shot:file.png    close (as the X button)
     # Steps that use the REAL pointer and keyboard (the window is brought to
     # the front first; nobody should be using the computer meanwhile):
     #   rclick:x,y  rdrag:x1,y1,x2,y2  chord:ctrl+a (ctrl, shift, alt + key or VK hex)
@@ -159,6 +159,11 @@ try {
                 foreach ($code in $codes) { [AppWindow]::keybd_event([byte]$code, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 20 }
                 [array]::Reverse($codes)
                 foreach ($code in $codes) { [AppWindow]::keybd_event([byte]$code, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 20 }
+            }
+            "close" {
+                # Asks the window to close, as a click on its X does, and waits.
+                [AppWindow]::PostMessage($h, 0x0010, [IntPtr]0, [IntPtr]0) | Out-Null
+                [void]$process.WaitForExit(5000)
             }
             "wait" { Start-Sleep -Milliseconds ([int]$arg) }
             "shot" { Shot $arg }
