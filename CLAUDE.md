@@ -76,14 +76,19 @@ backslash escapes inside a heredoc do not survive.
 - Packs are the source of truth. SQLite and the search index are derived and
   must stay rebuildable from packs alone; anything the database needs to
   recover goes into the packs as journal records.
-- Nothing in a pack is ever rewritten or deleted. Recovery may cut off an
-  unfinished record at the end of the newest pack and nothing else.
+- Packs are append-only, with one exception: `Archive::compact` rewrites the
+  packs that hold deleted messages, without them. A pack file is replaced in
+  one step, so it is always whole. While a compaction runs the database has a
+  row in `maintenance`; an archive opened with that row present rebuilds its
+  database, because record offsets may have moved without it knowing.
+  Recovery otherwise only cuts off an unfinished record at the end of the
+  newest pack.
 - The user can delete a message from the archive (`Event::MessageDeleted`,
   right click in the app). It leaves the database, search and restores, and
   `deleted_messages` keeps a sync from storing the same message again; its
-  locations stay so that sync still knows those UIDs. The message's bytes
-  remain in the pack: erasing them needs a pack-rewriting compaction that does
-  not exist yet. Do not tell users a deleted message is gone from the disk.
+  locations stay so that sync still knows those UIDs. The app compacts right
+  after deleting, so the message's bytes leave the pack file too; the journal
+  keeps only its hash.
 - All state changes go through `Archive::commit` as `Event`s. `archive::apply`
   is the only code that changes the account, folder and location tables, for
   live commits and replay alike. A new kind of state change means a new `Event`

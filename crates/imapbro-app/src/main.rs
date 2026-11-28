@@ -27,7 +27,7 @@ use gpui_kit::component::{
     h_resizable, resizable_panel,
 };
 use gpui_kit::*;
-use imapbro_core::archive::{Account, ArchiveError, now};
+use imapbro_core::archive::{Account, ArchiveError};
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
@@ -1001,19 +1001,24 @@ impl MainView {
         let Some((hash, _)) = self.confirm_delete.take() else {
             return;
         };
-        let deleted =
-            Archive::open(&self.dir).and_then(|mut writer| writer.delete_message(&hash, now()));
+        if self.working {
+            return;
+        }
+        // Erasing the message from its pack file can take a moment for a big
+        // archive, so it runs like any other job; when it ends the folders
+        // and the list are read again.
+        self.working = true;
         self.job_problems.clear();
-        self.job_status = Some(match deleted {
-            Ok(()) => "Poruka je izbrisana iz arhive.".into(),
-            Err(ArchiveError::Locked) => {
-                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".into()
+        self.job_status = Some("Brišem poruku…".into());
+        let mut updates = jobs::spawn_delete(self.dir.clone(), hash);
+        self._job = Some(cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.next().await {
+                let delivered = this.update(cx, |this, cx| this.job_update(update, cx));
+                if delivered.is_err() {
+                    break;
+                }
             }
-            Err(error) => format!("Poruka nije izbrisana: {}", error_chain(&error)).into(),
-        });
-        self.reload_folders(cx);
-        // Keeps the query and the place; the list simply loses the row.
-        self.refresh_list(cx);
+        }));
         cx.notify();
     }
 
@@ -1055,11 +1060,16 @@ impl MainView {
                                 .child("Izbrisati poruku iz arhive?"),
                         )
                         .child(div().truncate().child(subject))
-                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
-                            "Poruka nestaje iz arhive, iz pretrage i iz vraćanja, i ne arhivira \
-                             se ponovno. Ovo se ne može poništiti. Na poslužitelju se ništa ne \
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "Poruka se trajno briše iz arhive i s diska, i ne arhivira se \
+                             ponovno. Ovo se ne može poništiti. Na poslužitelju se ništa ne \
                              mijenja.",
-                        ))
+                                ),
+                        )
                         .child(
                             div()
                                 .flex()

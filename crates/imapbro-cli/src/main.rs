@@ -160,6 +160,14 @@ enum Command {
         /// Archive directory
         archive: PathBuf,
     },
+    /// Erase deleted messages from the disk and free their space
+    ///
+    /// The app does this by itself when a message is deleted; this is for
+    /// archives where that was cut short.
+    Compact {
+        /// Archive directory
+        archive: PathBuf,
+    },
     /// Discard the database and rebuild it from the pack files
     Rebuild {
         /// Archive directory
@@ -357,6 +365,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             eml,
         } => show(&archive, &message, eml.as_deref()),
         Command::Verify { archive } => verify(&archive),
+        Command::Compact { archive } => compact(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
     }
 }
@@ -926,6 +935,23 @@ fn verify(dir: &Path) -> Result<ExitCode> {
     }
     eprintln!("{count} problems found");
     Ok(ExitCode::from(1))
+}
+
+fn compact(dir: &Path) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let clean = report_recovery(&archive);
+    let report = archive.compact()?;
+    println!(
+        "Erased {} deleted messages, rewrote {} pack files, freed {} bytes",
+        report.records_removed, report.packs_rewritten, report.bytes_reclaimed
+    );
+    if report.packs_skipped > 0 {
+        eprintln!(
+            "{} damaged pack files were left as they are; run `imapbro verify`",
+            report.packs_skipped
+        );
+    }
+    Ok(exit_code(clean && report.packs_skipped == 0))
 }
 
 fn rebuild(dir: &Path) -> Result<ExitCode> {

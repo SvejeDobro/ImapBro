@@ -4,6 +4,8 @@
 //! kind, the SHA-256 of its uncompressed bytes and its payload (zstd-compressed
 //! when that helps). Packs are only ever appended to, so a pack that has been
 //! copied or backed up once never changes again, except for the newest one.
+//! The one exception is [`PackStore::compact`], which rewrites a pack without
+//! the records it is told to drop; that is how deleted mail leaves the disk.
 //!
 //! The database is derived state: it can be rebuilt by scanning the packs.
 //! Message records hold raw RFC 822 bytes; journal records hold whatever the
@@ -222,6 +224,28 @@ pub enum TailAction {
     /// The bytes could not be explained, so the pack was left untouched and
     /// new records go to a new pack.
     Sealed,
+}
+
+/// A pack that [`PackStore::compact`] has rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenPack {
+    pub pack_id: u32,
+    /// For every record that was kept: its header fields at its old place,
+    /// and the offset it has now.
+    pub moved: Vec<(RecordInfo, u64)>,
+    /// The size of the pack file now.
+    pub new_len: u64,
+}
+
+/// What a compaction did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CompactReport {
+    pub packs_rewritten: u64,
+    pub records_removed: u64,
+    /// How much smaller the pack files are.
+    pub bytes_reclaimed: u64,
+    /// Packs left alone because they are damaged; see `verify`.
+    pub packs_skipped: u64,
 }
 
 #[derive(Debug, Default)]
@@ -638,6 +662,88 @@ impl PackStore {
                     Err(error) => report.problems.push(error),
                 }
             }
+        }
+        Ok(report)
+    }
+
+    /// Rewrites every pack that holds a record `is_dead` points out, without
+    /// those records, and tells `rewritten` about each pack as soon as its
+    /// file has been replaced. If `rewritten` returns false the compaction
+    /// stops there.
+    ///
+    /// Each pack is written anew beside the old file and then put in its
+    /// place in one step, so a pack file is at every moment either the old
+    /// one or the new one, whole. Records keep their order; only their
+    /// offsets change, which is what `rewritten` is for. A damaged pack is
+    /// left as it is.
+    pub fn compact(
+        &mut self,
+        is_dead: &dyn Fn(&RecordInfo) -> bool,
+        rewritten: &mut dyn FnMut(&RewrittenPack) -> bool,
+    ) -> Result<CompactReport> {
+        if self.read_only {
+            return Err(PackError::ReadOnly);
+        }
+        let mut report = CompactReport::default();
+        // Nothing may hold a pack open while its file is being replaced.
+        if let Some(active) = self.active.take() {
+            active.file.sync_all().map_err(io_error(&active.path))?;
+        }
+        let pack_ids = self.pack_ids()?;
+        for &pack_id in &pack_ids {
+            let scanned: Result<Vec<RecordInfo>> =
+                self.scan(pack_id).and_then(|records| records.collect());
+            let Ok(records) = scanned else {
+                report.packs_skipped += 1;
+                continue;
+            };
+            if !records.iter().any(is_dead) {
+                continue;
+            }
+
+            let path = self.pack_path(pack_id);
+            let temporary = path.with_extension("pack.tmp");
+            let old_len = fs::metadata(&path).map_err(io_error(&path))?.len();
+            let mut source = File::open(&path).map_err(io_error(&path))?;
+            let mut target = File::create(&temporary).map_err(io_error(&temporary))?;
+            target
+                .write_all(&encode_file_header(pack_id))
+                .map_err(io_error(&temporary))?;
+            let mut new_len = FILE_HEADER_LEN;
+            let mut moved = Vec::new();
+            for record in records {
+                if is_dead(&record) {
+                    report.records_removed += 1;
+                    continue;
+                }
+                // Copied as stored, header and all: nothing is re-encoded.
+                let len = (record.end_offset() - record.location.offset) as usize;
+                let mut bytes = vec![0u8; len];
+                source
+                    .seek(SeekFrom::Start(record.location.offset))
+                    .map_err(io_error(&path))?;
+                source.read_exact(&mut bytes).map_err(io_error(&path))?;
+                target.write_all(&bytes).map_err(io_error(&temporary))?;
+                moved.push((record, new_len));
+                new_len += len as u64;
+            }
+            target.sync_all().map_err(io_error(&temporary))?;
+            drop(target);
+            drop(source);
+            fs::rename(&temporary, &path).map_err(io_error(&path))?;
+
+            report.packs_rewritten += 1;
+            report.bytes_reclaimed += old_len.saturating_sub(new_len);
+            if !rewritten(&RewrittenPack {
+                pack_id,
+                moved,
+                new_len,
+            }) {
+                break;
+            }
+        }
+        if let Some(&last) = pack_ids.last() {
+            self.resume_pack(last)?;
         }
         Ok(report)
     }
@@ -1104,6 +1210,114 @@ mod tests {
         assert_eq!(scanned.len(), 3);
         assert!(scanned[1].is_err());
         assert_eq!(scanned[2].as_ref().unwrap().data, b"last");
+    }
+
+    #[test]
+    fn compaction_drops_the_records_it_is_told_to_and_keeps_the_rest_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = PackOptions { max_pack_size: 400 };
+        let mut store = PackStore::open(dir.path(), options).unwrap();
+        let bodies: Vec<Vec<u8>> = (0..6u8)
+            .map(|number| {
+                let mut body = incompressible(150);
+                body[0] = number;
+                body
+            })
+            .collect();
+        let infos: Vec<RecordInfo> = bodies
+            .iter()
+            .map(|body| store.append(RecordKind::Message, body).unwrap())
+            .collect();
+        let journal = store
+            .append(RecordKind::Journal, b"{\"keep\":true}")
+            .unwrap();
+        assert!(store.pack_ids().unwrap().len() >= 3);
+        let size_before: u64 = store
+            .pack_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| store.pack_len(id).unwrap().unwrap())
+            .sum();
+
+        // Drop the second and the fifth message.
+        let dead = [infos[1].hash, infos[4].hash];
+        let mut rewritten = Vec::new();
+        let report = store
+            .compact(&|record| dead.contains(&record.hash), &mut |pack| {
+                rewritten.push(pack.clone());
+                true
+            })
+            .unwrap();
+
+        assert_eq!(report.records_removed, 2);
+        assert_eq!(report.packs_rewritten, rewritten.len() as u64);
+        assert!(report.bytes_reclaimed >= 300);
+        let size_after: u64 = store
+            .pack_ids()
+            .unwrap()
+            .into_iter()
+            .map(|id| store.pack_len(id).unwrap().unwrap())
+            .sum();
+        assert_eq!(size_before - size_after, report.bytes_reclaimed);
+
+        // Every kept record reads back at the place the callback reported.
+        let mut new_place = std::collections::HashMap::new();
+        for pack in &rewritten {
+            for (old, offset) in &pack.moved {
+                new_place.insert(
+                    old.location,
+                    RecordLocation {
+                        pack_id: pack.pack_id,
+                        offset: *offset,
+                    },
+                );
+            }
+        }
+        for (index, info) in infos.iter().enumerate() {
+            let place = new_place
+                .get(&info.location)
+                .copied()
+                .unwrap_or(info.location);
+            if dead.contains(&info.hash) {
+                assert!(!new_place.contains_key(&info.location));
+            } else {
+                assert_eq!(store.read(place).unwrap().data, bodies[index]);
+            }
+        }
+        let journal_place = new_place
+            .get(&journal.location)
+            .copied()
+            .unwrap_or(journal.location);
+        assert_eq!(store.read(journal_place).unwrap().data, b"{\"keep\":true}");
+
+        // Nothing of the dropped records is left, and the store still works.
+        let report = store.verify().unwrap();
+        assert!(report.is_ok());
+        assert_eq!(report.records, 5);
+        for pack_id in store.pack_ids().unwrap() {
+            for record in store.scan(pack_id).unwrap() {
+                assert!(!dead.contains(&record.unwrap().hash));
+            }
+        }
+        let after = store
+            .append(RecordKind::Message, b"after compaction")
+            .unwrap();
+        assert_eq!(
+            store.read(after.location).unwrap().data,
+            b"after compaction"
+        );
+        assert!(store.verify().unwrap().is_ok());
+        assert!(!dir.path().read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        // With nothing to drop, nothing is touched.
+        let idle = store.compact(&|_| false, &mut |_| true).unwrap();
+        assert_eq!(idle, CompactReport::default());
     }
 
     #[test]

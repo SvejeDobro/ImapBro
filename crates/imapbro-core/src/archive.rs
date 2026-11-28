@@ -17,7 +17,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::pack::{
-    FIRST_RECORD_OFFSET, PackError, PackOptions, PackStore, RecordInfo, RecordKind, RecordLocation,
+    CompactReport, FIRST_RECORD_OFFSET, PackError, PackOptions, PackStore, RecordInfo, RecordKind,
+    RecordLocation, RewrittenPack,
 };
 use crate::{ContentHash, PACKS_DIR};
 
@@ -134,6 +135,13 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE deleted_messages (
         hash       BLOB PRIMARY KEY,
         deleted_at INTEGER NOT NULL
+    ) WITHOUT ROWID;
+",
+    "
+    -- Work that leaves the database untrustworthy if it is cut short. A row
+    -- here when the archive is opened means: rebuild the database.
+    CREATE TABLE maintenance (
+        task TEXT PRIMARY KEY
     ) WITHOUT ROWID;
 ",
 ];
@@ -537,17 +545,21 @@ impl Archive {
         let lock = acquire_lock(dir)?;
         let db_path = dir.join(DB_FILE);
         if discard_db {
-            for suffix in ["", "-wal", "-shm"] {
-                let path = dir.join(format!("{DB_FILE}{suffix}"));
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(io_error(&path)(source)),
-                }
-            }
+            remove_db_files(dir)?;
         }
         let packs = PackStore::open(&packs_dir, options)?;
-        let db = open_db(&db_path)?;
+        let mut db = open_db(&db_path)?;
+        // A compaction that did not finish moved records without telling the
+        // database where to. The packs are whole either way, so start over.
+        let unfinished: bool =
+            db.query_row("SELECT EXISTS (SELECT 1 FROM maintenance)", [], |row| {
+                row.get(0)
+            })?;
+        if unfinished {
+            drop(db);
+            remove_db_files(dir)?;
+            db = open_db(&db_path)?;
+        }
         let mut archive = Self {
             dir: dir.to_path_buf(),
             packs,
@@ -771,6 +783,49 @@ impl Archive {
         let mut batch = Batch::new();
         batch.push(Event::MessageDeleted { hash: *hash, at });
         self.commit(batch)
+    }
+
+    /// Erases deleted messages from the pack files and gives their space
+    /// back. Until this runs, a deleted message is out of reach of the archive
+    /// but its bytes are still in a pack.
+    ///
+    /// Only the packs that hold a deleted message are rewritten. If this is
+    /// cut short, the next opening of the archive rebuilds the database.
+    pub fn compact(&mut self) -> Result<CompactReport> {
+        if self.is_read_only() {
+            return Err(ArchiveError::ReadOnly);
+        }
+        let dead: HashSet<ContentHash> = {
+            let mut statement = self.db.prepare("SELECT hash FROM deleted_messages")?;
+            let rows = statement.query_map([], |row| Ok(ContentHash::from_bytes(row.get(0)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if dead.is_empty() {
+            return Ok(CompactReport::default());
+        }
+        self.db.execute(
+            "INSERT OR IGNORE INTO maintenance (task) VALUES ('compacting')",
+            [],
+        )?;
+
+        let Self { packs, db, .. } = self;
+        let mut failure = None;
+        let report = packs.compact(
+            &|record| record.kind == RecordKind::Message && dead.contains(&record.hash),
+            &mut |pack| match record_new_places(db, pack) {
+                Ok(()) => true,
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            },
+        )?;
+        if let Some(error) = failure {
+            // The marker stays: the database is rebuilt at the next opening.
+            return Err(error.into());
+        }
+        self.db.execute("DELETE FROM maintenance", [])?;
+        Ok(report)
     }
 
     /// Returns a message's raw RFC 822 bytes, checked against its hash.
@@ -1092,6 +1147,18 @@ impl Archive {
     }
 }
 
+fn remove_db_files(dir: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = dir.join(format!("{DB_FILE}{suffix}"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(&path)(source)),
+        }
+    }
+    Ok(())
+}
+
 fn acquire_lock(dir: &Path) -> Result<File> {
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -1148,6 +1215,32 @@ fn parse_column<T>(
             format!("unexpected value {text:?}").into(),
         )
     })
+}
+
+/// Tells the database where a rewritten pack's records are now.
+fn record_new_places(db: &mut Connection, pack: &RewrittenPack) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    for (old, new_offset) in &pack.moved {
+        if old.kind == RecordKind::Message {
+            tx.execute(
+                "UPDATE messages SET pack_offset = ?4
+                 WHERE hash = ?1 AND pack_id = ?2 AND pack_offset = ?3",
+                params![
+                    old.hash.as_bytes().as_slice(),
+                    pack.pack_id,
+                    old.location.offset as i64,
+                    *new_offset as i64
+                ],
+            )?;
+        }
+    }
+    // If this is the pack the database had read up to, it has still read all
+    // of it; only the end has moved.
+    tx.execute(
+        "UPDATE replay_state SET offset = ?2 WHERE id = 1 AND pack_id = ?1",
+        params![pack.pack_id, pack.new_len as i64],
+    )?;
+    tx.commit()
 }
 
 fn set_replay_state(db: &Connection, pack_id: u32, offset: u64) -> rusqlite::Result<()> {
@@ -1621,6 +1714,103 @@ mod tests {
         assert!(rebuilt.is_deleted(&a).unwrap());
         assert!(!rebuilt.has_message(&a).unwrap());
         assert_eq!(rebuilt.stats().unwrap().messages, 1);
+    }
+
+    #[test]
+    fn compaction_erases_deleted_messages_and_the_archive_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let secret = b"Subject: tajna\r\n\r\nOvo mora nestati s diska: lozinka-1234\r\n".to_vec();
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let gone = batch.add_message(secret.clone());
+        let c = batch.add_message(MESSAGE_C.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(inbox, 2, gone, &[], 200));
+        batch.push(seen(inbox, 3, c, &[], 200));
+        archive.commit(batch).unwrap();
+        let pack = dir.path().join(PACKS_DIR).join("000001.pack");
+        let holds_secret = |path: &Path| {
+            let bytes = fs::read(path).unwrap();
+            let needle = ContentHash::of(&secret);
+            bytes
+                .windows(ContentHash::LEN)
+                .any(|window| window == needle.as_bytes())
+        };
+
+        // Nothing deleted: nothing to do.
+        assert_eq!(archive.compact().unwrap(), CompactReport::default());
+
+        archive.delete_message(&gone, 300).unwrap();
+        // Deleted, but its record is still in the pack.
+        assert!(holds_secret(&pack));
+        let size_before = fs::metadata(&pack).unwrap().len();
+
+        let report = archive.compact().unwrap();
+        assert_eq!(report.records_removed, 1);
+        assert_eq!(report.packs_rewritten, 1);
+        assert_eq!(
+            size_before - fs::metadata(&pack).unwrap().len(),
+            report.bytes_reclaimed
+        );
+        assert!(!holds_secret(&pack));
+
+        // The messages that moved are found at their new places.
+        assert_eq!(archive.read_message(&a).unwrap(), MESSAGE_A);
+        assert_eq!(archive.read_message(&c).unwrap(), MESSAGE_C);
+        assert!(archive.packs().verify().unwrap().is_ok());
+        // Running it again finds nothing more to erase.
+        assert_eq!(archive.compact().unwrap().records_removed, 0);
+
+        // The archive goes on as before.
+        let mut batch = Batch::new();
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 4, b, &[], 400));
+        archive.commit(batch).unwrap();
+        let before = snapshot(&archive);
+        drop(archive);
+
+        let reopened = Archive::open(dir.path()).unwrap();
+        assert_eq!(reopened.replay_report().records, 0);
+        assert_eq!(snapshot(&reopened), before);
+        assert_eq!(reopened.read_message(&b).unwrap(), MESSAGE_B);
+        drop(reopened);
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert!(rebuilt.replay_report().problems.is_empty());
+        assert_eq!(snapshot(&rebuilt), before);
+        assert!(rebuilt.is_deleted(&gone).unwrap());
+    }
+
+    #[test]
+    fn a_compaction_cut_short_makes_the_next_opening_rebuild_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        archive.commit(batch).unwrap();
+        let before = snapshot(&archive);
+        // What a crash in the middle of a compaction leaves behind.
+        archive
+            .db
+            .execute("INSERT INTO maintenance (task) VALUES ('compacting')", [])
+            .unwrap();
+        archive
+            .db
+            .execute("UPDATE messages SET pack_offset = 1", [])
+            .unwrap();
+        drop(archive);
+
+        let reopened = Archive::open(dir.path()).unwrap();
+        assert!(reopened.replay_report().records > 0);
+        assert_eq!(snapshot(&reopened), before);
+        assert_eq!(reopened.read_message(&a).unwrap(), MESSAGE_A);
+        drop(reopened);
+        // Once is enough.
+        assert_eq!(
+            Archive::open(dir.path()).unwrap().replay_report().records,
+            0
+        );
     }
 
     #[test]

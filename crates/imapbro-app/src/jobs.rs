@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use imapbro_core::archive::{Account, ArchiveError};
 use imapbro_core::sync::{self, SyncOptions, Update};
-use imapbro_core::{Archive, credentials, error_chain, imap, restore};
+use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
 
 /// What a running job tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +110,42 @@ fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
             text
         }
         Err(error) => format!("Sinkronizacija je prekinuta: {}", error_chain(&error)),
+    }
+}
+
+/// Deletes a message from the archive and erases it from the pack files.
+pub fn spawn_delete(dir: PathBuf, hash: ContentHash) -> UnboundedReceiver<JobUpdate> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let _ = sender.unbounded_send(JobUpdate::Finished(run_delete(dir, hash)));
+    });
+    receiver
+}
+
+fn run_delete(dir: PathBuf, hash: ContentHash) -> String {
+    let mut archive = match Archive::open(&dir) {
+        Ok(archive) => archive,
+        Err(ArchiveError::Locked) => {
+            return "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned();
+        }
+        Err(error) => return format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+    };
+    if let Err(error) = archive.delete_message(&hash, imapbro_core::archive::now()) {
+        return format!("Poruka nije izbrisana: {}", error_chain(&error));
+    }
+    // Deleting takes the message out of the archive; this takes it off the disk.
+    match archive.compact() {
+        Ok(report) if report.packs_skipped == 0 => format!(
+            "Poruka je trajno izbrisana; oslobođeno {} KB.",
+            report.bytes_reclaimed.div_ceil(1000)
+        ),
+        Ok(_) => "Poruka je izbrisana iz arhive, ali jedna pack datoteka je oštećena pa \
+                  njezin sadržaj nije uklonjen s diska; pokrenite `imapbro verify`."
+            .to_owned(),
+        Err(error) => format!(
+            "Poruka je izbrisana iz arhive, ali nije uklonjena s diska: {}",
+            error_chain(&error)
+        ),
     }
 }
 
