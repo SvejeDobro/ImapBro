@@ -6,6 +6,7 @@
 
 pub mod archive;
 mod hash;
+pub mod imap;
 pub mod pack;
 
 pub use archive::Archive;
