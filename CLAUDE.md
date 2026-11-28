@@ -37,9 +37,20 @@ gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
 
 The app's API docs are at https://gpui-kit.com (`/component/<name>`); they are
 not always in step with 0.11, so check signatures in the crate source under
-`~/.cargo/registry/src/*/gpui-component-0.11.0` and `gpui-base-0.11.0`. To see
-a change, start the app with `--search TEXT --select ROW` on a scratch archive
-and capture its window; there is no way to click from a script.
+`~/.cargo/registry/src/*/gpui-component-0.11.0` and `gpui-base-0.11.0`. 
+
+To try the app without a person at the mouse:
+
+```
+python dev/fixture.py some-user@example.com --messages 1500   # invented mail on the test Dovecot
+pwsh -File dev/window/drive.ps1 -Archive <scratch-archive> -Steps "click:67,208;text:racun;shot:out.png"
+```
+
+`drive.ps1` starts the app, posts clicks, wheel turns and keys to its window,
+captures only that window, and closes it. Coordinates are client coordinates;
+a capture is offset from them by what each `shot` line prints (x=8, y=0 here).
+It cannot send modifier keys or drags. Build scratch archives from invented
+mail only; never point it at an archive of real mail.
 
 ## Design decisions
 
