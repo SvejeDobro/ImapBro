@@ -90,6 +90,12 @@ pub struct AccountsView {
     /// the user for a decision.
     untrusted: Option<ContentHash>,
     checked: Option<Checked>,
+    /// The account the form holds new settings for; `None` while it is for a
+    /// new account.
+    editing: Option<i64>,
+    /// The account the user is being asked about removing, and how many
+    /// messages would go with it.
+    removing: Option<(i64, u64)>,
     /// What is running, in a few words; nothing else can be done meanwhile.
     busy: Option<&'static str>,
     problem: Option<SharedString>,
@@ -237,6 +243,8 @@ impl AccountsView {
             host_guess: String::new(),
             untrusted: None,
             checked: None,
+            editing: None,
+            removing: None,
             busy: None,
             problem: None,
             note: None,
@@ -306,7 +314,133 @@ impl AccountsView {
         }
         self.problem = None;
         self.note = None;
+        self.removing = None;
+        self.editing = None;
         self.load_account(account, false);
+        cx.notify();
+    }
+
+    /// Opens the form with an account's settings, to change them.
+    fn edit_account(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(account) = self
+            .accounts
+            .iter()
+            .find(|account| account.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let fill = |field: &Entity<InputState>,
+                    value: String,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            field.update(cx, |field, cx| field.set_value(value, window, cx));
+        };
+        fill(&self.name, account.name.clone(), window, cx);
+        fill(&self.username, account.username.clone(), window, cx);
+        fill(&self.password, String::new(), window, cx);
+        fill(&self.host, account.host.clone(), window, cx);
+        fill(&self.port, account.port.to_string(), window, cx);
+        self.security = account.security;
+        // The server is the account's own, not a guess to be replaced.
+        self.host_guess = "\u{0}".to_owned();
+        self.untrusted = None;
+        self.checked = None;
+        self.problem = None;
+        self.note = None;
+        self.removing = None;
+        self.editing = Some(id);
+        self.pane = Pane::Form;
+        cx.notify();
+    }
+
+    /// Asks whether to remove an account, saying what goes with it.
+    fn ask_remove(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let messages = self.archive.borrow().messages_only_in(id).unwrap_or(0);
+        self.problem = None;
+        self.note = None;
+        self.removing = Some((id, messages));
+        cx.notify();
+    }
+
+    /// Removes the account the user was asked about.
+    fn remove(&mut self, cx: &mut Context<Self>) {
+        let Some((id, _)) = self.removing.take() else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(t!("Removing the account…"));
+        self.problem = None;
+        let removing = jobs::spawn_remove_account(self.dir.clone(), id);
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let removed = removing
+                .await
+                .unwrap_or_else(|_| Err(t!("The removal was interrupted.").to_owned()));
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match removed {
+                    Ok(note) => {
+                        this.accounts = this.archive.borrow().accounts().unwrap_or_default();
+                        match this.accounts.first().map(|account| account.id) {
+                            Some(first) => this.load_account(first, false),
+                            None => {
+                                this.nodes.clear();
+                                this.editing = None;
+                                this.pane = Pane::Form;
+                            }
+                        }
+                        this.note = Some(note.into());
+                        cx.emit(AccountsEvent::Changed);
+                    }
+                    Err(problem) => this.problem = Some(problem.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Saves the settings in the form for the account being edited, after a
+    /// login with them has worked.
+    fn update_account(
+        &mut self,
+        id: i64,
+        account: NewAccount,
+        password: Option<String>,
+        pin: Option<ContentHash>,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = Some(t!("Saving the account…"));
+        let saving = jobs::spawn_update_account(self.dir.clone(), id, account, password, pin);
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let saved = saving
+                .await
+                .unwrap_or_else(|_| Err(t!("Saving was interrupted.").to_owned()));
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match saved {
+                    Ok(()) => {
+                        this.editing = None;
+                        this.untrusted = None;
+                        this.load_account(id, false);
+                        this.note = Some(t!("The account was saved.").into());
+                        cx.emit(AccountsEvent::Changed);
+                    }
+                    Err(problem) => this.problem = Some(problem.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -324,6 +458,8 @@ impl AccountsView {
         self.host_guess.clear();
         self.untrusted = None;
         self.checked = None;
+        self.editing = None;
+        self.removing = None;
         self.problem = None;
         self.note = None;
         self.pane = Pane::Form;
@@ -444,36 +580,58 @@ impl AccountsView {
                 return;
             }
         };
-        let password = self.password.read(cx).value().to_string();
-        if password.is_empty() {
+        let typed = self.password.read(cx).value().to_string();
+        let editing = self.editing;
+        if typed.is_empty() && editing.is_none() {
             self.problem = Some(t!("Enter the password.").into());
             cx.notify();
             return;
         }
+        // An account being edited keeps its saved password unless a new one
+        // is typed, and the certificate it trusts while its server stays.
+        let password = (!typed.is_empty()).then_some(typed);
+        let remembered = self
+            .accounts
+            .iter()
+            .find(|known| Some(known.id) == editing)
+            .filter(|known| {
+                known.host.eq_ignore_ascii_case(&account.host) && known.port == account.port
+            })
+            .and_then(|known| known.certificate_pin);
         self.busy = Some(t!("Checking the login…"));
         self.problem = None;
-        let pin = self.untrusted;
-        let checking =
-            jobs::spawn_check_account(self.dir.clone(), account.clone(), password.clone(), pin);
+        let pin = self.untrusted.or(remembered);
+        let checking = jobs::spawn_check_account(
+            self.dir.clone(),
+            account.clone(),
+            password.clone(),
+            pin,
+            editing,
+        );
         self._task = Some(cx.spawn(async move |this, cx| {
             let outcome = checking.await.unwrap_or_else(|_| {
                 CheckOutcome::Failed(t!("The check was interrupted.").to_owned())
             });
             this.update(cx, |this, cx| {
                 this.busy = None;
-                match outcome {
-                    CheckOutcome::Works(folders) => {
+                match (outcome, editing) {
+                    (CheckOutcome::Works(_), Some(id)) => {
+                        this.update_account(id, account, password, pin, cx);
+                    }
+                    (CheckOutcome::Works(folders), None) => {
                         (this.nodes, this.ticked) = server_tree(&folders);
                         this.checked = Some(Checked {
                             account,
-                            password,
+                            password: password.unwrap_or_default(),
                             pin,
                             folders,
                         });
                         this.pane = Pane::NewFolders;
                     }
-                    CheckOutcome::Untrusted(fingerprint) => this.untrusted = Some(fingerprint),
-                    CheckOutcome::Failed(problem) => this.problem = Some(problem.into()),
+                    (CheckOutcome::Untrusted(fingerprint), _) => {
+                        this.untrusted = Some(fingerprint);
+                    }
+                    (CheckOutcome::Failed(problem), _) => this.problem = Some(problem.into()),
                 }
                 cx.notify();
             })
@@ -758,8 +916,48 @@ impl AccountsView {
             .into_any_element()
     }
 
+    /// The question before an account is removed.
+    fn render_removal(&self, account: &Account, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, messages) = self.removing.filter(|(id, _)| *id == account.id)?;
+        Some(
+            div()
+                .p_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().red)
+                .text_sm()
+                .child(div().flex_1().min_w_0().child(t!(
+                    "Remove the account {name} from the archive? Messages that are only in this account ({count}) are erased from the archive and from the disk. Nothing changes on the server. This cannot be undone.",
+                    count = messages,
+                    name = account.name
+                )))
+                .child(
+                    Button::new("remove-cancel")
+                        .small()
+                        .label(t!("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.removing = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("remove-go")
+                        .small()
+                        .danger()
+                        .label(t!("Remove the account"))
+                        .on_click(cx.listener(|this, _, _, cx| this.remove(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_account(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let busy = self.busy.is_some();
+        let id = account.id;
         let mut details = format!(
             "{} · {}:{} · {}",
             account.username,
@@ -778,11 +976,42 @@ impl AccountsView {
             .gap_2()
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(account.name.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(account.name.clone()),
+                    )
+                    .child(
+                        Button::new("account-edit")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(IconName::Pencil))
+                            .label(t!("Edit…"))
+                            .tooltip(t!("Name, server and password"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_account(id, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("account-remove")
+                            .small()
+                            .outline()
+                            .icon(Icon::new(IconName::Trash))
+                            .label(t!("Remove…"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
+                    ),
             )
             .child(div().text_sm().text_color(muted).child(details))
+            .children(self.render_removal(account, cx))
             .child(div().h(px(4.)))
             .child(self.render_folders_title(true, cx))
             .child(self.render_folders(cx))
@@ -863,6 +1092,7 @@ impl AccountsView {
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let editing = self.editing.is_some();
         let row = |label: &'static str, field: AnyElement| {
             div()
                 .flex()
@@ -897,12 +1127,13 @@ impl AccountsView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("Add account · step 1: login")),
-            )
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                if self.editing.is_some() {
+                    t!("Edit account")
+                } else {
+                    t!("Add account · step 1: login")
+                },
+            ))
             .child(row(
                 t!("E-mail address:"),
                 div()
@@ -912,9 +1143,11 @@ impl AccountsView {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.username).disabled(busy)),
+                            // An account is its mailbox; another address is
+                            // another account.
+                            .child(Input::new(&self.username).disabled(busy || editing)),
                     )
-                    .child(
+                    .children((!editing).then(|| {
                         Button::new("discover")
                             .small()
                             .icon(Icon::new(IconName::Search))
@@ -925,8 +1158,8 @@ impl AccountsView {
                                  usual names"
                             ))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx))),
-                    )
+                            .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx)))
+                    }))
                     .into_any_element(),
             ))
             .child(row(
@@ -960,11 +1193,18 @@ impl AccountsView {
                 t!("Account name:"),
                 Input::new(&self.name).disabled(busy).into_any_element(),
             ))
-            .child(div().text_xs().text_color(muted).child(t!(
-                "The password is stored in the system's credential store, not in the archive. \
-                 After a successful login you choose the folders to archive; the account is \
-                 added only then."
-            )));
+            .child(div().text_xs().text_color(muted).child(if editing {
+                t!(
+                    "Leave the password empty to keep the saved one. The changes are saved \
+                     only after a login with them has worked."
+                )
+            } else {
+                t!(
+                    "The password is stored in the system's credential store, not in the \
+                     archive. After a successful login you choose the folders to archive; the \
+                     account is added only then."
+                )
+            }));
 
         if let Some(fingerprint) = self.untrusted {
             form = form.child(
@@ -993,10 +1233,11 @@ impl AccountsView {
                     ))),
             );
         }
-        let go = if self.untrusted.is_some() {
-            t!("Trust the certificate and continue")
-        } else {
-            t!("Check the login and continue")
+        let go = match (self.untrusted.is_some(), editing) {
+            (true, false) => t!("Trust the certificate and continue"),
+            (false, false) => t!("Check the login and continue"),
+            (true, true) => t!("Trust the certificate and save"),
+            (false, true) => t!("Check the login and save"),
         };
         form.child(div().flex_1())
             .child(
@@ -1005,6 +1246,14 @@ impl AccountsView {
                     .items_center()
                     .gap_2()
                     .child(self.render_state(cx))
+                    .children(self.editing.map(|id| {
+                        Button::new("edit-cancel")
+                            .label(t!("Cancel"))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.select_account(id, cx)),
+                            )
+                    }))
                     .child(
                         Button::new("account-check")
                             .primary()
@@ -1073,7 +1322,7 @@ impl Render for AccountsView {
             Pane::Form => self.render_form(cx),
             Pane::NewFolders => self.render_new_folders(cx),
         };
-        let adding = matches!(self.pane, Pane::Form | Pane::NewFolders);
+        let adding = matches!(self.pane, Pane::Form | Pane::NewFolders) && self.editing.is_none();
 
         let card = div()
             .w(px(880.))

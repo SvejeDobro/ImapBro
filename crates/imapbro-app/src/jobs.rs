@@ -236,13 +236,30 @@ pub fn in_background<T: Send + 'static>(
 
 /// Logs in to check that an account works and lists its folders. Nothing is
 /// kept. `pin` is the fingerprint of a certificate the user chose to trust.
+/// `editing` is the account these are new settings for, if they are not for
+/// a new one; its saved password is used when `password` is `None`.
 pub fn spawn_check_account(
     dir: PathBuf,
     account: NewAccount,
-    password: String,
+    password: Option<String>,
     pin: Option<ContentHash>,
+    editing: Option<i64>,
 ) -> oneshot::Receiver<CheckOutcome> {
-    in_background(move || run_check_account(dir, account, password, pin))
+    in_background(move || run_check_account(dir, account, password, pin, editing))
+}
+
+/// The password to use for an account being edited: the one just typed, or
+/// the one saved for the account as it was.
+fn password_for(typed: Option<String>, old: Option<&Account>) -> Result<String, String> {
+    if let Some(typed) = typed {
+        return Ok(typed);
+    }
+    let saved = old.and_then(|old| {
+        credentials::load_password(&old.host, old.port, &old.username)
+            .ok()
+            .flatten()
+    });
+    saved.ok_or_else(|| t!("No password is saved for the account; enter it.").to_owned())
 }
 
 /// Why a login did not work, in the user's words.
@@ -302,23 +319,31 @@ async fn list_folders(
 fn run_check_account(
     dir: PathBuf,
     account: NewAccount,
-    password: String,
+    password: Option<String>,
     pin: Option<ContentHash>,
+    editing: Option<i64>,
 ) -> CheckOutcome {
     let failed = CheckOutcome::Failed;
-    let known = Archive::open_read_only(&dir).and_then(|archive| archive.accounts());
-    match known {
-        Ok(known) if known.iter().any(|known| is_same_account(known, &account)) => {
-            return failed(duplicate());
-        }
-        Ok(_) => {}
+    let known = match Archive::open_read_only(&dir).and_then(|archive| archive.accounts()) {
+        Ok(known) => known,
         Err(error) => {
             return failed(t!(
                 "Cannot read the archive: {error}",
                 error = error_chain(&error)
             ));
         }
+    };
+    let taken = known
+        .iter()
+        .any(|known| Some(known.id) != editing && is_same_account(known, &account));
+    if taken {
+        return failed(duplicate());
     }
+    let old = known.iter().find(|known| Some(known.id) == editing);
+    let password = match password_for(password, old) {
+        Ok(password) => password,
+        Err(problem) => return failed(problem),
+    };
     let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(problem) => return failed(problem),
@@ -414,6 +439,108 @@ fn run_add_account(
             error = error_chain(&error)
         )
     })
+}
+
+/// Saves new settings for an account whose login with them was checked: its
+/// name, its server and, if one was typed, its password.
+pub fn spawn_update_account(
+    dir: PathBuf,
+    id: i64,
+    account: NewAccount,
+    password: Option<String>,
+    pin: Option<ContentHash>,
+) -> oneshot::Receiver<Result<(), String>> {
+    in_background(move || run_update_account(dir, id, account, password, pin))
+}
+
+fn run_update_account(
+    dir: PathBuf,
+    id: i64,
+    account: NewAccount,
+    password: Option<String>,
+    pin: Option<ContentHash>,
+) -> Result<(), String> {
+    let mut archive = open_for_writing(&dir)?;
+    let known = archive.accounts().map_err(|error| error_chain(&error))?;
+    let Some(old) = known.iter().find(|known| known.id == id) else {
+        return Err(t!("The account is no longer in the archive.").to_owned());
+    };
+    if known
+        .iter()
+        .any(|known| known.id != id && is_same_account(known, &account))
+    {
+        return Err(duplicate());
+    }
+    // The password is kept under the server it is for, so it moves with it.
+    let moved = !old.host.eq_ignore_ascii_case(&account.host) || old.port != account.port;
+    if password.is_some() || moved {
+        let password = password_for(password, Some(old))?;
+        credentials::store_password(&account.host, account.port, &old.username, &password)
+            .map_err(|error| {
+                t!(
+                    "Cannot save the password: {error}",
+                    error = error_chain(&error)
+                )
+            })?;
+    }
+    let saved = (|| -> Result<(), ArchiveError> {
+        archive.update_account(
+            id,
+            &account.name,
+            &account.host,
+            account.port,
+            account.security,
+        )?;
+        if old.certificate_pin != pin {
+            archive.pin_certificate(id, pin)?;
+        }
+        Ok(())
+    })();
+    saved.map_err(|error| {
+        t!(
+            "The account was not saved: {error}",
+            error = error_chain(&error)
+        )
+    })?;
+    if moved {
+        let _ = credentials::delete_password(&old.host, old.port, &old.username);
+    }
+    Ok(())
+}
+
+/// Removes an account from the archive, with the messages no other account
+/// has, erases them from the disk and forgets the account's password.
+/// Returns what to tell the user.
+pub fn spawn_remove_account(dir: PathBuf, id: i64) -> oneshot::Receiver<Result<String, String>> {
+    in_background(move || run_remove_account(dir, id))
+}
+
+fn run_remove_account(dir: PathBuf, id: i64) -> Result<String, String> {
+    let mut archive = open_for_writing(&dir)?;
+    let known = archive.accounts().map_err(|error| error_chain(&error))?;
+    let Some(account) = known.into_iter().find(|known| known.id == id) else {
+        return Err(t!("The account is no longer in the archive.").to_owned());
+    };
+    archive.remove_account(id).map_err(|error| {
+        t!(
+            "The account was not removed: {error}",
+            error = error_chain(&error)
+        )
+    })?;
+    let _ = credentials::delete_password(&account.host, account.port, &account.username);
+    // Removing takes the mail out of the archive; this takes it off the disk.
+    match archive.compact() {
+        Ok(report) => Ok(t!(
+            "The account {name} was removed; {size} freed on the disk.",
+            name = account.name,
+            size = format!("{} KB", report.bytes_reclaimed.div_ceil(1000))
+        )),
+        Err(error) => Ok(t!(
+            "The account {name} was removed, but its mail is still on the disk: {error}",
+            name = account.name,
+            error = error_chain(&error)
+        )),
+    }
 }
 
 /// Asks an account's server which folders it has now and records the ones the

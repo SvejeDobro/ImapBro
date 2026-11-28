@@ -159,6 +159,14 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, started_at)
     ) WITHOUT ROWID;
 ",
+    "
+    -- Messages that left the archive with the only account that had them.
+    -- Unlike a deleted message, one of these is archived again if a sync
+    -- meets it again; until then its bytes are for compaction to erase.
+    CREATE TABLE unreferenced_messages (
+        hash BLOB PRIMARY KEY
+    ) WITHOUT ROWID;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -204,6 +212,8 @@ pub enum ArchiveError {
     },
     #[error("message {0} is not in the archive")]
     UnknownMessage(ContentHash),
+    #[error("account {0} is not in the archive")]
+    UnknownAccount(i64),
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ArchiveError + '_ {
@@ -354,6 +364,18 @@ pub enum Event {
         hash: ContentHash,
         at: i64,
     },
+    /// The user changed how an account is named or reached. The mailbox
+    /// itself, the user name, stays what it was.
+    AccountChanged {
+        id: i64,
+        name: String,
+        host: String,
+        port: u16,
+        security: Security,
+    },
+    /// The user removed an account. Its folders, what was seen in them and
+    /// its logs go, and so do the messages that were nowhere else.
+    AccountRemoved { id: i64 },
     /// A sync of an account ended, well or badly. Kept as a log; nothing
     /// else depends on it.
     SyncFinished {
@@ -843,7 +865,14 @@ impl Archive {
             return Err(ArchiveError::ReadOnly);
         }
         let dead: HashSet<ContentHash> = {
-            let mut statement = self.db.prepare("SELECT hash FROM deleted_messages")?;
+            // Deleted messages, and those that went with a removed account
+            // and have not been archived again since.
+            let mut statement = self.db.prepare(
+                "SELECT hash FROM deleted_messages
+                 UNION
+                 SELECT u.hash FROM unreferenced_messages u
+                 WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.hash = u.hash)",
+            )?;
             let rows = statement.query_map([], |row| Ok(ContentHash::from_bytes(row.get(0)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -910,6 +939,64 @@ impl Archive {
         });
         self.commit(batch)?;
         Ok(id)
+    }
+
+    fn require_account(&self, id: i64) -> Result<()> {
+        let known: bool = self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if known {
+            Ok(())
+        } else {
+            Err(ArchiveError::UnknownAccount(id))
+        }
+    }
+
+    /// Changes how an account is named and how its server is reached.
+    pub fn update_account(
+        &mut self,
+        id: i64,
+        name: &str,
+        host: &str,
+        port: u16,
+        security: Security,
+    ) -> Result<()> {
+        self.require_account(id)?;
+        let mut batch = Batch::new();
+        batch.push(Event::AccountChanged {
+            id,
+            name: name.to_owned(),
+            host: host.to_owned(),
+            port,
+            security,
+        });
+        self.commit(batch)
+    }
+
+    /// How many messages are in the archive only because of this account:
+    /// what [`Self::remove_account`] would take out of the archive.
+    pub fn messages_only_in(&self, account_id: i64) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM messages m
+             WHERE EXISTS (SELECT 1 FROM locations l JOIN folders f ON f.id = l.folder_id
+                           WHERE l.message_hash = m.hash AND f.account_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM locations l JOIN folders f ON f.id = l.folder_id
+                               WHERE l.message_hash = m.hash AND f.account_id <> ?1)",
+            [account_id],
+            |row| row.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    /// Removes an account from the archive, with its folders and with the
+    /// messages no other account has. Their bytes stay in the packs until
+    /// [`Self::compact`] runs. Nothing changes on the server.
+    pub fn remove_account(&mut self, id: i64) -> Result<()> {
+        self.require_account(id)?;
+        let mut batch = Batch::new();
+        batch.push(Event::AccountRemoved { id });
+        self.commit(batch)
     }
 
     /// Records that a folder exists on the server and returns its id, adding
@@ -1632,6 +1719,58 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                 ],
             )?;
         }
+        Event::AccountChanged {
+            id,
+            name,
+            host,
+            port,
+            security,
+        } => {
+            db.execute(
+                "UPDATE accounts SET name = ?2, host = ?3, port = ?4, security = ?5
+                 WHERE id = ?1",
+                params![id, name, host, port, security.as_str()],
+            )?;
+        }
+        Event::AccountRemoved { id } => {
+            // The messages that are in the archive because of this account
+            // alone go with it.
+            let only_here = "SELECT l.message_hash FROM locations l
+                 JOIN folders f ON f.id = l.folder_id
+                 WHERE f.account_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM locations o
+                                   JOIN folders g ON g.id = o.folder_id
+                                   WHERE o.message_hash = l.message_hash
+                                     AND g.account_id <> ?1)";
+            db.execute(
+                &format!("INSERT OR IGNORE INTO unreferenced_messages (hash) {only_here}"),
+                [id],
+            )?;
+            db.execute(
+                &format!(
+                    "DELETE FROM message_text
+                     WHERE rowid IN (SELECT id FROM message_meta WHERE hash IN ({only_here}))"
+                ),
+                [id],
+            )?;
+            db.execute(
+                &format!("DELETE FROM message_meta WHERE hash IN ({only_here})"),
+                [id],
+            )?;
+            db.execute(
+                &format!("DELETE FROM messages WHERE hash IN ({only_here})"),
+                [id],
+            )?;
+            db.execute(
+                "DELETE FROM locations
+                 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
+                [id],
+            )?;
+            db.execute("DELETE FROM folders WHERE account_id = ?1", [id])?;
+            db.execute("DELETE FROM restores WHERE account_id = ?1", [id])?;
+            db.execute("DELETE FROM sync_runs WHERE account_id = ?1", [id])?;
+            db.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        }
         Event::SyncFinished {
             account_id,
             started_at,
@@ -2273,6 +2412,104 @@ mod tests {
         let rebuilt = Archive::rebuild(dir.path()).unwrap();
         assert!(rebuilt.replay_report().problems.is_empty());
         assert_eq!(rebuilt.restored_by_uid(1, "Vraceno", 9).unwrap(), known);
+    }
+
+    #[test]
+    fn an_account_is_renamed_and_moved_to_another_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, ..) = archive_with_folders(dir.path());
+        archive
+            .update_account(1, "Ured", "imap.example.org", 143, Security::StartTls)
+            .unwrap();
+        let changed = archive.accounts().unwrap().remove(0);
+        assert_eq!(
+            (changed.name.as_str(), changed.host.as_str(), changed.port),
+            ("Ured", "imap.example.org", 143)
+        );
+        assert_eq!(changed.security, Security::StartTls);
+        assert_eq!(changed.username, new_account().username);
+        assert!(matches!(
+            archive.update_account(9, "x", "y", 1, Security::Tls),
+            Err(ArchiveError::UnknownAccount(9))
+        ));
+        drop(archive);
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(rebuilt.accounts().unwrap(), vec![changed]);
+    }
+
+    #[test]
+    fn removing_an_account_takes_only_what_no_other_account_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let other = archive
+            .add_account(
+                NewAccount {
+                    username: "druga@example.com".into(),
+                    ..new_account()
+                },
+                150,
+            )
+            .unwrap();
+        let other_inbox = archive.see_folder(other, "INBOX", Some("/"), None).unwrap();
+        let mut batch = Batch::new();
+        batch.push(Event::UidValiditySet {
+            folder_id: other_inbox,
+            uidvalidity: 7,
+            at: 150,
+        });
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(inbox, 2, b, &[], 200));
+        batch.push(seen(other_inbox, 1, b, &[], 200));
+        archive.commit(batch).unwrap();
+        archive
+            .record_sync(&SyncRun {
+                account_id: 1,
+                started_at: 300,
+                finished_at: 301,
+                ..SyncRun::default()
+            })
+            .unwrap();
+        archive.index_pending(&mut |_| {}).unwrap();
+        assert_eq!(archive.messages_only_in(1).unwrap(), 1);
+        assert_eq!(archive.messages_only_in(other).unwrap(), 0);
+
+        archive.remove_account(1).unwrap();
+        let accounts = archive.accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, other);
+        assert!(archive.folders(1).unwrap().is_empty());
+        assert!(archive.sync_runs(10).unwrap().is_empty());
+        // The message both accounts had stays; the other one is gone.
+        assert!(!archive.has_message(&a).unwrap());
+        assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
+        assert_eq!(archive.count(&crate::search::Query::default()).unwrap(), 1);
+        assert!(matches!(
+            archive.remove_account(1),
+            Err(ArchiveError::UnknownAccount(1))
+        ));
+
+        // Its bytes leave the packs, and a rebuild comes to the same archive.
+        let report = archive.compact().unwrap();
+        assert!(report.bytes_reclaimed > 0);
+        assert_eq!(record_count(&archive, RecordKind::Message), 1);
+        let stats = archive.stats().unwrap();
+        drop(archive);
+        let mut rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert!(rebuilt.replay_report().problems.is_empty());
+        assert_eq!(rebuilt.stats().unwrap(), stats);
+        assert_eq!(rebuilt.read_message(&b).unwrap(), MESSAGE_B);
+
+        // Unlike a deleted message, it is archived again when it turns up.
+        let mut batch = Batch::new();
+        let again = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(other_inbox, 2, again, &[], 400));
+        rebuilt.commit(batch).unwrap();
+        assert_eq!(rebuilt.read_message(&a).unwrap(), MESSAGE_A);
+        // And is then not something a compaction may take.
+        rebuilt.compact().unwrap();
+        assert_eq!(rebuilt.read_message(&a).unwrap(), MESSAGE_A);
     }
 
     #[test]

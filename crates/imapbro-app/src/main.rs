@@ -1173,7 +1173,31 @@ impl MainView {
         self._account_subscription =
             Some(cx.subscribe(&form, |this, _, event: &AccountsEvent, cx| {
                 match event {
-                    AccountsEvent::Changed => this.reload_folders(cx),
+                    AccountsEvent::Changed => {
+                        // An account may have gone, and its mail with it.
+                        let (place_gone, message_gone) = {
+                            let archive = this.archive.borrow();
+                            let known = archive.accounts().unwrap_or_default();
+                            let place_gone = this
+                                .place
+                                .account
+                                .is_some_and(|id| !known.iter().any(|account| account.id == id));
+                            let message_gone = this
+                                .preview
+                                .as_ref()
+                                .and_then(|preview| preview.hash)
+                                .is_some_and(|hash| !archive.has_message(&hash).unwrap_or(false));
+                            (place_gone, message_gone)
+                        };
+                        if place_gone {
+                            this.place = Place::default();
+                        }
+                        if message_gone {
+                            this.preview = None;
+                        }
+                        this.reload_folders(cx);
+                        this.refresh_list(cx);
+                    }
                     AccountsEvent::Closed => {
                         this.account_form = None;
                         this._account_subscription = None;
