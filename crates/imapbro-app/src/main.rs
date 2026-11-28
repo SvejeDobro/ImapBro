@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account_view;
+mod discover;
 mod folders;
 mod images;
 mod jobs;
@@ -24,6 +25,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
@@ -36,7 +38,7 @@ use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
-use crate::account_view::{AccountEvent, AccountForm};
+use crate::account_view::{AccountsEvent, AccountsView};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
@@ -613,8 +615,8 @@ struct MainView {
     /// The restore screen, while it is open in place of the list.
     restore: Option<Entity<RestoreView>>,
     _restore_subscription: Option<Subscription>,
-    /// The form for adding an account, while it is open over the window.
-    account_form: Option<Entity<AccountForm>>,
+    /// The accounts screen, while it is open over the window.
+    account_form: Option<Entity<AccountsView>>,
     _account_subscription: Option<Subscription>,
     /// Folders on the server waiting for the user's yes or no.
     pending: Vec<PendingFolder>,
@@ -1000,27 +1002,44 @@ impl MainView {
         cx.notify();
     }
 
-    /// Opens the form for adding an account.
+    /// Opens the accounts screen, on the account selected in the tree.
     fn open_account_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.working || self.account_form.is_some() {
             return;
         }
         let dir = self.dir.clone();
-        let form = cx.new(|cx| AccountForm::new(dir, window, cx));
+        let archive = self.archive.clone();
+        let selected = self.place.account;
+        let form = cx.new(|cx| AccountsView::new(dir, archive, selected, window, cx));
         self._account_subscription =
-            Some(cx.subscribe(&form, |this, _, event: &AccountEvent, cx| {
-                this.account_form = None;
-                this._account_subscription = None;
-                if let AccountEvent::Added { folders } = event {
-                    this.job_problems.clear();
-                    this.job_status = Some(
-                        format!(
-                            "Račun je dodan. Na poslužitelju je mapa: {folders}. Odaberite \
-                             koje se arhiviraju, pa pokrenite sinkronizaciju."
-                        )
-                        .into(),
-                    );
-                    this.reload_folders(cx);
+            Some(cx.subscribe(&form, |this, _, event: &AccountsEvent, cx| {
+                match event {
+                    AccountsEvent::Changed => this.reload_folders(cx),
+                    AccountsEvent::Closed => {
+                        this.account_form = None;
+                        this._account_subscription = None;
+                    }
+                    AccountsEvent::Added { archived } => {
+                        this.account_form = None;
+                        this._account_subscription = None;
+                        this.job_problems.clear();
+                        this.job_status = Some(
+                            format!(
+                                "Račun je dodan; mapa za arhiviranje: {archived}. Pokrenite \
+                                 sinkronizaciju da se pošta preuzme."
+                            )
+                            .into(),
+                        );
+                        // Show the new account's folders straight away.
+                        let accounts = this.archive.borrow().accounts().unwrap_or_default();
+                        if let Some(newest) = accounts.iter().map(|account| account.id).max() {
+                            this.expanded.insert(newest);
+                            let mut settings = Settings::load();
+                            settings.archive(&this.dir).expanded_accounts = this.expanded.clone();
+                            settings.save();
+                        }
+                        this.reload_folders(cx);
+                    }
                 }
                 cx.notify();
             }));
@@ -1821,6 +1840,9 @@ impl MainView {
             .p_3()
             .border_b_1()
             .border_color(cx.theme().border)
+            // The same shade as the folder column: the message's details
+            // frame the message, they are not part of it.
+            .bg(cx.theme().secondary.opacity(0.45))
             .child(
                 div()
                     .pb_1()
@@ -2021,13 +2043,14 @@ impl MainView {
             .flex_col()
             .child(header)
             .child(
-                div()
-                    .id("preview-text")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .child(body),
+                div().flex_1().min_h_0().child(
+                    div()
+                        .id("preview-text")
+                        .size_full()
+                        .p_3()
+                        .child(body)
+                        .overflow_y_scrollbar(),
+                ),
             )
             .into_any_element()
     }
@@ -2306,8 +2329,8 @@ impl Render for MainView {
                             .child(status),
                     )
                     .child(
-                        Button::new("add-account")
-                            .label("Dodaj račun…")
+                        Button::new("accounts")
+                            .label("Računi…")
                             .disabled(self.working || self.restore.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_account_form(window, cx)

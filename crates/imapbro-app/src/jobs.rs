@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use imapbro_core::archive::{Account, ArchiveError, NewAccount, Security};
-use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server};
+use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server, ServerFolder};
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
 
@@ -188,34 +188,39 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
     }
 }
 
-/// How an attempt to add an account ended.
+/// How a check of an account's login ended.
 #[derive(Debug, Clone, PartialEq)]
-pub enum AddOutcome {
-    /// The account is in the archive, with this many folders found on the
-    /// server.
-    Added {
-        folders: usize,
-    },
+pub enum CheckOutcome {
+    /// The login works; these are the folders the server has.
+    Works(Vec<ServerFolder>),
     /// The server's certificate cannot be verified; this is its fingerprint.
-    /// Nothing was added. Trying again with the fingerprint trusts it.
+    /// Trying again with the fingerprint trusts it.
     Untrusted(ContentHash),
     Failed(String),
 }
 
-/// Logs in to check that an account works and, if it does, stores its
-/// password, adds it to the archive and records the folders the server has.
-/// `pin` is the fingerprint of a certificate the user chose to trust.
-pub fn spawn_add_account(
+const LOCKED: &str = "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.";
+
+/// Runs `work` on a thread of its own and hands back what it returns.
+pub fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> oneshot::Receiver<T> {
+    let (sender, receiver) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+}
+
+/// Logs in to check that an account works and lists its folders. Nothing is
+/// kept. `pin` is the fingerprint of a certificate the user chose to trust.
+pub fn spawn_check_account(
     dir: PathBuf,
     account: NewAccount,
     password: String,
     pin: Option<ContentHash>,
-) -> oneshot::Receiver<AddOutcome> {
-    let (sender, receiver) = oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(run_add_account(dir, account, password, pin));
-    });
-    receiver
+) -> oneshot::Receiver<CheckOutcome> {
+    in_background(move || run_check_account(dir, account, password, pin))
 }
 
 /// Why a login did not work, in the user's words.
@@ -235,45 +240,59 @@ fn login_problem(error: &ImapError) -> String {
     }
 }
 
-fn run_add_account(
+fn is_same_account(known: &Account, account: &NewAccount) -> bool {
+    known.host.eq_ignore_ascii_case(&account.host)
+        && known.port == account.port
+        && known.username == account.username
+}
+
+const DUPLICATE: &str = "Arhiva već ima račun za tu adresu na tom poslužitelju.";
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Vezu nije moguće pokrenuti: {error}"))
+}
+
+/// The folders of a server that can hold mail, after a login.
+async fn list_folders(
+    server: &Server,
+    username: &str,
+    password: &str,
+) -> Result<Vec<ServerFolder>, ImapError> {
+    let mut connection = Connection::connect(server, username, password).await?;
+    let listed = connection.list_folders().await;
+    let _ = connection.logout().await;
+    Ok(listed?
+        .into_iter()
+        .filter(|folder| folder.selectable)
+        .collect())
+}
+
+fn run_check_account(
     dir: PathBuf,
     account: NewAccount,
     password: String,
     pin: Option<ContentHash>,
-) -> AddOutcome {
-    let failed = AddOutcome::Failed;
-    let mut archive = match Archive::open(&dir) {
-        Ok(archive) => archive,
-        Err(ArchiveError::Locked) => {
-            return failed(
-                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned(),
-            );
+) -> CheckOutcome {
+    let failed = CheckOutcome::Failed;
+    let known = Archive::open_read_only(&dir).and_then(|archive| archive.accounts());
+    match known {
+        Ok(known) if known.iter().any(|known| is_same_account(known, &account)) => {
+            return failed(DUPLICATE.to_owned());
         }
+        Ok(_) => {}
         Err(error) => {
             return failed(format!(
-                "Arhivu nije moguće otvoriti: {}",
+                "Arhivu nije moguće čitati: {}",
                 error_chain(&error)
             ));
         }
-    };
-    let known = match archive.accounts() {
-        Ok(known) => known,
-        Err(error) => return failed(error_chain(&error)),
-    };
-    let duplicate = known.iter().any(|known| {
-        known.host.eq_ignore_ascii_case(&account.host)
-            && known.port == account.port
-            && known.username == account.username
-    });
-    if duplicate {
-        return failed("Arhiva već ima račun za tu adresu na tom poslužitelju.".to_owned());
     }
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match runtime() {
         Ok(runtime) => runtime,
-        Err(error) => return failed(format!("Provjeru nije moguće pokrenuti: {error}")),
+        Err(problem) => return failed(problem),
     };
     let server = Server {
         host: account.host.clone(),
@@ -284,61 +303,126 @@ fn run_add_account(
             None => CertificateCheck::Verify,
         },
     };
-    let listed = runtime.block_on(async {
-        let mut connection = match Connection::connect(&server, &account.username, &password).await
-        {
-            Ok(connection) => connection,
+    runtime.block_on(async {
+        match list_folders(&server, &account.username, &password).await {
+            Ok(folders) => CheckOutcome::Works(folders),
             // Most likely a certificate the system does not trust. Read it,
             // and let the user decide about it.
             Err(ImapError::Tls(_)) if pin.is_none() && account.security != Security::Plain => {
-                return Err(match imap::probe_certificate(&server).await {
-                    Ok(fingerprint) => AddOutcome::Untrusted(fingerprint),
+                match imap::probe_certificate(&server).await {
+                    Ok(fingerprint) => CheckOutcome::Untrusted(fingerprint),
                     Err(_) => {
                         failed("Sigurnu vezu s poslužiteljem nije moguće uspostaviti.".to_owned())
                     }
-                });
+                }
             }
-            Err(error) => return Err(failed(login_problem(&error))),
-        };
-        let listed = connection.list_folders().await;
-        let _ = connection.logout().await;
-        listed.map_err(|error| failed(format!("Popis mapa nije pročitan: {}", error_chain(&error))))
-    });
-    let listed = match listed {
-        Ok(listed) => listed,
-        Err(outcome) => return outcome,
-    };
+            Err(error) => failed(login_problem(&error)),
+        }
+    })
+}
 
-    // The login worked; only now is anything kept.
-    if let Err(error) =
-        credentials::store_password(&account.host, account.port, &account.username, &password)
-    {
-        return failed(format!(
-            "Lozinku nije moguće spremiti: {}",
-            error_chain(&error)
-        ));
+/// Adds an account whose login was checked: stores its password, adds it to
+/// the archive and records its folders, each with the user's decision about
+/// archiving it.
+pub fn spawn_add_account(
+    dir: PathBuf,
+    account: NewAccount,
+    password: String,
+    pin: Option<ContentHash>,
+    folders: Vec<(ServerFolder, bool)>,
+) -> oneshot::Receiver<Result<(), String>> {
+    in_background(move || run_add_account(dir, account, password, pin, folders))
+}
+
+fn open_for_writing(dir: &PathBuf) -> Result<Archive, String> {
+    Archive::open(dir).map_err(|error| match error {
+        ArchiveError::Locked => LOCKED.to_owned(),
+        error => format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+    })
+}
+
+fn run_add_account(
+    dir: PathBuf,
+    account: NewAccount,
+    password: String,
+    pin: Option<ContentHash>,
+    folders: Vec<(ServerFolder, bool)>,
+) -> Result<(), String> {
+    let mut archive = open_for_writing(&dir)?;
+    let known = archive.accounts().map_err(|error| error_chain(&error))?;
+    if known.iter().any(|known| is_same_account(known, &account)) {
+        return Err(DUPLICATE.to_owned());
     }
-    let added = (|| -> Result<usize, ArchiveError> {
+    credentials::store_password(&account.host, account.port, &account.username, &password)
+        .map_err(|error| format!("Lozinku nije moguće spremiti: {}", error_chain(&error)))?;
+    (|| -> Result<(), ArchiveError> {
         let id = archive.add_account(account, imapbro_core::archive::now())?;
         if pin.is_some() {
             archive.pin_certificate(id, pin)?;
         }
-        let mut folders = 0;
-        for folder in listed.iter().filter(|folder| folder.selectable) {
-            archive.see_folder(
+        for (folder, archived) in &folders {
+            let folder = archive.see_folder(
                 id,
                 &folder.name,
                 folder.delimiter.as_deref(),
                 folder.special_use,
             )?;
-            folders += 1;
+            archive.select_folder(folder, *archived)?;
         }
-        Ok(folders)
-    })();
-    match added {
-        Ok(folders) => AddOutcome::Added { folders },
-        Err(error) => failed(format!("Račun nije dodan: {}", error_chain(&error))),
+        Ok(())
+    })()
+    .map_err(|error| format!("Račun nije dodan: {}", error_chain(&error)))
+}
+
+/// Asks an account's server which folders it has now and records the ones the
+/// archive did not know. They stay undecided. Returns how many were new.
+pub fn spawn_refresh_folders(
+    dir: PathBuf,
+    account: i64,
+) -> oneshot::Receiver<Result<usize, String>> {
+    in_background(move || run_refresh_folders(dir, account))
+}
+
+fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
+    let mut archive = open_for_writing(&dir)?;
+    let accounts = archive.accounts().map_err(|error| error_chain(&error))?;
+    let Some(account) = accounts.iter().find(|known| known.id == account) else {
+        return Err("Račun više ne postoji u arhivi.".to_owned());
+    };
+    let password = credentials::load_password(&account.host, account.port, &account.username)
+        .map_err(|error| error_chain(&error))?
+        .ok_or_else(|| "Za račun nema spremljene lozinke.".to_owned())?;
+    let server = Server::for_account(account);
+    let listed = runtime()?
+        .block_on(list_folders(&server, &account.username, &password))
+        .map_err(|error| login_problem(&error))?;
+    let known = archive
+        .folders(account.id)
+        .map_err(|error| error_chain(&error))?;
+    let mut new = 0;
+    for folder in &listed {
+        if !known.iter().any(|known| known.path == folder.name) {
+            new += 1;
+        }
+        archive
+            .see_folder(
+                account.id,
+                &folder.name,
+                folder.delimiter.as_deref(),
+                folder.special_use,
+            )
+            .map_err(|error| error_chain(&error))?;
     }
+    Ok(new)
+}
+
+/// Records which folders are archived and which are not.
+pub fn save_folder_choices(dir: &PathBuf, choices: &[(i64, bool)]) -> Result<(), String> {
+    let mut archive = open_for_writing(dir)?;
+    choices
+        .iter()
+        .try_for_each(|(folder, archived)| archive.select_folder(*folder, *archived))
+        .map_err(|error| format!("Odabir nije spremljen: {}", error_chain(&error)))
 }
 
 /// Deletes a message from the archive and erases it from the pack files.

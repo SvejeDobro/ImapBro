@@ -184,12 +184,18 @@ backslash escapes inside a heredoc do not survive.
   shared with the restore screen.
 - The app registers `assets::AllAssets`; the default `Assets` bundle has only
   about a hundred icons and anything else draws blank.
-- An account is added from the app (`account_view.rs`, `jobs::spawn_add_account`)
-  or with `imapbro account add`. Either way nothing is kept until a login has
-  worked; then the password goes to the keyring, the account to the archive,
-  and the server's folders are recorded as undecided. A certificate that
-  cannot be verified is never accepted silently: the form shows its
-  fingerprint and the user chooses to pin it.
+- Accounts are managed on the app's "Računi" screen (`account_view.rs`): the
+  list of accounts, the folders of each with a tick for the archived ones,
+  and adding an account. Adding has two steps, login and then the choice of
+  folders (everything ticked but spam and deleted mail), and nothing is kept
+  until both are done; then the password goes to the keyring and the account
+  to the archive with every folder decided. `imapbro account add` leaves the
+  folders undecided instead. A certificate that cannot be verified is never
+  accepted silently: the form shows its fingerprint and the user chooses to
+  pin it.
+- "Pronađi poslužitelj" (`discover.rs`) runs only on the user's click and
+  sends only the address's domain: to the domain's own autoconfig, to
+  Mozilla's provider list, and as connection attempts to `imap.`/`mail.`.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 
