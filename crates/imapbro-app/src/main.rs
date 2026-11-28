@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod folders;
 mod jobs;
 mod restore_view;
 
@@ -29,8 +30,9 @@ use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
+use crate::folders::{FolderInfo, FolderNode};
 use crate::jobs::JobUpdate;
-use crate::restore_view::{FolderChoice, RestoreEvent, RestoreView};
+use crate::restore_view::{RestoreEvent, RestoreView};
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -238,26 +240,48 @@ fn extension(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The icon for a kind of file, by the extension of its name.
-fn file_icon(name: &str) -> assets::IconName {
-    use assets::IconName as Icon;
-    match extension(name).as_str() {
-        "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" => Icon::FileText,
-        "xls" | "xlsx" | "ods" | "csv" => Icon::FileSpreadsheet,
-        "ppt" | "pptx" | "odp" => Icon::FileChartColumn,
+/// The short label and colour that say what kind of file an attachment is,
+/// the way mail programs mark them: PDF red, spreadsheets green, and so on.
+fn file_badge(name: &str) -> (String, u32) {
+    let extension = extension(name);
+    let (label, colour) = match extension.as_str() {
+        "pdf" => ("PDF", 0xD93025),
+        "doc" | "docx" | "odt" | "rtf" => ("DOC", 0x2B579A),
+        "xls" | "xlsx" | "ods" => ("XLS", 0x217346),
+        "csv" => ("CSV", 0x217346),
+        "ppt" | "pptx" | "odp" => ("PPT", 0xC43E1C),
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic" => {
-            Icon::FileImage
+            ("IMG", 0x8E44AD)
         }
-        "zip" | "rar" | "7z" | "gz" | "tar" | "bz2" => Icon::FileArchive,
-        "mp3" | "wav" | "ogg" | "m4a" | "flac" => Icon::FileMusic,
-        "mp4" | "mov" | "avi" | "mkv" | "webm" => Icon::FileVideoCamera,
-        "html" | "htm" | "xml" | "json" | "js" | "css" => Icon::FileCode,
-        "eml" | "msg" => Icon::Mail,
+        "zip" | "rar" | "7z" | "gz" | "tar" | "bz2" => ("ZIP", 0xB7791F),
+        "mp3" | "wav" | "ogg" | "m4a" | "flac" => ("AUD", 0x00838F),
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => ("VID", 0x00838F),
+        "xml" => ("XML", 0x546E7A),
+        "html" | "htm" => ("HTML", 0x546E7A),
+        "json" => ("JSON", 0x546E7A),
+        "txt" | "md" | "log" => ("TXT", 0x616161),
+        "eml" | "msg" => ("MAIL", 0x1565C0),
         "exe" | "msi" | "bat" | "cmd" | "ps1" | "vbs" | "scr" | "com" | "lnk" | "jar" => {
-            Icon::FileTerminal
+            ("EXE", 0x8B0000)
         }
-        _ => Icon::File,
+        _ => ("", 0x757575),
+    };
+    if !label.is_empty() {
+        return (label.to_owned(), colour);
     }
+    // An unknown kind is marked with its own extension, if it has a short one.
+    let own: String = extension.chars().take(4).collect::<String>().to_uppercase();
+    let plain = own
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric());
+    (
+        if own.is_empty() || !plain {
+            "FILE".to_owned()
+        } else {
+            own
+        },
+        colour,
+    )
 }
 
 /// Whether a click may hand the file straight to the program that shows it.
@@ -368,6 +392,11 @@ impl Place {
                 account: number(),
                 folder: number(),
             },
+            // A level that only groups folders stands for its account.
+            Some("group") => Self {
+                account: number(),
+                folder: None,
+            },
             _ => Self::default(),
         }
     }
@@ -416,6 +445,8 @@ struct MainView {
     dir: PathBuf,
     title: SharedString,
     tree: Entity<TreeState>,
+    /// How each row of the tree is drawn, by the row's id.
+    tree_rows: TreeRows,
     table: Entity<TableState<Messages>>,
     search: Entity<InputState>,
     place: Place,
@@ -446,7 +477,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let items = tree_items(&archive);
+        let (items, rows) = tree_items(&archive);
         let pending = pending_folders(&archive);
         let archive: SharedArchive = Rc::new(RefCell::new(archive));
         let tree = cx.new(|cx| TreeState::new(cx).items(items));
@@ -479,6 +510,7 @@ impl MainView {
             dir,
             title,
             tree,
+            tree_rows: Rc::new(rows),
             table,
             search,
             place: Place::default(),
@@ -532,30 +564,22 @@ impl MainView {
         let (accounts, folders, folder) = {
             let archive = self.archive.borrow();
             let accounts = archive.accounts().unwrap_or_default();
-            let mut folders: HashMap<i64, Vec<FolderChoice>> = HashMap::new();
+            let mut folders: HashMap<i64, Vec<FolderNode>> = HashMap::new();
             let mut folder = None;
             for account in &accounts {
-                for known in archive.folders(account.id).unwrap_or_default() {
-                    let messages = archive
-                        .count(&Query {
-                            folder: Some(known.id),
-                            ..Query::default()
-                        })
-                        .unwrap_or(0);
-                    // A folder nothing was archived from has nothing to restore.
-                    if messages == 0 {
-                        continue;
-                    }
-                    if self.place.folder == Some(known.id) {
-                        folder = Some(known.path.clone());
-                    }
-                    folders.entry(account.id).or_default().push(FolderChoice {
-                        shown: imap::display_name(&known.path),
-                        path: known.path,
-                        role: known.special_use,
-                        messages,
-                    });
+                let nodes: Vec<FolderNode> = account_folders(&archive, account.id)
+                    .into_iter()
+                    // A folder nothing was archived from has nothing to
+                    // restore; levels that only group folders stay.
+                    .filter(|node| node.id.is_none() || node.messages > 0)
+                    .collect();
+                if let Some(chosen) = nodes
+                    .iter()
+                    .find(|node| node.id.is_some() && node.id == self.place.folder)
+                {
+                    folder = Some(chosen.path.clone());
                 }
+                folders.insert(account.id, nodes);
             }
             (accounts, folders, folder)
         };
@@ -580,11 +604,12 @@ impl MainView {
 
     /// Re-reads accounts and folders after the archive has changed.
     fn reload_folders(&mut self, cx: &mut Context<Self>) {
-        let (items, pending) = {
+        let ((items, rows), pending) = {
             let archive = self.archive.borrow();
             (tree_items(&archive), pending_folders(&archive))
         };
         self.pending = pending;
+        self.tree_rows = Rc::new(rows);
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
     }
 
@@ -965,8 +990,25 @@ impl MainView {
                         .child(
                             Button::new(SharedString::from(format!("attachment-{index}")))
                                 .small()
-                                .icon(Icon::new(file_icon(name)))
-                                .label(format!("{name} · {}", readable_size(*size)))
+                                .child({
+                                    let (kind, colour) = file_badge(name);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(colour))
+                                                .text_color(rgb(0xFFFFFF))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(kind),
+                                        )
+                                        .child(format!("{name} · {}", readable_size(*size)))
+                                })
                                 .tooltip(if opens { "Otvori" } else { "Spremi kao…" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_attachment(index, cx)
@@ -1067,48 +1109,146 @@ impl MainView {
     }
 }
 
-/// One node per account, with its archived folders below it.
-fn tree_items(archive: &Archive) -> Vec<TreeItem> {
-    let mut items = vec![TreeItem::new(Place::default().tree_id(), "Sve poruke")];
-    for account in archive.accounts().unwrap_or_default() {
-        let place = Place {
-            account: Some(account.id),
-            folder: None,
-        };
-        let mut node = TreeItem::new(place.tree_id(), account_label(&account)).expanded(true);
-        for folder in archive.folders(account.id).unwrap_or_default() {
-            let place = Place {
-                account: Some(account.id),
-                folder: Some(folder.id),
-            };
-            let count = archive
+/// How a row of the tree is drawn, beyond its name.
+#[derive(Debug, Clone)]
+struct TreeRow {
+    icon: assets::IconName,
+    /// How far in the row sits: accounts at 0, their folders below.
+    depth: usize,
+    /// Messages in the folder; `None` for rows that are not folders.
+    messages: Option<u64>,
+    /// Accounts stand out from their folders.
+    strong: bool,
+}
+
+type TreeRows = Rc<HashMap<SharedString, TreeRow>>;
+
+/// The folders of an account that the tree and the restore screen list, in
+/// the order and hierarchy of a mail program.
+fn account_folders(archive: &Archive, account: i64) -> Vec<FolderNode> {
+    let folders = archive
+        .folders(account)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|folder| {
+            let messages = archive
                 .count(&Query {
                     folder: Some(folder.id),
                     ..Query::default()
                 })
                 .unwrap_or(0);
-            if count == 0 && !folder.selected {
-                continue;
-            }
-            let label = format!("{} ({count})", imap::display_name(&folder.path));
-            node = node.child(TreeItem::new(place.tree_id(), label));
+            // A folder that is neither archived nor has anything in the
+            // archive would only be clutter.
+            (messages > 0 || folder.selected).then(|| FolderInfo {
+                id: folder.id,
+                shown: imap::display_name(&folder.path),
+                path: folder.path,
+                delimiter: folder.delimiter,
+                special_use: folder.special_use,
+                messages,
+            })
+        })
+        .collect();
+    folders::arrange(folders)
+}
+
+/// One row per account with its folders below it, and how to draw each.
+///
+/// The rows are a flat list that is merely drawn as a tree: clicking a folder
+/// that has subfolders should select it, not fold it away.
+fn tree_items(archive: &Archive) -> (Vec<TreeItem>, HashMap<SharedString, TreeRow>) {
+    let mut rows = HashMap::new();
+    let mut items = Vec::new();
+    let mut add = |id: String, label: String, row: TreeRow| {
+        let id: SharedString = id.into();
+        rows.insert(id.clone(), row);
+        items.push(TreeItem::new(id, label));
+    };
+    add(
+        Place::default().tree_id(),
+        "Sve poruke".to_owned(),
+        TreeRow {
+            icon: assets::IconName::Mails,
+            depth: 0,
+            messages: None,
+            strong: false,
+        },
+    );
+    for account in archive.accounts().unwrap_or_default() {
+        let place = Place {
+            account: Some(account.id),
+            folder: None,
+        };
+        add(
+            place.tree_id(),
+            account_label(&account),
+            TreeRow {
+                icon: assets::IconName::Mailbox,
+                depth: 0,
+                messages: None,
+                strong: true,
+            },
+        );
+        for node in account_folders(archive, account.id) {
+            let id = match node.id {
+                Some(folder) => Place {
+                    account: Some(account.id),
+                    folder: Some(folder),
+                }
+                .tree_id(),
+                // A level that is not a folder itself; it shows the account's mail.
+                None => format!("group:{}:{}", account.id, node.path),
+            };
+            add(
+                id,
+                node.name,
+                TreeRow {
+                    icon: node.role.icon(),
+                    depth: node.depth + 1,
+                    messages: node.id.map(|_| node.messages),
+                    strong: false,
+                },
+            );
         }
-        items.push(node);
     }
-    items
+    (items, rows)
 }
 
 impl Render for MainView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let folders = tree(&self.tree, move |ix, entry, selected, _, _| {
+        let rows = self.tree_rows.clone();
+        let folders = tree(&self.tree, move |ix, entry, selected, _, cx| {
             let id = entry.item().id.clone();
             let view = view.clone();
+            let row = rows.get(&id);
+            let muted = cx.theme().muted_foreground;
+            let icon = row.map_or(assets::IconName::Folder, |row| row.icon);
+            let mut name = div().flex_1().truncate().child(entry.item().label.clone());
+            if row.is_some_and(|row| row.strong) {
+                name = name.font_weight(FontWeight::SEMIBOLD);
+            }
+            let mut line = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(Icon::new(icon).small())
+                // One line per item: a long name is cut short, not wrapped.
+                .child(name);
+            if let Some(messages) = row.and_then(|row| row.messages) {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(messages.to_string()),
+                );
+            }
             ListItem::new(ix)
                 .selected(selected)
-                .pl(px(12. + 16. * entry.depth() as f32))
-                // One line per item: a long name is cut short, not wrapped.
-                .child(div().w_full().truncate().child(entry.item().label.clone()))
+                .pl(px(8. + 18. * row.map_or(0, |row| row.depth) as f32))
+                .child(line)
                 .on_click(move |_, _, cx| {
                     let place = Place::from_tree_id(&id);
                     view.update(cx, |this, cx| this.select_place(place, cx))
@@ -1277,7 +1417,7 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
 fn main() {
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
     let opened = open_archive();
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::*;
 use imapbro_core::archive::{Account, Scope};
 use imapbro_core::restore::Request;
 
+use crate::folders::FolderNode;
 use crate::jobs::{self, JobUpdate, PlanRow};
 use crate::{account_label, readable_size};
 
@@ -20,27 +22,6 @@ pub enum RestoreEvent {
     Closed,
     /// A restore ran, so the archive has new entries in its restore log.
     Restored,
-}
-
-/// A folder of the source account that can be restored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FolderChoice {
-    /// The folder name as stored in the archive.
-    pub path: String,
-    /// The name as people read it.
-    pub shown: String,
-    /// SPECIAL-USE role such as `\Trash`, if the server declared one.
-    pub role: Option<String>,
-    /// Messages archived from the folder.
-    pub messages: u64,
-}
-
-impl FolderChoice {
-    /// Whether the folder is left out unless the user asks for it: nobody
-    /// wants their spam and their deleted mail back by default.
-    fn off_by_default(&self) -> bool {
-        matches!(self.role.as_deref(), Some("\\Junk" | "\\Trash"))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +35,7 @@ pub struct RestoreView {
     dir: PathBuf,
     accounts: Vec<Account>,
     /// The folders of each account, by account id.
-    folders: HashMap<i64, Vec<FolderChoice>>,
+    folders: HashMap<i64, Vec<FolderNode>>,
     source: i64,
     destination: i64,
     /// The folders of the source account to restore, by stored name.
@@ -97,11 +78,12 @@ fn parse_local_time(text: &str) -> Option<i64> {
         .map(|local| local.timestamp())
 }
 
-/// The folders restored unless the user changes the selection.
-fn default_choice(folders: &[FolderChoice]) -> BTreeSet<String> {
+/// The folders restored unless the user changes the selection: all but the
+/// ones for spam and deleted mail.
+fn default_choice(folders: &[FolderNode]) -> BTreeSet<String> {
     folders
         .iter()
-        .filter(|folder| !folder.off_by_default())
+        .filter(|folder| folder.id.is_some() && !folder.role.off_by_default())
         .map(|folder| folder.path.clone())
         .collect()
 }
@@ -112,7 +94,7 @@ impl RestoreView {
     pub fn new(
         dir: PathBuf,
         accounts: Vec<Account>,
-        folders: HashMap<i64, Vec<FolderChoice>>,
+        folders: HashMap<i64, Vec<FolderNode>>,
         account: Option<i64>,
         folder: Option<String>,
         window: &mut Window,
@@ -163,7 +145,7 @@ impl RestoreView {
         }
     }
 
-    fn source_folders(&self) -> &[FolderChoice] {
+    fn source_folders(&self) -> &[FolderNode] {
         self.folders.get(&self.source).map_or(&[], Vec::as_slice)
     }
 
@@ -200,7 +182,7 @@ impl RestoreView {
         let folders: Vec<String> = self
             .source_folders()
             .iter()
-            .filter(|folder| self.chosen.contains(&folder.path))
+            .filter(|folder| folder.id.is_some() && self.chosen.contains(&folder.path))
             .map(|folder| folder.path.clone())
             .collect();
         if folders.is_empty() {
@@ -290,71 +272,179 @@ impl RestoreView {
         row
     }
 
-    /// The source account's folders as switches, plus all-or-nothing buttons.
-    fn render_folders(&self, cx: &mut Context<Self>) -> Div {
+    /// A row of a tree: something to click, indented by its depth.
+    fn tree_row(
+        &self,
+        id: impl Into<ElementId>,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .pl(px(8. + 20. * depth as f32))
+            .pr_2()
+            .rounded_sm()
+            .hover(|style| style.bg(cx.theme().secondary))
+    }
+
+    /// The accounts with a mark on the chosen one; `tree` adds the folders of
+    /// the source account below it.
+    fn render_accounts(
+        &self,
+        prefix: &'static str,
+        chosen: i64,
+        set: fn(&mut Self, i64),
+        with_folders: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .p_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md();
+        for account in &self.accounts {
+            let id = account.id;
+            let is_chosen = id == chosen;
+            let mark = if is_chosen {
+                gpui_kit::assets::IconName::CircleDot
+            } else {
+                gpui_kit::assets::IconName::Circle
+            };
+            let mut name = div().flex_1().truncate().child(account_label(account));
+            if is_chosen {
+                name = name.font_weight(FontWeight::SEMIBOLD);
+            }
+            let mut row = self
+                .tree_row(SharedString::from(format!("{prefix}-{id}")), 0, cx)
+                .child(Icon::new(mark).small().text_color(if is_chosen {
+                    cx.theme().foreground
+                } else {
+                    muted
+                }))
+                .child(Icon::new(gpui_kit::assets::IconName::Mailbox).small())
+                .child(name);
+            if !self.working {
+                row = row
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        set(this, id);
+                        this.changed(cx);
+                    }));
+            }
+            list = list.child(row);
+            if with_folders && is_chosen {
+                list = list.children(self.render_folder_rows(cx));
+            }
+        }
+        list
+    }
+
+    /// The source account's folders as a tree with a tick box each.
+    fn render_folder_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let muted = cx.theme().muted_foreground;
         let folders = self.source_folders();
         if folders.is_empty() {
-            return div()
-                .text_color(muted)
-                .child("Iz ovog računa još ništa nije arhivirano.");
+            return vec![
+                div()
+                    .pl(px(48.))
+                    .py_1()
+                    .text_color(muted)
+                    .child("Iz ovog računa još ništa nije arhivirano.")
+                    .into_any_element(),
+            ];
         }
-        let mut row = div().flex().flex_wrap().gap_2();
-        for (index, folder) in folders.iter().enumerate() {
-            let path = folder.path.clone();
-            let mut button = Button::new(SharedString::from(format!("folder-{index}")))
-                .label(format!("{} ({})", folder.shown, folder.messages))
-                .disabled(self.working)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.chosen.remove(&path) {
-                        this.chosen.insert(path.clone());
-                    }
-                    this.changed(cx);
-                }));
-            if self.chosen.contains(&folder.path) {
-                button = button.primary();
-            }
-            row = row.child(button);
-        }
-        let all: BTreeSet<String> = folders.iter().map(|folder| folder.path.clone()).collect();
+        folders
+            .iter()
+            .enumerate()
+            .map(|(index, folder)| {
+                let mut row = self.tree_row(
+                    SharedString::from(format!("folder-row-{index}")),
+                    folder.depth + 1,
+                    cx,
+                );
+                if folder.id.is_some() {
+                    let path = folder.path.clone();
+                    row = row.child(
+                        Checkbox::new(SharedString::from(format!("folder-{index}")))
+                            .checked(self.chosen.contains(&folder.path))
+                            .disabled(self.working)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if *checked {
+                                    this.chosen.insert(path.clone());
+                                } else {
+                                    this.chosen.remove(&path);
+                                }
+                                this.changed(cx);
+                            })),
+                    );
+                } else {
+                    // A level that only groups folders has nothing to tick.
+                    row = row.child(div().w(px(16.)).flex_none());
+                }
+                row = row
+                    .child(Icon::new(folder.role.icon()).small())
+                    .child(div().flex_1().truncate().child(folder.name.clone()));
+                if folder.id.is_some() {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("{} poruka", folder.messages)),
+                    );
+                }
+                row.into_any_element()
+            })
+            .collect()
+    }
+
+    /// All-or-nothing buttons and a count for the folder tree.
+    fn render_folder_tools(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let folders = self.source_folders();
+        let all: BTreeSet<String> = folders
+            .iter()
+            .filter(|folder| folder.id.is_some())
+            .map(|folder| folder.path.clone())
+            .collect();
+        let total = all.len();
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_2()
-            .child(row)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("folders-all")
-                            .small()
-                            .ghost()
-                            .label("Označi sve")
-                            .disabled(self.working)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.chosen = all.clone();
-                                this.changed(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("folders-none")
-                            .small()
-                            .ghost()
-                            .label("Poništi sve")
-                            .disabled(self.working)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chosen.clear();
-                                this.changed(cx);
-                            })),
-                    )
-                    .child(div().text_sm().text_color(muted).child(format!(
-                        "Odabrano mapa: {} od {}. Neželjena pošta i smeće nisu odabrani dok ih sami ne označite.",
-                        self.chosen.len(),
-                        folders.len()
-                    ))),
+                Button::new("folders-all")
+                    .small()
+                    .ghost()
+                    .label("Označi sve")
+                    .disabled(self.working)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chosen = all.clone();
+                        this.changed(cx);
+                    })),
             )
+            .child(
+                Button::new("folders-none")
+                    .small()
+                    .ghost()
+                    .label("Poništi sve")
+                    .disabled(self.working)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chosen.clear();
+                        this.changed(cx);
+                    })),
+            )
+            .child(div().text_sm().text_color(muted).child(format!(
+                "Odabrano mapa: {} od {total}. Neželjena pošta i smeće nisu odabrani dok ih sami ne označite.",
+                self.chosen.len()
+            )))
     }
 
     fn render_plan(&self, rows: &[PlanRow], cx: &mut Context<Self>) -> Div {
@@ -433,11 +523,6 @@ impl RestoreView {
 impl Render for RestoreView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let accounts: Vec<(i64, SharedString)> = self
-            .accounts
-            .iter()
-            .map(|account| (account.id, account_label(account).into()))
-            .collect();
         let section = |title: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(title);
 
         let mut form = div()
@@ -454,24 +539,23 @@ impl Render for RestoreView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Vraćanje pošte na poslužitelj"),
             )
-            .child(section("Iz arhive računa"))
-            .child(self.choice(
+            .child(section("Što se vraća"))
+            .child(div().max_w(px(620.)).child(self.render_accounts(
                 "source",
-                accounts.clone(),
                 self.source,
                 Self::set_source,
+                true,
                 cx,
-            ))
-            .child(section("Mape koje se vraćaju"))
-            .child(self.render_folders(cx))
+            )))
+            .child(self.render_folder_tools(cx))
             .child(section("Na račun"))
-            .child(self.choice(
+            .child(div().max_w(px(620.)).child(self.render_accounts(
                 "destination",
-                accounts,
                 self.destination,
                 |this, id| this.destination = id,
+                false,
                 cx,
-            ))
+            )))
             .child(div().text_sm().text_color(muted).child(
                 "Poruke koje su već na odredištu se preskaču, pa se vraćanje može ponoviti.",
             ))
@@ -536,7 +620,8 @@ impl Render for RestoreView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would bring in GPUI's own `test` attribute.
-    use super::{FolderChoice, default_choice, parse_local_time};
+    use super::{default_choice, parse_local_time};
+    use crate::folders::{FolderInfo, arrange};
     use chrono::{Local, TimeZone};
 
     #[test]
@@ -570,21 +655,23 @@ mod tests {
 
     #[test]
     fn junk_and_trash_are_left_out_unless_asked_for() {
-        let folder = |path: &str, role: Option<&str>| FolderChoice {
+        let folder = |id: i64, path: &str, role: Option<&str>| FolderInfo {
+            id,
             path: path.to_owned(),
             shown: path.to_owned(),
-            role: role.map(str::to_owned),
+            delimiter: Some("/".to_owned()),
+            special_use: role.map(str::to_owned),
             messages: 1,
         };
-        let folders = [
-            folder("INBOX", None),
-            folder("Sent", Some("\\Sent")),
-            folder("Junk", Some("\\Junk")),
-            folder("Trash", Some("\\Trash")),
-            // Only the server's word counts, not the name.
-            folder("Spam stari", None),
-        ];
+        let folders = arrange(vec![
+            folder(1, "INBOX", None),
+            folder(2, "Poslano", Some("\\Sent")),
+            folder(3, "Kanta", Some("\\Junk")),
+            folder(4, "Trash", None),
+            folder(5, "Projekti/Kuća", None),
+        ]);
         let chosen: Vec<String> = default_choice(&folders).into_iter().collect();
-        assert_eq!(chosen, vec!["INBOX", "Sent", "Spam stari"]);
+        // "Projekti" only groups a folder, so it is not something to restore.
+        assert_eq!(chosen, vec!["INBOX", "Poslano", "Projekti/Kuća"]);
     }
 }
