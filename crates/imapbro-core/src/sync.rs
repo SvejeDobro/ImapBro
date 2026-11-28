@@ -8,8 +8,9 @@
 //! interrupted sync continues where it stopped.
 
 use crate::Archive;
-use crate::archive::{ArchiveError, Batch, Event, Folder, now};
-use crate::imap::{Connection, ImapError, RemoteMessage};
+use crate::archive::{Account, ArchiveError, Batch, Event, Folder, now};
+use crate::imap::{Connection, ImapError, RemoteMessage, Server};
+use crate::search::IndexProgress;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -65,6 +66,135 @@ pub struct Progress {
 pub struct FolderOutcome {
     pub folder: Folder,
     pub result: Result<FolderReport, SyncError>,
+}
+
+/// What a sync of the whole archive is doing, as it happens.
+#[derive(Debug)]
+pub enum Update<'a> {
+    AccountStarted(&'a Account),
+    /// The account could not be reached or logged in to; its folders are
+    /// skipped.
+    AccountFailed {
+        account: &'a Account,
+        error: String,
+    },
+    /// The account has no folder marked for archiving.
+    NothingSelected(&'a Account),
+    FolderProgress {
+        folder: &'a Folder,
+        progress: Progress,
+    },
+    FolderFinished {
+        folder: &'a Folder,
+        report: FolderReport,
+    },
+    FolderFailed {
+        folder: &'a Folder,
+        error: String,
+    },
+    Indexing(IndexProgress),
+}
+
+/// Totals of a sync of the whole archive.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub fetched: u64,
+    pub fetched_bytes: u64,
+    pub flags_changed: u64,
+    pub gone: u64,
+    /// Accounts and folders that could not be synced.
+    pub failures: u64,
+    pub indexed: u64,
+}
+
+/// Syncs every account of the archive (or only one), then indexes what was
+/// fetched. `password` supplies each account's password, or says why there is
+/// none. Failures of single accounts and folders are reported through `update`
+/// and counted; only a failure of the archive itself is returned as an error.
+pub async fn sync_archive(
+    archive: &mut Archive,
+    only: Option<i64>,
+    password: &dyn Fn(&Account) -> Result<String, String>,
+    options: &SyncOptions,
+    update: &mut dyn FnMut(Update<'_>),
+) -> Result<Summary, SyncError> {
+    let mut summary = Summary::default();
+    for account in archive.accounts()? {
+        if only.is_some_and(|id| id != account.id) {
+            continue;
+        }
+        update(Update::AccountStarted(&account));
+        let connected = match password(&account) {
+            Ok(password) => {
+                Connection::connect(&Server::for_account(&account), &account.username, &password)
+                    .await
+                    .map_err(|error| crate::error_chain(&error))
+            }
+            Err(reason) => Err(reason),
+        };
+        let mut connection = match connected {
+            Ok(connection) => connection,
+            Err(error) => {
+                summary.failures += 1;
+                update(Update::AccountFailed {
+                    account: &account,
+                    error,
+                });
+                continue;
+            }
+        };
+
+        let outcomes = sync_account(
+            archive,
+            &mut connection,
+            account.id,
+            options,
+            &mut |folder, progress| update(Update::FolderProgress { folder, progress }),
+        )
+        .await;
+        match outcomes {
+            Err(SyncError::Archive(error)) => return Err(SyncError::Archive(error)),
+            Err(error) => {
+                summary.failures += 1;
+                update(Update::AccountFailed {
+                    account: &account,
+                    error: crate::error_chain(&error),
+                });
+            }
+            Ok(outcomes) => {
+                if outcomes.is_empty() {
+                    update(Update::NothingSelected(&account));
+                }
+                for outcome in outcomes {
+                    match outcome.result {
+                        Ok(report) => {
+                            summary.fetched += report.fetched;
+                            summary.fetched_bytes += report.fetched_bytes;
+                            summary.flags_changed += report.flags_changed;
+                            summary.gone += report.gone;
+                            update(Update::FolderFinished {
+                                folder: &outcome.folder,
+                                report,
+                            });
+                        }
+                        Err(SyncError::Archive(error)) => return Err(SyncError::Archive(error)),
+                        Err(error) => {
+                            summary.failures += 1;
+                            update(Update::FolderFailed {
+                                folder: &outcome.folder,
+                                error: crate::error_chain(&error),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let _ = connection.logout().await;
+    }
+
+    let indexed = archive.index_pending(&mut |progress| update(Update::Indexing(progress)))?;
+    summary.indexed = indexed.indexed;
+    Ok(summary)
 }
 
 /// Syncs every selected folder of an account.

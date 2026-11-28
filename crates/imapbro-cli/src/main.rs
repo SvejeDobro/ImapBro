@@ -9,7 +9,7 @@ use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
 use imapbro_core::pack::{PackStore, TailAction};
 use imapbro_core::restore;
 use imapbro_core::search::Query;
-use imapbro_core::sync::{self, SyncOptions};
+use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::{Archive, PACKS_DIR, credentials, message};
 
 /// Environment variable that supplies the account password, for scripts.
@@ -74,8 +74,6 @@ enum Command {
         /// Only this account
         #[arg(long)]
         account: Option<i64>,
-        #[command(flatten)]
-        connection: ConnectionOptions,
     },
     /// Bring the search index up to date
     ///
@@ -296,11 +294,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             all,
             remove,
         } => select(&archive, account, &folders, all, !remove),
-        Command::Sync {
-            archive,
-            account,
-            connection,
-        } => block_on(sync_archive(&archive, account, connection.certificates())),
+        Command::Sync { archive, account } => block_on(sync_archive(&archive, account)),
         Command::Restore {
             archive,
             from,
@@ -579,85 +573,68 @@ fn select(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn sync_archive(
-    dir: &Path,
-    only: Option<i64>,
-    certificates: CertificateCheck,
-) -> Result<ExitCode> {
+async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
     let mut archive = open(dir)?;
-    let mut clean = report_recovery(&archive);
-    let accounts: Vec<Account> = archive
+    let clean = report_recovery(&archive);
+    if !archive
         .accounts()?
-        .into_iter()
-        .filter(|account| only.is_none_or(|id| account.id == id))
-        .collect();
-    if accounts.is_empty() {
+        .iter()
+        .any(|account| only.is_none_or(|id| account.id == id))
+    {
         bail!("there is no account to sync");
     }
 
-    for account in accounts {
-        println!("{}:", account.name);
-        let mut connection = match connect(&account, certificates).await {
-            Ok(connection) => connection,
-            Err(error) => {
-                eprintln!("  error: {error:#}");
-                clean = false;
-                continue;
+    let password = |account: &Account| match std::env::var(PASSWORD_VARIABLE) {
+        Ok(password) => Ok(password),
+        Err(_) => credentials::load_password(&account.host, account.port, &account.username)
+            .map_err(|error| imapbro_core::error_chain(&error))?
+            .ok_or_else(|| format!("no stored password; set {PASSWORD_VARIABLE}")),
+    };
+    let summary = sync::sync_archive(
+        &mut archive,
+        only,
+        &password,
+        &SyncOptions::default(),
+        &mut |update| match update {
+            Update::AccountStarted(account) => println!("{}:", account.name),
+            Update::AccountFailed { error, .. } => eprintln!("  error: {error}"),
+            Update::NothingSelected(_) => {
+                println!("  no folders are selected; choose some with `imapbro select`");
             }
-        };
-        let outcomes = sync::sync_account(
-            &mut archive,
-            &mut connection,
-            account.id,
-            &SyncOptions::default(),
-            &mut |folder, progress| {
-                eprintln!(
-                    "  {}: {}/{}",
+            Update::FolderProgress { folder, progress } => eprintln!(
+                "  {}: {}/{}",
+                imap::display_name(&folder.path),
+                progress.fetched,
+                progress.to_fetch
+            ),
+            Update::FolderFinished { folder, report } => {
+                let rescanned = if report.uidvalidity_changed {
+                    ", folder was recreated on the server"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {}: {} new ({} bytes), {} flag changes, {} gone from the server{rescanned}",
                     imap::display_name(&folder.path),
-                    progress.fetched,
-                    progress.to_fetch
+                    report.fetched,
+                    report.fetched_bytes,
+                    report.flags_changed,
+                    report.gone
                 );
-            },
-        )
-        .await;
-        match outcomes {
-            Err(error) => {
-                eprintln!("  error: {:#}", anyhow::Error::from(error));
-                clean = false;
             }
-            Ok(outcomes) => {
-                if outcomes.is_empty() {
-                    println!("  no folders are selected; choose some with `imapbro select`");
-                }
-                for outcome in outcomes {
-                    let name = imap::display_name(&outcome.folder.path);
-                    match outcome.result {
-                        Ok(report) => {
-                            let rescanned = if report.uidvalidity_changed {
-                                ", folder was recreated on the server"
-                            } else {
-                                ""
-                            };
-                            println!(
-                                "  {name}: {} new ({} bytes), {} flag changes, {} gone from the server{rescanned}",
-                                report.fetched,
-                                report.fetched_bytes,
-                                report.flags_changed,
-                                report.gone
-                            );
-                        }
-                        Err(error) => {
-                            eprintln!("  {name}: error: {:#}", anyhow::Error::from(error));
-                            clean = false;
-                        }
-                    }
-                }
+            Update::FolderFailed { folder, error } => {
+                eprintln!("  {}: error: {error}", imap::display_name(&folder.path));
             }
-        }
-        let _ = connection.logout().await;
+            Update::Indexing(progress) => {
+                eprintln!("  indexing: {}/{}", progress.indexed, progress.to_index);
+            }
+        },
+    )
+    .await?;
+    if summary.indexed > 0 {
+        println!("Indexed {} messages for search.", summary.indexed);
     }
-    index_new_messages(&mut archive)?;
-    Ok(exit_code(clean))
+    Ok(exit_code(clean && summary.failures == 0))
 }
 
 /// Indexes what is not indexed yet and says how much that was.

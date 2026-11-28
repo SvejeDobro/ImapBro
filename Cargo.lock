@@ -3744,8 +3744,10 @@ name = "imapbro-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures",
  "gpui-kit",
  "imapbro-core",
+ "tokio",
 ]
 
 [[package]]

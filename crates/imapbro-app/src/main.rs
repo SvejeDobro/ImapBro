@@ -2,20 +2,29 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod jobs;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use chrono::{Local, TimeZone};
+use futures::StreamExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
-use gpui_kit::component::{ActiveTheme as _, TitleBar, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, TitleBar, h_resizable, resizable_panel, v_resizable,
+};
 use gpui_kit::*;
+use imapbro_core::archive::ArchiveError;
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
-use imapbro_core::{Archive, imap};
+use imapbro_core::{Archive, error_chain, imap};
+
+use crate::jobs::JobUpdate;
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -200,7 +209,9 @@ struct Start {
 }
 
 struct MainView {
+    /// The archive, open for reading. Jobs write through their own handle.
     archive: SharedArchive,
+    dir: PathBuf,
     title: SharedString,
     tree: Entity<TreeState>,
     table: Entity<TableState<Messages>>,
@@ -209,12 +220,20 @@ struct MainView {
     preview: Option<Preview>,
     /// Shown instead of the result count when the query cannot be read.
     problem: Option<SharedString>,
+    /// Whether a job is changing the archive right now.
+    working: bool,
+    /// What the running job is doing, or how the last one ended.
+    job_status: Option<SharedString>,
+    /// What went wrong in the running or last job.
+    job_problems: Vec<SharedString>,
+    _job: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl MainView {
     fn new(
         archive: Archive,
+        dir: PathBuf,
         title: SharedString,
         start: Start,
         window: &mut Window,
@@ -249,6 +268,7 @@ impl MainView {
 
         let mut view = Self {
             archive,
+            dir,
             title,
             tree,
             table,
@@ -256,6 +276,10 @@ impl MainView {
             place: Place::default(),
             preview: None,
             problem: None,
+            working: false,
+            job_status: None,
+            job_problems: Vec::new(),
+            _job: None,
             _subscriptions: subscriptions,
         };
         if start.search.is_some() {
@@ -267,6 +291,42 @@ impl MainView {
             view.open_message(row, cx);
         }
         view
+    }
+
+    /// Fetches new mail for every account, in the background.
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        self.working = true;
+        self.job_status = Some("Sinkronizacija…".into());
+        self.job_problems.clear();
+        let mut updates = jobs::spawn_sync(self.dir.clone());
+        self._job = Some(cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.next().await {
+                let delivered = this.update(cx, |this, cx| this.job_update(update, cx));
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn job_update(&mut self, update: JobUpdate, cx: &mut Context<Self>) {
+        match update {
+            JobUpdate::Status(status) => self.job_status = Some(status.into()),
+            JobUpdate::Problem(problem) => self.job_problems.push(problem.into()),
+            JobUpdate::Finished(summary) => {
+                self.working = false;
+                self.job_status = Some(summary.into());
+                // Show what the job brought in.
+                let items = tree_items(&self.archive.borrow());
+                self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
+                self.refresh_list(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn select_place(&mut self, place: Place, cx: &mut Context<Self>) {
@@ -331,6 +391,25 @@ impl MainView {
             }),
         };
         cx.notify();
+    }
+
+    /// The strip at the bottom that says what a job is doing or how it ended.
+    fn render_job_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let status = self.job_status.clone()?;
+        let mut bar = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(div().text_color(cx.theme().muted_foreground).child(status));
+        for problem in &self.job_problems {
+            bar = bar.child(div().text_color(cx.theme().red).child(problem.clone()));
+        }
+        Some(bar)
     }
 
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -482,6 +561,12 @@ impl Render for MainView {
                             .text_sm()
                             .text_color(status_color)
                             .child(status),
+                    )
+                    .child(
+                        Button::new("sync")
+                            .label("Sinkroniziraj")
+                            .disabled(self.working)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
                     ),
             )
             .child(
@@ -509,6 +594,7 @@ impl Render for MainView {
                         ),
                 ),
             )
+            .children(self.render_job_bar(cx))
     }
 }
 
@@ -539,7 +625,7 @@ impl Render for Problem {
 /// Opens the archive named on the command line and brings its index up to date.
 ///
 /// Usage: `imapbro-app <archive> [--search TEXT] [--select ROW]`.
-fn open_archive() -> Result<(Archive, SharedString, Start), String> {
+fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
     let mut path = None;
     let mut start = Start::default();
     let mut arguments = std::env::args_os().skip(1);
@@ -559,16 +645,30 @@ fn open_archive() -> Result<(Archive, SharedString, Start), String> {
         }
     }
     let path = path.ok_or("Pokrenite s putanjom arhive: imapbro-app <mapa arhive>")?;
-    let mut archive = Archive::open(&path)
-        .map_err(|error| format!("Arhivu {} nije moguće otvoriti: {error}", path.display()))?;
-    archive
-        .index_pending(&mut |_| {})
-        .map_err(|error| format!("Indeks pretrage nije moguće osvježiti: {error}"))?;
-    Ok((
-        archive,
-        format!("ImapBro — {}", path.display()).into(),
-        start,
-    ))
+    let cannot_open = |error: ArchiveError| {
+        format!(
+            "Arhivu {} nije moguće otvoriti: {}",
+            path.display(),
+            error_chain(&error)
+        )
+    };
+    // Bring the archive up to date as a writer, then let go of it: the window
+    // only reads. If another process is writing, read what there is.
+    match Archive::open(&path) {
+        Ok(mut writer) => {
+            writer.index_pending(&mut |_| {}).map_err(|error| {
+                format!(
+                    "Indeks pretrage nije moguće osvježiti: {}",
+                    error_chain(&error)
+                )
+            })?;
+        }
+        Err(ArchiveError::Locked) => {}
+        Err(error) => return Err(cannot_open(error)),
+    }
+    let archive = Archive::open_read_only(&path).map_err(cannot_open)?;
+    let title = format!("ImapBro — {}", path.display()).into();
+    Ok((archive, path, title, start))
 }
 
 fn main() {
@@ -584,9 +684,9 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened_window = match opened {
-            Ok((archive, title, start)) => open_window(options, cx, |window, cx| {
+            Ok((archive, dir, title, start)) => open_window(options, cx, |window, cx| {
                 window.set_window_title(&title);
-                cx.new(|cx| MainView::new(archive, title, start, window, cx))
+                cx.new(|cx| MainView::new(archive, dir, title, start, window, cx))
             })
             .map(|_| ()),
             Err(problem) => open_window(options, cx, |window, cx| {
