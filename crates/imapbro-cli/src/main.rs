@@ -2,14 +2,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use clap::{Args, Parser, Subcommand};
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Scope, Security, now};
 use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
 use imapbro_core::pack::{PackStore, TailAction};
 use imapbro_core::restore;
+use imapbro_core::search::Query;
 use imapbro_core::sync::{self, SyncOptions};
-use imapbro_core::{Archive, PACKS_DIR, credentials};
+use imapbro_core::{Archive, PACKS_DIR, credentials, message};
 
 /// Environment variable that supplies the account password, for scripts.
 const PASSWORD_VARIABLE: &str = "IMAPBRO_PASSWORD";
@@ -75,6 +76,49 @@ enum Command {
         account: Option<i64>,
         #[command(flatten)]
         connection: ConnectionOptions,
+    },
+    /// Bring the search index up to date
+    ///
+    /// `sync` does this on its own; this is for after `rebuild`.
+    Index {
+        /// Archive directory
+        archive: PathBuf,
+        /// Throw the index away and build it again from every message
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Find messages, newest first
+    ///
+    /// Words match anywhere, ignoring case and diacritics. Narrow with
+    /// from:, to:, subject:, file:, has:attachment, since:2026-01-31 and
+    /// before:2026-02-28; put a phrase in quotes. No query lists everything.
+    Search {
+        /// Archive directory
+        archive: PathBuf,
+        /// What to look for
+        query: Vec<String>,
+        /// Only messages of this account
+        #[arg(long)]
+        account: Option<i64>,
+        /// Only messages of this folder of the account
+        #[arg(long, value_name = "NAME", requires = "account")]
+        folder: Option<String>,
+        /// Most messages to show
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        /// Print only how many messages match
+        #[arg(long)]
+        count: bool,
+    },
+    /// Show one message, or save it as an .eml file
+    Show {
+        /// Archive directory
+        archive: PathBuf,
+        /// The message's id, or its beginning, as printed by `search`
+        message: String,
+        /// Write the original message to this file instead of showing it
+        #[arg(long, value_name = "FILE")]
+        eml: Option<PathBuf>,
     },
     /// Put archived mail back on a server
     ///
@@ -276,6 +320,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 connection.certificates(),
             ))
         }
+        Command::Index { archive, rebuild } => index(&archive, rebuild),
+        Command::Search {
+            archive,
+            query,
+            account,
+            folder,
+            limit,
+            count,
+        } => search(
+            &archive,
+            &query.join(" "),
+            account,
+            folder.as_deref(),
+            limit,
+            count,
+        ),
+        Command::Show {
+            archive,
+            message,
+            eml,
+        } => show(&archive, &message, eml.as_deref()),
         Command::Verify { archive } => verify(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
     }
@@ -530,7 +595,126 @@ async fn sync_archive(
         }
         let _ = connection.logout().await;
     }
+    index_new_messages(&mut archive)?;
     Ok(exit_code(clean))
+}
+
+/// Indexes what is not indexed yet and says how much that was.
+fn index_new_messages(archive: &mut Archive) -> Result<()> {
+    let report = archive.index_pending(&mut |progress| {
+        eprintln!("  indexing: {}/{}", progress.indexed, progress.to_index);
+    })?;
+    if report.indexed > 0 {
+        println!("Indexed {} messages for search.", report.indexed);
+    }
+    if report.unreadable > 0 {
+        eprintln!(
+            "{} messages could not be read from the archive; run `imapbro verify`",
+            report.unreadable
+        );
+    }
+    Ok(())
+}
+
+fn index(dir: &Path, rebuild: bool) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let clean = report_recovery(&archive);
+    if rebuild {
+        archive.reset_index()?;
+    }
+    if archive.unindexed()? == 0 {
+        println!("The search index is up to date.");
+    } else {
+        index_new_messages(&mut archive)?;
+    }
+    Ok(exit_code(clean))
+}
+
+fn local_time(unix_seconds: Option<i64>) -> String {
+    unix_seconds
+        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "                ".to_owned())
+}
+
+fn search(
+    dir: &Path,
+    input: &str,
+    account: Option<i64>,
+    folder: Option<&str>,
+    limit: u32,
+    count_only: bool,
+) -> Result<ExitCode> {
+    let archive = open(dir)?;
+    let mut query = Query::parse(input)?;
+    query.account = account;
+    if let (Some(account), Some(name)) = (account, folder) {
+        let found = archive
+            .folders(account)?
+            .into_iter()
+            .find(|folder| folder.path == name || imap::display_name(&folder.path) == name)
+            .with_context(|| format!("account {account} has no folder named {name:?}"))?;
+        query.folder = Some(found.id);
+    }
+
+    let pending = archive.unindexed()?;
+    if pending > 0 {
+        eprintln!("note: {pending} messages are not indexed yet; run `imapbro index`");
+    }
+    let total = archive.count(&query)?;
+    if count_only {
+        println!("{total}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for hit in archive.search(&query, limit, 0)? {
+        let clip = if hit.attachments > 0 { "@" } else { " " };
+        println!(
+            "{}  {}  {clip} {:<28.28}  {}",
+            &hit.hash.to_string()[..12],
+            local_time(hit.date),
+            hit.from.display(),
+            hit.subject.unwrap_or_default()
+        );
+    }
+    println!("{total} messages match.");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show(dir: &Path, prefix: &str, eml: Option<&Path>) -> Result<ExitCode> {
+    let archive = open(dir)?;
+    let hash = match archive.find_messages(prefix)?.as_slice() {
+        [] => bail!("no message has an id starting with {prefix:?}"),
+        [only] => *only,
+        _ => bail!("several messages have an id starting with {prefix:?}; give more of it"),
+    };
+    let raw = archive.read_message(&hash)?;
+    if let Some(path) = eml {
+        std::fs::write(path, &raw).with_context(|| format!("cannot write {}", path.display()))?;
+        println!("Wrote {} bytes to {}", raw.len(), path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let parsed = message::parse(&raw);
+    let people = |list: &[message::Person]| {
+        list.iter()
+            .map(message::Person::display)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("From:    {}", people(&parsed.from));
+    println!("To:      {}", people(&parsed.to));
+    if !parsed.cc.is_empty() {
+        println!("Cc:      {}", people(&parsed.cc));
+    }
+    println!("Date:    {}", local_time(parsed.date).trim());
+    println!("Subject: {}", parsed.subject.unwrap_or_default());
+    for name in &parsed.attachments {
+        let name = if name.is_empty() { "(unnamed)" } else { name };
+        println!("Attachment: {name}");
+    }
+    println!();
+    println!("{}", parsed.text.trim_end());
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Reads "2026-11-01 14:30" or "2026-11-01" (taken as the end of that day)

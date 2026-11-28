@@ -94,6 +94,30 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, folder, uidvalidity, message_hash)
     ) WITHOUT ROWID;
 ",
+    "
+    -- What the indexer read out of each message; see the search module.
+    -- Filled by indexing, not by replaying the journal.
+    CREATE TABLE message_meta (
+        id           INTEGER PRIMARY KEY,
+        hash         BLOB NOT NULL UNIQUE,
+        message_id   TEXT,
+        date         INTEGER,
+        from_name    TEXT,
+        from_address TEXT,
+        subject      TEXT,
+        attachments  INTEGER NOT NULL,
+        indexer      INTEGER NOT NULL
+    );
+    CREATE INDEX message_meta_by_date ON message_meta (date);
+    CREATE INDEX message_meta_by_message_id ON message_meta (message_id);
+
+    -- Full-text index; its rowid is message_meta.id.
+    CREATE VIRTUAL TABLE message_text USING fts5(
+        subject, sender, recipients, attachments, body,
+        content = '', contentless_delete = 1,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -417,8 +441,8 @@ pub struct ReplayReport {
 
 pub struct Archive {
     dir: PathBuf,
-    packs: PackStore,
-    db: Connection,
+    pub(crate) packs: PackStore,
+    pub(crate) db: Connection,
     replay: ReplayReport,
     // Held for the lifetime of the archive; the OS releases it on close.
     _lock: File,

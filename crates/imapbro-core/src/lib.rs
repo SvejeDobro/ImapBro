@@ -8,8 +8,10 @@ pub mod archive;
 pub mod credentials;
 mod hash;
 pub mod imap;
+pub mod message;
 pub mod pack;
 pub mod restore;
+pub mod search;
 pub mod sync;
 
 pub use archive::Archive;

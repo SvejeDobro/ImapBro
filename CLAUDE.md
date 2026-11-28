@@ -35,8 +35,8 @@ gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
 
 ## Design decisions
 
-- An archive is one directory the user picks: `archive.db` (SQLite), `packs/`,
-  `index/` (tantivy). It lives on a local disk; a NAS is a copy target, not a
+- An archive is one directory the user picks: `archive.db` (SQLite) and
+  `packs/`. It lives on a local disk; a NAS is a copy target, not a
   place for the live archive.
 - Messages are stored as unmodified RFC 822 bytes in append-only pack files
   (`core::pack`), zstd-compressed, addressed by SHA-256 of the whole message.
@@ -56,6 +56,13 @@ gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
   stores how far into the packs it has got and catches up on open.
 - Schema changes are new entries in `archive::MIGRATIONS`; shipped entries and
   shipped `Event` variants are never edited.
+- Search is SQLite FTS5 inside `archive.db` (`search` module), not tantivy:
+  one store, so text search joins directly with folders and locations and
+  cannot drift out of step with them. Text is indexed with `unicode61
+  remove_diacritics 2` plus our own đ→d fold; apply `search::fold` to both
+  sides.
+- `message_meta` and `message_text` are filled by `Archive::index_pending`,
+  never by `archive::apply`. They do not survive a rebuild and do not need to.
 - Sync lists every UID with flags and size (`UID FETCH 1:* (UID FLAGS
   RFC822.SIZE)`) and diffs that against the archive: unknown UIDs are fetched,
   changed flags updated, missing UIDs marked gone. `last_uid` is informational.
