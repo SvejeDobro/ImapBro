@@ -5,7 +5,7 @@ pub mod mutf7;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_imap::imap_proto::Response;
@@ -25,7 +25,8 @@ use tokio_rustls::rustls::crypto::{self, CryptoProvider};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 
-use crate::archive::Security;
+use crate::ContentHash;
+use crate::archive::{Account, Security};
 
 /// Time allowed for connecting, the TLS handshake and logging in together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,6 +58,8 @@ pub enum ImapError {
     LoginRefused(String),
     #[error("the server reports no UIDVALIDITY for {0}, so its messages cannot be tracked")]
     NoUidValidity(String),
+    #[error("the connection is not encrypted, so the server shows no certificate")]
+    NoCertificate,
     #[error("{0:?} cannot be used as a folder name")]
     InvalidFolderName(String),
     #[error("the server refused the message: {0}")]
@@ -72,8 +75,14 @@ pub enum CertificateCheck {
     /// host name.
     #[default]
     Verify,
+    /// As `Verify`, and additionally the one certificate with this SHA-256 is
+    /// accepted whatever is wrong with it. This is how a server with a
+    /// self-signed or mismatched certificate is trusted: the user confirms its
+    /// fingerprint once and it is remembered with the account.
+    Pinned(ContentHash),
     /// Any certificate is accepted. The connection is encrypted but the server
-    /// is not authenticated; only on the user's explicit request.
+    /// is not authenticated. For reading a certificate's fingerprint and for
+    /// tests.
     AcceptAny,
 }
 
@@ -85,6 +94,46 @@ pub struct Server {
     pub security: Security,
     pub certificates: CertificateCheck,
 }
+
+impl Server {
+    /// The connection settings of an archived account, trusting the
+    /// certificate pinned for it, if any.
+    pub fn for_account(account: &Account) -> Self {
+        Self {
+            host: account.host.clone(),
+            port: account.port,
+            security: account.security,
+            certificates: match account.certificate_pin {
+                Some(pin) => CertificateCheck::Pinned(pin),
+                None => CertificateCheck::Verify,
+            },
+        }
+    }
+}
+
+/// Connects far enough to see the server's TLS certificate and returns its
+/// SHA-256 fingerprint, without judging the certificate and without logging in.
+pub async fn probe_certificate(server: &Server) -> Result<ContentHash> {
+    let probe = Server {
+        certificates: CertificateCheck::AcceptAny,
+        ..server.clone()
+    };
+    let seen = SeenCertificate::default();
+    match tokio::time::timeout(CONNECT_TIMEOUT, establish(&probe, &seen)).await {
+        Ok(result) => result.map(|_| ())?,
+        Err(_) => {
+            return Err(ImapError::Timeout {
+                host: server.host.clone(),
+                port: server.port,
+            });
+        }
+    }
+    let fingerprint = *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    fingerprint.ok_or(ImapError::NoCertificate)
+}
+
+/// Where the certificate verifier leaves the fingerprint of what it was shown.
+type SeenCertificate = Arc<Mutex<Option<ContentHash>>>;
 
 /// A mailbox as the server lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,40 +208,7 @@ impl Connection {
     }
 
     async fn connect_inner(server: &Server, username: &str, password: &str) -> Result<Self> {
-        let tcp = TcpStream::connect((server.host.as_str(), server.port))
-            .await
-            .map_err(|source| ImapError::Connect {
-                host: server.host.clone(),
-                port: server.port,
-                source,
-            })?;
-
-        let client = match server.security {
-            Security::Tls => {
-                let tls = secure(tcp, server).await?;
-                let mut client = Client::new(Box::new(tls) as BoxedStream);
-                read_greeting(&mut client).await?;
-                client
-            }
-            Security::StartTls => {
-                let mut plain = Client::new(tcp);
-                read_greeting(&mut plain).await?;
-                plain
-                    .run_command_and_check_ok("STARTTLS", None)
-                    .await
-                    .map_err(ImapError::StartTlsRefused)?;
-                // `into_inner` drops anything the server sent before the
-                // handshake, so nothing unencrypted is trusted afterwards.
-                let tls = secure(plain.into_inner(), server).await?;
-                Client::new(Box::new(tls) as BoxedStream)
-            }
-            Security::Plain => {
-                let mut client = Client::new(Box::new(tcp) as BoxedStream);
-                read_greeting(&mut client).await?;
-                client
-            }
-        };
-
+        let client = establish(server, &SeenCertificate::default()).await?;
         let session = client
             .login(username, password)
             .await
@@ -545,23 +561,76 @@ where
     }
 }
 
+/// Connects and gets as far as an IMAP client that is ready to log in.
+async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<BoxedStream>> {
+    let tcp = TcpStream::connect((server.host.as_str(), server.port))
+        .await
+        .map_err(|source| ImapError::Connect {
+            host: server.host.clone(),
+            port: server.port,
+            source,
+        })?;
+
+    match server.security {
+        Security::Tls => {
+            let tls = secure(tcp, server, seen).await?;
+            let mut client = Client::new(Box::new(tls) as BoxedStream);
+            read_greeting(&mut client).await?;
+            Ok(client)
+        }
+        Security::StartTls => {
+            let mut plain = Client::new(tcp);
+            read_greeting(&mut plain).await?;
+            plain
+                .run_command_and_check_ok("STARTTLS", None)
+                .await
+                .map_err(ImapError::StartTlsRefused)?;
+            // `into_inner` drops anything the server sent before the
+            // handshake, so nothing unencrypted is trusted afterwards.
+            let tls = secure(plain.into_inner(), server, seen).await?;
+            Ok(Client::new(Box::new(tls) as BoxedStream))
+        }
+        Security::Plain => {
+            let mut client = Client::new(Box::new(tcp) as BoxedStream);
+            read_greeting(&mut client).await?;
+            Ok(client)
+        }
+    }
+}
+
 async fn secure(
     tcp: TcpStream,
     server: &Server,
+    seen: &SeenCertificate,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let provider = Arc::new(crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(ImapError::TlsSetup)?;
+    let lenient = |pin, trusted| {
+        builder
+            .clone()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LenientVerifier {
+                provider: provider.clone(),
+                pin,
+                trusted,
+                seen: seen.clone(),
+            }))
+            .with_no_client_auth()
+    };
     let config = match server.certificates {
         CertificateCheck::Verify => builder
+            .clone()
             .with_platform_verifier()
             .map_err(ImapError::TlsSetup)?
             .with_no_client_auth(),
-        CertificateCheck::AcceptAny => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(provider)))
-            .with_no_client_auth(),
+        CertificateCheck::Pinned(pin) => {
+            let trusted = rustls_platform_verifier::Verifier::new(provider.clone())
+                .map_err(ImapError::TlsSetup)?;
+            lenient(Some(pin), Some(trusted))
+        }
+        CertificateCheck::AcceptAny => lenient(None, None),
     };
     let name = ServerName::try_from(server.host.clone())
         .map_err(|_| ImapError::InvalidHostName(server.host.clone()))?;
@@ -571,21 +640,47 @@ async fn secure(
         .map_err(ImapError::Tls)
 }
 
-/// Accepts whatever certificate the server presents, while still checking
-/// that the server holds the matching private key.
+/// Accepts a certificate the operating system would not: the pinned one, or
+/// with no pin any at all. It still checks that the server holds the matching
+/// private key, and notes the fingerprint of what it was shown.
 #[derive(Debug)]
-struct AcceptAnyCertificate(Arc<CryptoProvider>);
+struct LenientVerifier {
+    provider: Arc<CryptoProvider>,
+    /// The certificate to accept regardless; `None` accepts every certificate.
+    pin: Option<ContentHash>,
+    /// Judges certificates other than the pinned one.
+    trusted: Option<rustls_platform_verifier::Verifier>,
+    seen: SeenCertificate,
+}
 
-impl ServerCertVerifier for AcceptAnyCertificate {
+impl ServerCertVerifier for LenientVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let fingerprint = ContentHash::of(end_entity.as_ref());
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fingerprint);
+        match (self.pin, &self.trusted) {
+            (None, _) => Ok(ServerCertVerified::assertion()),
+            (Some(pin), _) if pin == fingerprint => Ok(ServerCertVerified::assertion()),
+            (Some(_), Some(trusted)) => trusted.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ),
+            (Some(_), None) => Err(rustls::Error::General(
+                "the server's certificate is not the pinned one".to_owned(),
+            )),
+        }
     }
 
     fn verify_tls12_signature(
@@ -598,7 +693,7 @@ impl ServerCertVerifier for AcceptAnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -612,12 +707,14 @@ impl ServerCertVerifier for AcceptAnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -787,6 +884,41 @@ mod dovecot_tests {
         let strict = server(TLS_PORT, Security::Tls, CertificateCheck::Verify);
         let result = Connection::connect(&strict, &fresh_user("cert"), PASSWORD).await;
         assert!(matches!(result, Err(ImapError::Tls(_))));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_pinned_certificate_is_accepted_and_any_other_is_not() {
+        let user = fresh_user("pin");
+        let strict = server(TLS_PORT, Security::Tls, CertificateCheck::Verify);
+        let fingerprint = probe_certificate(&strict).await.unwrap();
+        // STARTTLS on the other port presents the same certificate.
+        let starttls = server(STARTTLS_PORT, Security::StartTls, CertificateCheck::Verify);
+        assert_eq!(probe_certificate(&starttls).await.unwrap(), fingerprint);
+
+        let pinned = server(
+            TLS_PORT,
+            Security::Tls,
+            CertificateCheck::Pinned(fingerprint),
+        );
+        let connection = Connection::connect(&pinned, &user, PASSWORD).await.unwrap();
+        connection.logout().await.unwrap();
+
+        let other = server(
+            TLS_PORT,
+            Security::Tls,
+            CertificateCheck::Pinned(ContentHash::of(b"some other certificate")),
+        );
+        assert!(matches!(
+            Connection::connect(&other, &user, PASSWORD).await,
+            Err(ImapError::Tls(_))
+        ));
+
+        let plain = server(STARTTLS_PORT, Security::Plain, CertificateCheck::Verify);
+        assert!(matches!(
+            probe_certificate(&plain).await,
+            Err(ImapError::NoCertificate)
+        ));
     }
 
     #[tokio::test]

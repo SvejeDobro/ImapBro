@@ -199,12 +199,28 @@ enum AccountCommand {
         #[command(flatten)]
         connection: ConnectionOptions,
     },
+    /// Trust the certificate an account's server presents right now
+    ///
+    /// For servers whose certificate cannot be verified (self-signed, expired
+    /// or issued for another name). Shows the certificate's fingerprint and
+    /// remembers it for the account; compare it with what the server's
+    /// administrator gives you.
+    Trust {
+        /// Archive directory
+        archive: PathBuf,
+        /// Account id, as shown by `info`
+        account: i64,
+        /// Stop trusting a remembered certificate instead
+        #[arg(long)]
+        forget: bool,
+    },
 }
 
 #[derive(Args)]
 struct ConnectionOptions {
     /// Accept a TLS certificate that cannot be verified (self-signed, expired
-    /// or issued for another name)
+    /// or issued for another name). `account add` remembers the certificate
+    /// for the account, after which this is no longer needed
     #[arg(long)]
     accept_invalid_certs: bool,
 }
@@ -263,6 +279,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             block_on(account_add(&archive, account, connection.certificates()))
         }
+        Command::Account(AccountCommand::Trust {
+            archive,
+            account,
+            forget,
+        }) => block_on(account_trust(&archive, account, forget)),
         Command::Folders {
             archive,
             account,
@@ -416,12 +437,22 @@ async fn account_add(
         Err(_) => rpassword::prompt_password(format!("Password for {}: ", account.username))
             .context("cannot read the password")?,
     };
-    let server = Server {
+    let mut server = Server {
         host: account.host.clone(),
         port: account.port,
         security: account.security,
-        certificates,
+        certificates: CertificateCheck::Verify,
     };
+    // Asked to accept a certificate that cannot be verified: accept the one
+    // the server shows now, and only that one from here on.
+    let mut pin = None;
+    if certificates == CertificateCheck::AcceptAny && account.security != Security::Plain {
+        let fingerprint = imap::probe_certificate(&server)
+            .await
+            .context("cannot read the server's certificate")?;
+        server.certificates = CertificateCheck::Pinned(fingerprint);
+        pin = Some(fingerprint);
+    }
     let connection = Connection::connect(&server, &account.username, &password)
         .await
         .context("the login check failed; the account was not added")?;
@@ -431,7 +462,37 @@ async fn account_add(
     credentials::store_password(&account.host, account.port, &account.username, &password)?;
     let name = account.name.clone();
     let id = archive.add_account(account, now())?;
+    if let Some(fingerprint) = pin {
+        archive.pin_certificate(id, Some(fingerprint))?;
+        println!("Trusting the server's certificate, SHA-256 {fingerprint}");
+    }
     println!("Added account {id}: {name}");
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn account_trust(dir: &Path, account_id: i64, forget: bool) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let account = archive
+        .accounts()?
+        .into_iter()
+        .find(|account| account.id == account_id)
+        .with_context(|| format!("the archive has no account {account_id}"))?;
+    if forget {
+        archive.pin_certificate(account.id, None)?;
+        println!(
+            "No certificate is trusted specially for {} any more.",
+            account.name
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let fingerprint = imap::probe_certificate(&Server::for_account(&account))
+        .await
+        .context("cannot read the server's certificate")?;
+    archive.pin_certificate(account.id, Some(fingerprint))?;
+    println!(
+        "Trusting the certificate of {}:{}, SHA-256 {fingerprint}",
+        account.host, account.port
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -840,12 +901,10 @@ async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Co
                 )
             })?,
     };
-    let server = Server {
-        host: account.host.clone(),
-        port: account.port,
-        security: account.security,
-        certificates,
-    };
+    let mut server = Server::for_account(account);
+    if account.certificate_pin.is_none() {
+        server.certificates = certificates;
+    }
     Connection::connect(&server, &account.username, &password)
         .await
         .with_context(|| format!("cannot log in to {}", account.host))

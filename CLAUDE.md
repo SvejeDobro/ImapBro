@@ -33,7 +33,7 @@ cargo test --workspace -- --ignored
 
 The test Dovecot accepts any user name with the password `tajna123`, so a test
 gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
-`--accept-invalid-certs` to drive the CLI against it.
+`account add --accept-invalid-certs` to drive the CLI against it.
 
 The app's API docs are at https://gpui-kit.com (`/component/<name>`); they are
 not always in step with 0.11, so check signatures in the crate source under
@@ -108,9 +108,15 @@ never point it at an archive of real mail.
 - A folder is identified by its name exactly as the server sends it (modified
   UTF-7); that is what `folders.path` holds. Decode only for display
   (`imap::display_name`).
-- Certificate checking is strict by default. Accepting an unverifiable
-  certificate is a per-connection choice (`CertificateCheck::AcceptAny`) that is
-  not stored yet; remembering it per account needs certificate pinning.
+- Certificate checking is strict by default. A server whose certificate cannot
+  be verified is trusted by pinning: the SHA-256 of the certificate it shows is
+  stored with the account (`Event::CertificatePinned`) and from then on that
+  one certificate is accepted (`CertificateCheck::Pinned`, used by
+  `Server::for_account`). `AcceptAny` is only for reading a fingerprint and for
+  tests. `account add --accept-invalid-certs` pins; `account trust` re-pins.
+- `Archive::open_read_only` takes no lock and follows what a writer commits.
+  The app browses through a read-only archive and takes the writer only while
+  it syncs, restores or indexes, so the CLI can run next to an open window.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 

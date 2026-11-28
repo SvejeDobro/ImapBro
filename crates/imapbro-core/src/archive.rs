@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::pack::{
@@ -118,6 +118,10 @@ const MIGRATIONS: &[&str] = &[
         tokenize = 'unicode61 remove_diacritics 2'
     );
 ",
+    "
+    -- SHA-256 of a server certificate the user chose to trust for the account.
+    ALTER TABLE accounts ADD COLUMN certificate_pin BLOB;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -140,6 +144,10 @@ pub enum ArchiveError {
     NotEmpty(PathBuf),
     #[error("the archive is in use by another ImapBro process")]
     Locked,
+    #[error("the archive is open for reading only")]
+    ReadOnly,
+    #[error("the archive has to be opened for writing once before it can be read")]
+    NeedsWriter,
     #[error("the database is ahead of the pack files; rebuild it from the packs")]
     DatabaseAhead,
     #[error("the archive was written by a newer version of ImapBro (schema {0})")]
@@ -288,6 +296,12 @@ pub enum Event {
         uid: u32,
         at: i64,
     },
+    /// The user trusted, or stopped trusting, a server certificate that the
+    /// operating system does not vouch for.
+    CertificatePinned {
+        account_id: i64,
+        sha256: Option<ContentHash>,
+    },
     /// Restore appended a message to a folder of an account. `uid` is the UID
     /// the server gave it, when the server tells.
     Restored {
@@ -365,6 +379,9 @@ pub struct Account {
     pub security: Security,
     pub auth: AuthKind,
     pub created_at: i64,
+    /// SHA-256 of a server certificate to accept even though the operating
+    /// system does not trust it.
+    pub certificate_pin: Option<ContentHash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,8 +461,9 @@ pub struct Archive {
     pub(crate) packs: PackStore,
     pub(crate) db: Connection,
     replay: ReplayReport,
-    // Held for the lifetime of the archive; the OS releases it on close.
-    _lock: File,
+    // Held for the lifetime of a writable archive; the OS releases it on
+    // close. A read-only archive holds none.
+    _lock: Option<File>,
 }
 
 impl Archive {
@@ -499,10 +517,51 @@ impl Archive {
             packs,
             db,
             replay: ReplayReport::default(),
-            _lock: lock,
+            _lock: Some(lock),
         };
         archive.replay = archive.replay_packs()?;
         Ok(archive)
+    }
+
+    /// Opens an existing archive for reading only.
+    ///
+    /// This takes no lock, so it works while another process or thread has the
+    /// archive open for writing, and sees what that writer commits. Nothing is
+    /// repaired or brought up to date here: an archive that needs that must be
+    /// opened for writing once first ([`ArchiveError::NeedsWriter`]).
+    pub fn open_read_only(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let packs_dir = dir.join(PACKS_DIR);
+        let db_path = dir.join(DB_FILE);
+        if !packs_dir.is_dir() {
+            return Err(ArchiveError::NotAnArchive(dir.to_path_buf()));
+        }
+        if !db_path.is_file() {
+            return Err(ArchiveError::NeedsWriter);
+        }
+        let db = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let applied: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if applied > MIGRATIONS.len() as i64 {
+            return Err(ArchiveError::NewerSchema(applied));
+        }
+        if applied < MIGRATIONS.len() as i64 {
+            return Err(ArchiveError::NeedsWriter);
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            packs: PackStore::open_read_only(&packs_dir)?,
+            db,
+            replay: ReplayReport::default(),
+            _lock: None,
+        })
+    }
+
+    /// Whether this archive was opened with [`Self::open_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self._lock.is_none()
     }
 
     pub fn dir(&self) -> &Path {
@@ -599,6 +658,9 @@ impl Archive {
     /// exist, say), none of the batch's events take effect and the error is
     /// returned; the batch's messages stay stored either way.
     pub fn commit(&mut self, batch: Batch) -> Result<()> {
+        if self.is_read_only() {
+            return Err(ArchiveError::ReadOnly);
+        }
         let mut stored = Vec::new();
         let mut in_batch = HashSet::new();
         for (hash, raw) in &batch.messages {
@@ -734,6 +796,14 @@ impl Archive {
         Ok(id)
     }
 
+    /// Remembers a server certificate to trust for an account, or with
+    /// `None` forgets it.
+    pub fn pin_certificate(&mut self, account_id: i64, sha256: Option<ContentHash>) -> Result<()> {
+        let mut batch = Batch::new();
+        batch.push(Event::CertificatePinned { account_id, sha256 });
+        self.commit(batch)
+    }
+
     /// Sets whether a folder is archived.
     pub fn select_folder(&mut self, folder_id: i64, selected: bool) -> Result<()> {
         let mut batch = Batch::new();
@@ -849,7 +919,8 @@ impl Archive {
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut statement = self.db.prepare(
-            "SELECT id, name, host, port, username, security, auth, created_at
+            "SELECT id, name, host, port, username, security, auth, created_at,
+                    certificate_pin
              FROM accounts ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -862,6 +933,9 @@ impl Archive {
                 security: parse_column(row, 5, Security::parse)?,
                 auth: parse_column(row, 6, AuthKind::parse)?,
                 created_at: row.get(7)?,
+                certificate_pin: row
+                    .get::<_, Option<[u8; 32]>>(8)?
+                    .map(ContentHash::from_bytes),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1163,6 +1237,15 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                 params![folder_id, uidvalidity, uid, at],
             )?;
         }
+        Event::CertificatePinned { account_id, sha256 } => {
+            db.execute(
+                "UPDATE accounts SET certificate_pin = ?2 WHERE id = ?1",
+                params![
+                    account_id,
+                    sha256.as_ref().map(|pin| pin.as_bytes().as_slice())
+                ],
+            )?;
+        }
         Event::Restored {
             account_id,
             folder,
@@ -1334,6 +1417,76 @@ mod tests {
         ));
         drop(first);
         assert!(Archive::open(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_read_only_archive_follows_a_writer_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Archive::open_read_only(dir.path().join("nema")),
+            Err(ArchiveError::NotAnArchive(_))
+        ));
+        let (mut writer, inbox, _) = archive_with_folders(dir.path());
+
+        // No lock is needed: the writer is still open.
+        let mut reader = Archive::open_read_only(dir.path()).unwrap();
+        assert!(reader.is_read_only());
+        assert!(!writer.is_read_only());
+        assert_eq!(reader.accounts().unwrap(), writer.accounts().unwrap());
+        assert_eq!(reader.stats().unwrap().messages, 0);
+
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(inbox, 1, a, &["\\Seen"], 200));
+        writer.commit(batch).unwrap();
+
+        // What the writer commits shows up without reopening.
+        assert_eq!(reader.stats().unwrap().messages, 1);
+        assert_eq!(reader.read_message(&a).unwrap(), MESSAGE_A);
+        assert_eq!(reader.locations(inbox).unwrap().len(), 1);
+
+        let mut batch = Batch::new();
+        batch.add_message(MESSAGE_B.to_vec());
+        assert!(matches!(reader.commit(batch), Err(ArchiveError::ReadOnly)));
+        assert!(matches!(
+            reader.select_folder(inbox, false),
+            Err(ArchiveError::ReadOnly)
+        ));
+        drop(reader);
+        drop(writer);
+
+        // Without a database there is nothing to read until a writer makes one.
+        remove_db(dir.path());
+        assert!(matches!(
+            Archive::open_read_only(dir.path()),
+            Err(ArchiveError::NeedsWriter)
+        ));
+        drop(Archive::open(dir.path()).unwrap());
+        assert_eq!(
+            Archive::open_read_only(dir.path())
+                .unwrap()
+                .stats()
+                .unwrap()
+                .messages,
+            1
+        );
+    }
+
+    #[test]
+    fn a_pinned_certificate_is_remembered_with_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, ..) = archive_with_folders(dir.path());
+        assert_eq!(archive.accounts().unwrap()[0].certificate_pin, None);
+
+        let pin = ContentHash::of(b"certificate");
+        archive.pin_certificate(1, Some(pin)).unwrap();
+        assert_eq!(archive.accounts().unwrap()[0].certificate_pin, Some(pin));
+        drop(archive);
+
+        let mut rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(rebuilt.accounts().unwrap()[0].certificate_pin, Some(pin));
+        rebuilt.pin_certificate(1, None).unwrap();
+        assert_eq!(rebuilt.accounts().unwrap()[0].certificate_pin, None);
     }
 
     #[test]
