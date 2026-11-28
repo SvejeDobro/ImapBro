@@ -128,6 +128,14 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE folders ADD COLUMN decided INTEGER NOT NULL DEFAULT 0;
     UPDATE folders SET decided = selected;
 ",
+    "
+    -- Messages the user deleted from the archive. They stay deleted: a sync
+    -- that meets the same message again does not store it anew.
+    CREATE TABLE deleted_messages (
+        hash       BLOB PRIMARY KEY,
+        deleted_at INTEGER NOT NULL
+    ) WITHOUT ROWID;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -303,6 +311,10 @@ pub enum Event {
         uid: u32,
         at: i64,
     },
+    /// The user deleted a message from the archive. It can no longer be
+    /// listed, found, read or restored, and is not archived again if a sync
+    /// meets it again. Its bytes stay in the pack file they were written to.
+    MessageDeleted { hash: ContentHash, at: i64 },
     /// The user trusted, or stopped trusting, a server certificate that the
     /// operating system does not vouch for.
     CertificatePinned {
@@ -688,7 +700,7 @@ impl Archive {
         let mut stored = Vec::new();
         let mut in_batch = HashSet::new();
         for (hash, raw) in &batch.messages {
-            if in_batch.insert(*hash) && !self.has_message(hash)? {
+            if in_batch.insert(*hash) && !self.has_message(hash)? && !self.is_deleted(hash)? {
                 stored.push(self.packs.append(RecordKind::Message, raw)?);
             }
         }
@@ -735,6 +747,30 @@ impl Archive {
             [hash.as_bytes().as_slice()],
             |row| row.get(0),
         )?)
+    }
+
+    /// Whether the user deleted this message from the archive.
+    pub fn is_deleted(&self, hash: &ContentHash) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM deleted_messages WHERE hash = ?1)",
+            [hash.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Deletes a message from the archive for good: it disappears from every
+    /// folder, from search and from restores, and stays away even if a later
+    /// sync finds it on the server again.
+    ///
+    /// The message's bytes are not erased from the pack file; nothing in the
+    /// archive reads them any more.
+    pub fn delete_message(&mut self, hash: &ContentHash, at: i64) -> Result<()> {
+        if !self.has_message(hash)? {
+            return Err(ArchiveError::UnknownMessage(*hash));
+        }
+        let mut batch = Batch::new();
+        batch.push(Event::MessageDeleted { hash: *hash, at });
+        self.commit(batch)
     }
 
     /// Returns a message's raw RFC 822 bytes, checked against its hash.
@@ -1285,6 +1321,23 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                 params![folder_id, uidvalidity, uid, at],
             )?;
         }
+        Event::MessageDeleted { hash, at } => {
+            let key = hash.as_bytes().as_slice();
+            db.execute(
+                "INSERT OR REPLACE INTO deleted_messages (hash, deleted_at) VALUES (?1, ?2)",
+                params![key, at],
+            )?;
+            // What the indexer derived from the message goes with it.
+            db.execute(
+                "DELETE FROM message_text
+                 WHERE rowid IN (SELECT id FROM message_meta WHERE hash = ?1)",
+                [key],
+            )?;
+            db.execute("DELETE FROM message_meta WHERE hash = ?1", [key])?;
+            // Its locations stay, so that a sync still knows those UIDs and
+            // does not fetch the message again.
+            db.execute("DELETE FROM messages WHERE hash = ?1", [key])?;
+        }
         Event::CertificatePinned { account_id, sha256 } => {
             db.execute(
                 "UPDATE accounts SET certificate_pin = ?2 WHERE id = ?1",
@@ -1518,6 +1571,56 @@ mod tests {
                 .messages,
             1
         );
+    }
+
+    #[test]
+    fn a_deleted_message_is_gone_for_good_and_is_not_archived_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, sent) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(inbox, 2, b, &[], 200));
+        archive.commit(batch).unwrap();
+
+        archive.delete_message(&a, 300).unwrap();
+
+        assert!(archive.is_deleted(&a).unwrap());
+        assert!(!archive.has_message(&a).unwrap());
+        assert!(matches!(
+            archive.read_message(&a),
+            Err(ArchiveError::UnknownMessage(_))
+        ));
+        assert!(matches!(
+            archive.delete_message(&a, 301),
+            Err(ArchiveError::UnknownMessage(_))
+        ));
+        assert_eq!(archive.stats().unwrap().messages, 1);
+        // Nothing of it is offered for restoring.
+        let restorable = archive.restorable(inbox, Scope::Everything).unwrap();
+        assert_eq!(restorable.len(), 1);
+        assert_eq!(restorable[0].hash, b);
+        // A sync still sees its UID as archived, so it is not fetched again.
+        assert!(archive.live_locations(inbox, 7).unwrap().contains_key(&1));
+
+        // The same message turning up elsewhere is not stored anew.
+        let records = record_count(&archive, RecordKind::Message);
+        let mut batch = Batch::new();
+        let again = batch.add_message(MESSAGE_A.to_vec());
+        batch.push(seen(sent, 9, again, &[], 400));
+        archive.commit(batch).unwrap();
+        assert_eq!(record_count(&archive, RecordKind::Message), records);
+        assert!(!archive.has_message(&a).unwrap());
+        assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
+        drop(archive);
+
+        // The deletion is in the journal, so a rebuilt database has it too.
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert!(rebuilt.replay_report().problems.is_empty());
+        assert!(rebuilt.is_deleted(&a).unwrap());
+        assert!(!rebuilt.has_message(&a).unwrap());
+        assert_eq!(rebuilt.stats().unwrap().messages, 1);
     }
 
     #[test]

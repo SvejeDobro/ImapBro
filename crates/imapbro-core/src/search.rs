@@ -760,6 +760,34 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_message_leaves_search_and_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = indexed_archive(dir.path());
+        let hit = archive
+            .search(&Query::parse("racun").unwrap(), 10, 0)
+            .unwrap()
+            .remove(0);
+
+        archive.delete_message(&hit.hash, 500).unwrap();
+
+        assert_eq!(subjects(&archive, "racun"), Vec::<String>::new());
+        assert_eq!(archive.count(&Query::default()).unwrap(), 3);
+        let in_inbox = Query {
+            folder: Some(inbox),
+            ..Query::default()
+        };
+        assert_eq!(archive.count(&in_inbox).unwrap(), 1);
+        // Nothing is left for the indexer to pick up again.
+        assert_eq!(archive.unindexed().unwrap(), 0);
+        assert!(
+            archive
+                .find_messages(&hit.hash.to_string()[..12])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn the_index_is_rebuilt_after_the_database_is() {
         let dir = tempfile::tempdir().unwrap();
         let (archive, ..) = indexed_archive(dir.path());

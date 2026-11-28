@@ -46,7 +46,8 @@ python dev/fixture.py some-user@example.com --messages 1500   # invented mail on
 pwsh -File dev/window/drive.ps1 -Archive <scratch-archive> -Steps "click:67,208;text:racun;shot:out.png"
 ```
 
-`drive.ps1` starts the app, posts clicks, wheel turns and keys to its window,
+`drive.ps1` starts the app, posts clicks, right clicks (`context:x,y`), wheel
+turns and keys to its window,
 captures only that window, and closes it. Coordinates are client coordinates;
 a capture is offset from them by what each `shot` line prints (x=8, y=0 here).
 Posted messages cannot carry modifier keys or drags; for those the script has
@@ -77,6 +78,12 @@ backslash escapes inside a heredoc do not survive.
   recover goes into the packs as journal records.
 - Nothing in a pack is ever rewritten or deleted. Recovery may cut off an
   unfinished record at the end of the newest pack and nothing else.
+- The user can delete a message from the archive (`Event::MessageDeleted`,
+  right click in the app). It leaves the database, search and restores, and
+  `deleted_messages` keeps a sync from storing the same message again; its
+  locations stay so that sync still knows those UIDs. The message's bytes
+  remain in the pack: erasing them needs a pack-rewriting compaction that does
+  not exist yet. Do not tell users a deleted message is gone from the disk.
 - All state changes go through `Archive::commit` as `Event`s. `archive::apply`
   is the only code that changes the account, folder and location tables, for
   live commits and replay alike. A new kind of state change means a new `Event`
@@ -151,6 +158,11 @@ backslash escapes inside a heredoc do not survive.
   (`opens_directly`); anything that could run something is offered for saving.
   Every file the app writes for the user is marked as downloaded from the
   internet (`Zone.Identifier`).
+- The window has three columns: folders, the message list, the message. The
+  list is gpui-kit's `List` with two-line rows (`Messages: ListDelegate`), not
+  a table; per-message actions hang off its right-click menu, and anything
+  destructive asks first in an overlay drawn by the app itself, which a script
+  can click, unlike a system dialog.
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are

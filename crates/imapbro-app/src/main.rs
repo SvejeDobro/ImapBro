@@ -17,16 +17,16 @@ use chrono::{Local, TimeZone};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::list::ListItem;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_resizable, resizable_panel,
-    v_resizable,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, TitleBar, h_resizable,
+    resizable_panel,
 };
 use gpui_kit::*;
-use imapbro_core::archive::{Account, ArchiveError};
+use imapbro_core::archive::{Account, ArchiveError, now};
 use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
@@ -78,26 +78,23 @@ fn people(list: &[Person]) -> String {
 /// The message list: the rows of the current query, loaded a page at a time.
 struct Messages {
     archive: SharedArchive,
-    columns: Vec<Column>,
     query: Query,
     rows: Vec<Hit>,
     total: u64,
+    selected: Option<usize>,
+    /// The row the pointer was on when the right button went down.
+    right_clicked: Option<usize>,
 }
 
 impl Messages {
     fn new(archive: SharedArchive) -> Self {
         let mut messages = Self {
             archive,
-            columns: vec![
-                Column::new("date", "Datum").width(px(140.)),
-                Column::new("from", "Pošiljatelj").width(px(240.)),
-                Column::new("subject", "Predmet").width(px(400.)),
-                Column::new("attachments", "Privici").width(px(70.)),
-                Column::new("size", "Veličina").width(px(90.)).text_right(),
-            ],
             query: Query::default(),
             rows: Vec::new(),
             total: 0,
+            selected: None,
+            right_clicked: None,
         };
         messages.show(Query::default());
         messages
@@ -109,6 +106,8 @@ impl Messages {
         self.total = archive.count(&query).unwrap_or(0);
         self.rows = archive.search(&query, PAGE, 0).unwrap_or_default();
         self.query = query;
+        self.selected = None;
+        self.right_clicked = None;
     }
 
     fn load_next_page(&mut self) {
@@ -126,49 +125,99 @@ impl Messages {
     }
 }
 
-impl TableDelegate for Messages {
-    fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
-    }
+impl ListDelegate for Messages {
+    type Item = ListItem;
 
-    fn rows_count(&self, _: &App) -> usize {
+    fn items_count(&self, _: usize, _: &App) -> usize {
         self.rows.len()
     }
 
-    fn column(&self, col_ix: usize, _: &App) -> Column {
-        self.columns[col_ix].clone()
+    /// Two lines per message, as mail programs list them: who and when, then
+    /// what about, with a paper clip if something is attached.
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.rows.get(ix.row)?;
+        let muted = cx.theme().muted_foreground;
+        let sender = row
+            .from
+            .name
+            .clone()
+            .or_else(|| row.from.address.clone())
+            .unwrap_or_default();
+        let subject = match row.subject.as_deref() {
+            Some(subject) if !subject.trim().is_empty() => subject.to_owned(),
+            _ => "(bez predmeta)".to_owned(),
+        };
+        let mut second = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().truncate().text_color(muted).child(subject));
+        if row.attachments > 0 {
+            second = second.child(
+                Icon::new(assets::IconName::Paperclip)
+                    .xsmall()
+                    .text_color(muted),
+            );
+        }
+        Some(
+            ListItem::new(ix.row)
+                .selected(self.selected == Some(ix.row))
+                .py_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().truncate().child(sender))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(local_time(row.date)),
+                                ),
+                        )
+                        .child(second),
+                ),
+        )
     }
 
-    fn render_td(
+    fn set_selected_index(
         &mut self,
-        row_ix: usize,
-        col_ix: usize,
+        ix: Option<IndexPath>,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let Some(row) = self.rows.get(row_ix) else {
-            return String::new();
-        };
-        match self.columns[col_ix].key.as_ref() {
-            "date" => local_time(row.date),
-            "from" => row
-                .from
-                .name
-                .clone()
-                .or_else(|| row.from.address.clone())
-                .unwrap_or_default(),
-            "subject" => row.subject.clone().unwrap_or_default(),
-            "attachments" if row.attachments > 0 => row.attachments.to_string(),
-            "size" => readable_size(row.size),
-            _ => String::new(),
-        }
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix.map(|ix| ix.row);
+        cx.notify();
+    }
+
+    fn set_right_clicked_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        self.right_clicked = ix.map(|ix| ix.row);
+        cx.notify();
     }
 
     fn has_more(&self, _: &App) -> bool {
         (self.rows.len() as u64) < self.total
     }
 
-    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<ListState<Self>>) {
         self.load_next_page();
         cx.notify();
     }
@@ -490,7 +539,9 @@ struct MainView {
     tree: Entity<TreeState>,
     /// How each row of the tree is drawn, by the row's id.
     tree_rows: TreeRows,
-    table: Entity<TableState<Messages>>,
+    list: Entity<ListState<Messages>>,
+    /// The message the user is being asked about deleting, with its subject.
+    confirm_delete: Option<(ContentHash, SharedString)>,
     search: Entity<InputState>,
     place: Place,
     preview: Option<Preview>,
@@ -524,11 +575,8 @@ impl MainView {
         let pending = pending_folders(&archive);
         let archive: SharedArchive = Rc::new(RefCell::new(archive));
         let tree = cx.new(|cx| TreeState::new(cx).items(items));
-        let table = cx.new(|cx| {
-            TableState::new(Messages::new(archive.clone()), window, cx)
-                .col_selectable(false)
-                .row_selectable(true)
-        });
+        let list = cx
+            .new(|cx| ListState::new(Messages::new(archive.clone()), window, cx).searchable(false));
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Pretraži: račun from:ivan has:attachment since:2026-01-01")
@@ -541,9 +589,9 @@ impl MainView {
                     this.refresh_list(cx);
                 }
             }),
-            cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
-                if let TableEvent::SelectRow(row) = event {
-                    this.open_message(*row, cx);
+            cx.subscribe_in(&list, window, |this, _, event: &ListEvent, _, cx| {
+                if let ListEvent::Select(ix) | ListEvent::Confirm(ix) = event {
+                    this.open_message(ix.row, cx);
                 }
             }),
         ];
@@ -554,7 +602,8 @@ impl MainView {
             title,
             tree,
             tree_rows: Rc::new(rows),
-            table,
+            list,
+            confirm_delete: None,
             search,
             place: Place::default(),
             preview: None,
@@ -572,8 +621,9 @@ impl MainView {
             view.refresh_list(cx);
         }
         if let Some(row) = start.select {
-            view.table
-                .update(cx, |table, cx| table.set_selected_row(row, cx));
+            view.list.update(cx, |list, cx| {
+                list.set_selected_index(Some(IndexPath::new(row)), window, cx)
+            });
             view.open_message(row, cx);
         }
         view
@@ -806,10 +856,8 @@ impl MainView {
         self.problem = None;
         query.account = self.place.account;
         query.folder = self.place.folder;
-        self.table.update(cx, |table, cx| {
-            table.delegate_mut().show(query);
-            table.clear_selection(cx);
-            table.scroll_to_row(0, cx);
+        self.list.update(cx, |list, cx| {
+            list.delegate_mut().show(query);
             cx.notify();
         });
         self.preview = None;
@@ -817,7 +865,7 @@ impl MainView {
     }
 
     fn open_message(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(hit) = self.table.read(cx).delegate().rows.get(row).cloned() else {
+        let Some(hit) = self.list.read(cx).delegate().rows.get(row).cloned() else {
             return;
         };
         self.preview = match self.archive.borrow().read_message(&hit.hash) {
@@ -914,6 +962,102 @@ impl MainView {
             }),
         };
         cx.notify();
+    }
+
+    /// Asks before deleting the message in a row of the list.
+    fn ask_delete(&mut self, hash: ContentHash, subject: SharedString, cx: &mut Context<Self>) {
+        if !self.working {
+            self.confirm_delete = Some((hash, subject));
+            cx.notify();
+        }
+    }
+
+    /// Deletes the message the user has just confirmed.
+    fn delete_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some((hash, _)) = self.confirm_delete.take() else {
+            return;
+        };
+        let deleted =
+            Archive::open(&self.dir).and_then(|mut writer| writer.delete_message(&hash, now()));
+        self.job_problems.clear();
+        self.job_status = Some(match deleted {
+            Ok(()) => "Poruka je izbrisana iz arhive.".into(),
+            Err(ArchiveError::Locked) => {
+                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".into()
+            }
+            Err(error) => format!("Poruka nije izbrisana: {}", error_chain(&error)).into(),
+        });
+        self.reload_folders(cx);
+        // Keeps the query and the place; the list simply loses the row.
+        self.refresh_list(cx);
+        cx.notify();
+    }
+
+    /// The question that sits over the window until it is answered.
+    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (_, subject) = self.confirm_delete.as_ref()?;
+        let subject = if subject.trim().is_empty() {
+            SharedString::from("(bez predmeta)")
+        } else {
+            subject.clone()
+        };
+        Some(
+            div()
+                .id("confirm-delete")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+                .child(
+                    div()
+                        .w(px(480.))
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Izbrisati poruku iz arhive?"),
+                        )
+                        .child(div().truncate().child(subject))
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                            "Poruka nestaje iz arhive, iz pretrage i iz vraćanja, i ne arhivira \
+                             se ponovno. Ovo se ne može poništiti. Na poslužitelju se ništa ne \
+                             mijenja.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(Button::new("delete-no").label("Odustani").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    Button::new("delete-yes")
+                                        .danger()
+                                        .label("Izbriši")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.delete_confirmed(cx)),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
     }
 
     /// Fetches the shown message's internet pictures, because the user asked.
@@ -1566,21 +1710,23 @@ impl Render for MainView {
                 .items_center()
                 .gap_2()
                 .w_full()
-                .child(Icon::new(icon).small())
+                .child(Icon::new(icon).xsmall())
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
             if let Some(messages) = row.and_then(|row| row.messages) {
                 line = line.child(
                     div()
                         .flex_none()
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted)
                         .child(messages.to_string()),
                 );
             }
             ListItem::new(ix)
                 .selected(selected)
-                .pl(px(8. + 18. * row.map_or(0, |row| row.depth) as f32))
+                .py_0()
+                .h(px(24.))
+                .pl(px(6. + 16. * row.map_or(0, |row| row.depth) as f32))
                 .child(line)
                 .on_click(move |_, _, cx| {
                     let place = Place::from_tree_id(&id);
@@ -1589,8 +1735,39 @@ impl Render for MainView {
                 })
         });
 
+        // The list, with what a right click on a message offers.
+        let asker = cx.entity().downgrade();
+        let list = self.list.clone();
+        let messages =
+            div()
+                .size_full()
+                .child(List::new(&self.list))
+                .context_menu(move |menu, _, cx| {
+                    let clicked = {
+                        let messages = list.read(cx).delegate();
+                        messages
+                            .right_clicked
+                            .and_then(|row| messages.rows.get(row))
+                            .map(|hit| (hit.hash, hit.subject.clone().unwrap_or_default()))
+                    };
+                    let Some((hash, subject)) = clicked else {
+                        return menu;
+                    };
+                    let asker = asker.clone();
+                    menu.item(
+                        PopupMenuItem::new("Izbriši iz arhive…")
+                            .icon(Icon::new(assets::IconName::Trash))
+                            .on_click(move |_, _, cx| {
+                                let subject = SharedString::from(subject.clone());
+                                asker
+                                    .update(cx, |this, cx| this.ask_delete(hash, subject, cx))
+                                    .ok();
+                            }),
+                    )
+                });
+
         let (shown, total) = {
-            let messages = self.table.read(cx).delegate();
+            let messages = self.list.read(cx).delegate();
             (messages.rows.len(), messages.total)
         };
         let status: SharedString = match &self.problem {
@@ -1605,6 +1782,7 @@ impl Render for MainView {
         };
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1649,28 +1827,22 @@ impl Render for MainView {
                     None => h_resizable("main")
                         .child(
                             resizable_panel()
-                                .size(px(300.))
+                                .size(px(270.))
                                 .size_range(px(160.)..px(500.))
-                                .child(div().size_full().p_1().child(folders)),
+                                .child(div().size_full().p_1().text_sm().child(folders)),
                         )
                         .child(
-                            resizable_panel().child(
-                                v_resizable("messages")
-                                    .child(
-                                        resizable_panel()
-                                            .child(DataTable::new(&self.table).stripe(true)),
-                                    )
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(300.))
-                                            .child(self.render_preview(cx)),
-                                    ),
-                            ),
+                            resizable_panel()
+                                .size(px(400.))
+                                .size_range(px(240.)..px(900.))
+                                .child(messages),
                         )
+                        .child(resizable_panel().child(self.render_preview(cx)))
                         .into_any_element(),
                 }),
             )
             .children(self.render_job_bar(cx))
+            .children(self.render_confirm(cx))
     }
 }
 

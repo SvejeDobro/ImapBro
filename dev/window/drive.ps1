@@ -2,7 +2,8 @@ param(
     # Archive directory to open. Use a scratch archive, never real mail.
     [Parameter(Mandatory)] [string]$Archive,
     # Steps separated by ';'. Coordinates are CLIENT coordinates:
-    #   click:x,y   dclick:x,y   move:x,y   wheel:x,y,delta (120 = one notch up)
+    #   click:x,y   dclick:x,y   context:x,y (right click)   move:x,y
+    #   wheel:x,y,delta (120 = one notch up)
     #   key:VK      keyn:VKxN    (VK in hex: 0D Enter, 1B Esc, 09 Tab, 08 Backspace)
     #   text:abc    wait:ms      shot:file.png
     # Steps that use the REAL pointer and keyboard (the window is brought to
@@ -104,6 +105,14 @@ try {
                 $x, $y = $arg.Split(','); Click $x $y; Start-Sleep -Milliseconds 40
                 [AppWindow]::PostMessage($h, 0x203, [IntPtr]1, (Pack $x $y)) | Out-Null
                 [AppWindow]::PostMessage($h, 0x202, [IntPtr]0, (Pack $x $y)) | Out-Null
+            }
+            "context" {
+                # A right click, as posted messages.
+                $x, $y = $arg.Split(',')
+                [AppWindow]::PostMessage($h, 0x200, [IntPtr]0, (Pack $x $y)) | Out-Null
+                Start-Sleep -Milliseconds 30
+                [AppWindow]::PostMessage($h, 0x204, [IntPtr]2, (Pack $x $y)) | Out-Null
+                [AppWindow]::PostMessage($h, 0x205, [IntPtr]0, (Pack $x $y)) | Out-Null
             }
             "move" { $x, $y = $arg.Split(','); [AppWindow]::PostMessage($h, 0x200, [IntPtr]0, (Pack $x $y)) | Out-Null }
             "wheel" {
