@@ -206,6 +206,9 @@ pub struct Hit {
     pub subject: Option<String>,
     pub attachments: u32,
     pub size: u64,
+    /// Whether the message was unread on the server at the last sync: none
+    /// of the places it is in carries `\Seen`.
+    pub unread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +364,9 @@ impl Archive {
         values.push(Value::Integer(i64::from(limit)));
         values.push(Value::Integer(i64::from(offset)));
         let mut statement = self.db.prepare(&format!(
-            "SELECT t.hash, t.date, t.from_name, t.from_address, t.subject, t.attachments, m.size
+            "SELECT t.hash, t.date, t.from_name, t.from_address, t.subject, t.attachments, m.size,
+                    NOT EXISTS (SELECT 1 FROM locations s
+                                WHERE s.message_hash = t.hash AND s.flags LIKE '%\\Seen%')
              FROM message_meta t JOIN messages m ON m.hash = t.hash
              WHERE {conditions}
              ORDER BY t.date DESC NULLS LAST, t.id DESC
@@ -378,6 +383,7 @@ impl Archive {
                 subject: row.get(4)?,
                 attachments: row.get(5)?,
                 size: row.get::<_, i64>(6)? as u64,
+                unread: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -621,7 +627,12 @@ mod tests {
                 uidvalidity: 1,
                 uid: uid as u32 + 1,
                 hash,
-                flags: Vec::new(),
+                // The first message has been read; the rest have not.
+                flags: if uid == 0 {
+                    vec!["\\Seen".to_owned()]
+                } else {
+                    Vec::new()
+                },
                 internal_date: Some(1_600_000_000),
                 at: 200,
             });
@@ -671,6 +682,15 @@ mod tests {
             }]
         );
         assert_eq!(subjects(&archive, "ponuda").len(), 2);
+    }
+
+    #[test]
+    fn a_message_is_unread_until_some_place_of_it_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, ..) = indexed_archive(dir.path());
+        let hits = archive.search(&Query::default(), 50, 0).unwrap();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits.iter().filter(|hit| hit.unread).count(), 3);
     }
 
     #[test]

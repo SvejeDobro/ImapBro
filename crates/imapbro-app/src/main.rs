@@ -161,11 +161,17 @@ impl ListDelegate for Messages {
             Some(subject) if !subject.trim().is_empty() => subject.to_owned(),
             _ => "(bez predmeta)".to_owned(),
         };
-        let mut second = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().flex_1().truncate().text_color(muted).child(subject));
+        let mut second = div().flex().items_center().gap_2().child(if row.unread {
+            // Unread on the server at the last sync: bold, like a mail
+            // program shows it.
+            div()
+                .flex_1()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(subject)
+        } else {
+            div().flex_1().truncate().text_color(muted).child(subject)
+        });
         if row.attachments > 0 {
             second = second.child(
                 Icon::new(assets::IconName::Paperclip)
@@ -193,7 +199,14 @@ impl ListDelegate for Messages {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().truncate().child(sender))
+                                .child({
+                                    let sender = div().flex_1().truncate().child(sender);
+                                    if row.unread {
+                                        sender.font_weight(FontWeight::BOLD)
+                                    } else {
+                                        sender
+                                    }
+                                })
                                 .child(
                                     div()
                                         .flex_none()
