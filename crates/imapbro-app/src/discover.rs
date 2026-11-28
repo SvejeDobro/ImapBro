@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use imapbro_core::archive::Security;
 
+use crate::i18n::t;
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Largest configuration file read.
@@ -123,15 +125,15 @@ pub fn find(domain: &str) -> Option<Found> {
     let published = [
         (
             format!("https://autoconfig.{domain}/mail/config-v1.1.xml"),
-            "postavke koje objavljuje domena",
+            t!("settings published by the domain"),
         ),
         (
             format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
-            "postavke koje objavljuje domena",
+            t!("settings published by the domain"),
         ),
         (
             format!("https://autoconfig.thunderbird.net/v1.1/{domain}"),
-            "Mozillin popis pružatelja pošte",
+            t!("Mozilla's list of mail providers"),
         ),
     ];
     let guesses = [
@@ -172,7 +174,7 @@ pub fn find(domain: &str) -> Option<Found> {
                     host: host.clone(),
                     port: *port,
                     security: *security,
-                    source: "poslužitelj koji se javlja na uobičajenom imenu",
+                    source: t!("a server that answers at the usual name"),
                 });
             }
         }

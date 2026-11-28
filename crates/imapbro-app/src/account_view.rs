@@ -32,6 +32,7 @@ use imapbro_core::search::Query;
 use crate::SharedArchive;
 use crate::discover::{self, Found};
 use crate::folders::{self, FolderInfo, FolderNode};
+use crate::i18n::t;
 use crate::jobs::{self, CheckOutcome};
 
 pub enum AccountsEvent {
@@ -116,14 +117,14 @@ fn account_from(
     let username = username.trim();
     let host = host.trim();
     if username.is_empty() {
-        return Err("Upišite e-mail adresu ili korisničko ime.");
+        return Err(t!("Enter the e-mail address or user name."));
     }
     if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err("Upišite naziv poslužitelja, npr. mail.primjer.hr.");
+        return Err(t!("Enter the server name, e.g. mail.example.com."));
     }
     let port: u16 = match port.trim().parse() {
         Ok(port) if port > 0 => port,
-        _ => return Err("Port mora biti broj između 1 i 65535."),
+        _ => return Err(t!("The port must be a number between 1 and 65535.")),
     };
     let name = name.trim();
     Ok(NewAccount {
@@ -165,7 +166,7 @@ fn security_name(security: Security) -> &'static str {
     match security {
         Security::Tls => "SSL/TLS",
         Security::StartTls => "STARTTLS",
-        Security::Plain => "bez šifriranja",
+        Security::Plain => t!("no encryption"),
     }
 }
 
@@ -187,9 +188,9 @@ impl AccountsView {
                     .default_value(value)
             })
         };
-        let name = input("npr. Ured (nije obavezno)", "", window, cx);
-        let username = input("ime@primjer.hr", "", window, cx);
-        let host = input("mail.primjer.hr", "", window, cx);
+        let name = input(t!("e.g. Office (optional)"), "", window, cx);
+        let username = input(t!("name@example.com"), "", window, cx);
+        let host = input(t!("mail.example.com"), "", window, cx);
         let port = input("993", "993", window, cx);
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
 
@@ -372,12 +373,12 @@ impl AccountsView {
         }
         self.note = None;
         let Some(domain) = discover::domain_of(&self.username.read(cx).value()) else {
-            self.problem = Some("Najprije upišite cijelu e-mail adresu.".into());
+            self.problem = Some(t!("Enter the whole e-mail address first.").into());
             cx.notify();
             return;
         };
         self.problem = None;
-        self.busy = Some("Tražim poslužitelj…");
+        self.busy = Some(t!("Looking for the server…"));
         let finding = jobs::in_background(move || discover::find(&domain));
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let found = finding.await.ok().flatten();
@@ -394,12 +395,12 @@ impl AccountsView {
                 self.security = found.security;
                 self.untrusted = None;
                 self.note = Some(
-                    format!(
-                        "Pronađeno: {}:{} ({}). Izvor: {}.",
-                        found.host,
-                        found.port,
-                        security_name(found.security),
-                        found.source
+                    t!(
+                        "Found: {host}:{port} ({security}). Source: {source}.",
+                        host = found.host,
+                        port = found.port,
+                        security = security_name(found.security),
+                        source = found.source
                     )
                     .into(),
                 );
@@ -411,9 +412,11 @@ impl AccountsView {
             }
             None => {
                 self.problem = Some(
-                    "Poslužitelj nije pronađen automatski; upišite ga ručno. Naziv obično piše \
-                     u uputama pružatelja pošte."
-                        .into(),
+                    t!(
+                        "The server was not found automatically; enter it by hand. Its name is \
+                         usually in the mail provider's instructions."
+                    )
+                    .into(),
                 );
             }
         }
@@ -443,19 +446,19 @@ impl AccountsView {
         };
         let password = self.password.read(cx).value().to_string();
         if password.is_empty() {
-            self.problem = Some("Upišite lozinku.".into());
+            self.problem = Some(t!("Enter the password.").into());
             cx.notify();
             return;
         }
-        self.busy = Some("Provjeravam prijavu…");
+        self.busy = Some(t!("Checking the login…"));
         self.problem = None;
         let pin = self.untrusted;
         let checking =
             jobs::spawn_check_account(self.dir.clone(), account.clone(), password.clone(), pin);
         self._task = Some(cx.spawn(async move |this, cx| {
-            let outcome = checking
-                .await
-                .unwrap_or_else(|_| CheckOutcome::Failed("Provjera je prekinuta.".to_owned()));
+            let outcome = checking.await.unwrap_or_else(|_| {
+                CheckOutcome::Failed(t!("The check was interrupted.").to_owned())
+            });
             this.update(cx, |this, cx| {
                 this.busy = None;
                 match outcome {
@@ -494,7 +497,7 @@ impl AccountsView {
             .map(|(index, folder)| (folder.clone(), self.ticked.contains(&(index as i64))))
             .collect();
         let archived = folders.iter().filter(|(_, archived)| *archived).count();
-        self.busy = Some("Dodajem račun…");
+        self.busy = Some(t!("Adding the account…"));
         self.problem = None;
         let adding = jobs::spawn_add_account(
             self.dir.clone(),
@@ -506,7 +509,7 @@ impl AccountsView {
         self._task = Some(cx.spawn(async move |this, cx| {
             let added = adding
                 .await
-                .unwrap_or_else(|_| Err("Dodavanje je prekinuto.".to_owned()));
+                .unwrap_or_else(|_| Err(t!("Adding was interrupted.").to_owned()));
             this.update(cx, |this, cx| {
                 this.busy = None;
                 match added {
@@ -566,10 +569,9 @@ impl AccountsView {
             Ok(()) => {
                 self.problem = None;
                 self.note = Some(
-                    format!(
-                        "Spremljeno. Arhivira se mapa: {}; promjena vrijedi od sljedeće \
-                         sinkronizacije.",
-                        self.ticked.len()
+                    t!(
+                        "Saved. Folders archived: {count}; the change applies from the next sync.",
+                        count = self.ticked.len()
                     )
                     .into(),
                 );
@@ -589,23 +591,24 @@ impl AccountsView {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some("Čitam mape s poslužitelja…");
+        self.busy = Some(t!("Reading folders from the server…"));
         self.problem = None;
         self.note = None;
         let refreshing = jobs::spawn_refresh_folders(self.dir.clone(), account);
         self._task = Some(cx.spawn(async move |this, cx| {
             let refreshed = refreshing
                 .await
-                .unwrap_or_else(|_| Err("Čitanje je prekinuto.".to_owned()));
+                .unwrap_or_else(|_| Err(t!("Reading was interrupted.").to_owned()));
             this.update(cx, |this, cx| {
                 this.busy = None;
                 match refreshed {
                     Ok(new) => {
                         this.note = Some(if new == 0 {
-                            "Na poslužitelju nema novih mapa.".into()
+                            t!("There are no new folders on the server.").into()
                         } else {
-                            format!(
-                                "Novih mapa na poslužitelju: {new}. Označite koje se arhiviraju."
+                            t!(
+                                "New folders on the server: {count}. Tick the ones to archive.",
+                                count = new
                             )
                             .into()
                         });
@@ -658,7 +661,7 @@ impl AccountsView {
                         .rounded_sm()
                         .bg(cx.theme().yellow.opacity(0.25))
                         .text_xs()
-                        .child("nova"),
+                        .child(t!("new")),
                 );
             }
             if node.messages > 0 {
@@ -667,7 +670,7 @@ impl AccountsView {
                         .flex_none()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("{} arhivirano", node.messages)),
+                        .child(t!("{count} archived", count = node.messages)),
                 );
             }
             row
@@ -690,7 +693,7 @@ impl AccountsView {
                     .p_3()
                     .text_sm()
                     .text_color(muted)
-                    .child("Poslužitelj nema nijednu mapu.")
+                    .child(t!("The server has no folders."))
                     .into_any_element()
             } else {
                 list.overflow_y_scrollbar().into_any_element()
@@ -706,26 +709,22 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "Mape koje se arhiviraju ({} od {total})",
-                        self.ticked.len()
-                    )),
-            )
+            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(t!(
+                "Archived folders ({ticked} of {total})",
+                ticked = self.ticked.len(),
+                total = total
+            )))
             .child(
                 Button::new("tick-all")
                     .xsmall()
-                    .label("Sve")
+                    .label(t!("All"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.tick_all(true, cx))),
             )
             .child(
                 Button::new("tick-none")
                     .xsmall()
-                    .label("Nijedna")
+                    .label(t!("None"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.tick_all(false, cx))),
             );
@@ -734,7 +733,7 @@ impl AccountsView {
                 Button::new("refresh-folders")
                     .xsmall()
                     .icon(Icon::new(IconName::RefreshCw))
-                    .label("Osvježi s poslužitelja")
+                    .label(t!("Refresh from server"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
@@ -769,7 +768,8 @@ impl AccountsView {
             security_name(account.security)
         );
         if account.certificate_pin.is_some() {
-            details.push_str(" · prihvaća se samo zapamćeni certifikat");
+            details.push_str(" · ");
+            details.push_str(t!("only the remembered certificate is accepted"));
         }
         div()
             .size_full()
@@ -786,10 +786,10 @@ impl AccountsView {
             .child(div().h(px(4.)))
             .child(self.render_folders_title(true, cx))
             .child(self.render_folders(cx))
-            .child(div().text_xs().text_color(muted).child(
-                "Mapa bez kvačice se više ne preuzima; poruke koje su iz nje već arhivirane \
-                 ostaju u arhivi.",
-            ))
+            .child(div().text_xs().text_color(muted).child(t!(
+                "A folder without a tick is no longer downloaded; messages already archived from \
+                 it stay in the archive."
+            )))
             .child(
                 div()
                     .flex()
@@ -799,7 +799,7 @@ impl AccountsView {
                     .child(
                         Button::new("save-folders")
                             .primary()
-                            .label("Spremi")
+                            .label(t!("Save"))
                             .disabled(self.busy.is_some() || !self.unsaved())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
@@ -824,11 +824,12 @@ impl AccountsView {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Dodaj račun · 2. korak: mape"),
+                    .child(t!("Add account · step 2: folders")),
             )
-            .child(div().text_sm().text_color(muted).child(format!(
-                "Prijava za {who} je uspjela. Označite mape koje želite arhivirati; odabir \
-                 kasnije možete promijeniti ovdje, u Računima."
+            .child(div().text_sm().text_color(muted).child(t!(
+                "The login for {who} worked. Tick the folders you want to archive; you can \
+                 change the choice later here, in Accounts.",
+                who = who
             )))
             .child(div().h(px(4.)))
             .child(self.render_folders_title(false, cx))
@@ -841,7 +842,7 @@ impl AccountsView {
                     .child(self.render_state(cx))
                     .child(
                         Button::new("account-back")
-                            .label("Natrag")
+                            .label(t!("Back"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pane = Pane::Form;
@@ -852,7 +853,7 @@ impl AccountsView {
                     .child(
                         Button::new("account-add")
                             .primary()
-                            .label("Dodaj račun")
+                            .label(t!("Add account"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
                     ),
@@ -900,10 +901,10 @@ impl AccountsView {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Dodaj račun · 1. korak: prijava"),
+                    .child(t!("Add account · step 1: login")),
             )
             .child(row(
-                "E-mail adresa:",
+                t!("E-mail address:"),
                 div()
                     .flex()
                     .items_center()
@@ -917,36 +918,37 @@ impl AccountsView {
                         Button::new("discover")
                             .small()
                             .icon(Icon::new(IconName::Search))
-                            .label("Pronađi poslužitelj")
-                            .tooltip(
-                                "Traži IMAP poslužitelj za domenu adrese: u postavkama koje \
-                                 domena objavljuje, na Mozillinom popisu i na uobičajenim imenima",
-                            )
+                            .label(t!("Find server"))
+                            .tooltip(t!(
+                                "Looks for the IMAP server of the address's domain: in the \
+                                 settings the domain publishes, in Mozilla's list and under the \
+                                 usual names"
+                            ))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx))),
                     )
                     .into_any_element(),
             ))
             .child(row(
-                "Lozinka:",
+                t!("Password:"),
                 Input::new(&self.password)
                     .mask_toggle()
                     .disabled(busy)
                     .into_any_element(),
             ))
             .child(row(
-                "IMAP poslužitelj:",
+                t!("IMAP server:"),
                 Input::new(&self.host).disabled(busy).into_any_element(),
             ))
             .child(row(
-                "Sigurnost veze:",
+                t!("Connection security:"),
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(security("security-tls", Security::Tls))
                     .child(security("security-starttls", Security::StartTls))
-                    .child(div().ml_2().text_sm().text_color(muted).child("Port:"))
+                    .child(div().ml_2().text_sm().text_color(muted).child(t!("Port:")))
                     .child(
                         div()
                             .w(px(80.))
@@ -955,13 +957,14 @@ impl AccountsView {
                     .into_any_element(),
             ))
             .child(row(
-                "Naziv računa:",
+                t!("Account name:"),
                 Input::new(&self.name).disabled(busy).into_any_element(),
             ))
-            .child(div().text_xs().text_color(muted).child(
-                "Lozinka se sprema u spremište vjerodajnica sustava, ne u arhivu. Nakon \
-                 uspješne prijave birate mape koje se arhiviraju; račun se dodaje tek tada.",
-            ));
+            .child(div().text_xs().text_color(muted).child(t!(
+                "The password is stored in the system's credential store, not in the archive. \
+                 After a successful login you choose the folders to archive; the account is \
+                 added only then."
+            )));
 
         if let Some(fingerprint) = self.untrusted {
             form = form.child(
@@ -977,25 +980,23 @@ impl AccountsView {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Certifikat poslužitelja nije moguće provjeriti"),
+                            .child(t!("The server's certificate cannot be verified")),
                     )
-                    .child(
-                        "Samopotpisan je, istekao ili izdan za drugo ime. Ako je ovo vaš \
-                         poslužitelj i vjerujete mu, ImapBro će za ovaj račun prihvaćati samo \
-                         ovaj certifikat.",
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("Otisak SHA-256: {fingerprint}")),
-                    ),
+                    .child(t!(
+                        "It is self-signed, expired or issued for another name. If this is your \
+                         server and you trust it, ImapBro will accept only this certificate for \
+                         this account."
+                    ))
+                    .child(div().text_xs().text_color(muted).child(t!(
+                        "SHA-256 fingerprint: {fingerprint}",
+                        fingerprint = fingerprint
+                    ))),
             );
         }
         let go = if self.untrusted.is_some() {
-            "Vjeruj certifikatu i nastavi"
+            t!("Trust the certificate and continue")
         } else {
-            "Provjeri prijavu i nastavi"
+            t!("Check the login and continue")
         };
         form.child(div().flex_1())
             .child(
@@ -1060,7 +1061,7 @@ impl Render for AccountsView {
                     .py_1()
                     .text_sm()
                     .text_color(muted)
-                    .child("Arhiva još nema nijedan račun."),
+                    .child(t!("The archive has no accounts yet.")),
             );
         }
 
@@ -1099,13 +1100,13 @@ impl Render for AccountsView {
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Računi"),
+                            .child(t!("Accounts")),
                     )
                     .child(
                         Button::new("accounts-close")
                             .xsmall()
                             .icon(Icon::new(IconName::X))
-                            .label("Zatvori")
+                            .label(t!("Close"))
                             .disabled(busy)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Closed))),
                     ),
@@ -1131,7 +1132,7 @@ impl Render for AccountsView {
                             .child({
                                 let button = Button::new("account-new")
                                     .icon(Icon::new(IconName::Plus))
-                                    .label("Dodaj račun")
+                                    .label(t!("Add account"))
                                     .disabled(busy || adding)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_form(window, cx)

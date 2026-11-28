@@ -45,6 +45,10 @@ pub struct Settings {
     /// without being told which.
     #[serde(default)]
     pub last_archive: Option<String>,
+    /// The language of the app's text, as a code (`en`, `hr`); `None` follows
+    /// the system.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 fn settings_path() -> PathBuf {

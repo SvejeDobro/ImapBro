@@ -16,6 +16,8 @@ use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server, Server
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
 
+use crate::i18n::t;
+
 /// What a running job tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobUpdate {
@@ -84,16 +86,21 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
     let mut archive = match Archive::open(&dir) {
         Ok(archive) => archive,
         Err(ArchiveError::Locked) => {
-            return "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned();
+            return locked();
         }
-        Err(error) => return format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+        Err(error) => {
+            return t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            );
+        }
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
-        Err(error) => return format!("Sinkronizaciju nije moguće pokrenuti: {error}"),
+        Err(error) => return t!("Cannot start the sync: {error}", error = error),
     };
     let options = SyncOptions {
         cancel,
@@ -103,7 +110,7 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
     let password = |account: &Account| {
         credentials::load_password(&account.host, account.port, &account.username)
             .map_err(|error| error_chain(&error))?
-            .ok_or_else(|| "nema spremljene lozinke".to_owned())
+            .ok_or_else(|| t!("no saved password").to_owned())
     };
     let mut account_name = String::new();
     let mut account_id = 0;
@@ -119,7 +126,10 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
                 send(JobUpdate::Sync(SyncStep::AccountStarted {
                     account: account.id,
                 }));
-                send(JobUpdate::Status(format!("{account_name}: spajanje…")));
+                send(JobUpdate::Status(t!(
+                    "{account}: connecting…",
+                    account = account_name
+                )));
             }
             Update::AccountFailed { account, error } => {
                 send(JobUpdate::Sync(SyncStep::AccountFailed {
@@ -133,9 +143,9 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
                     account: account.id,
                 }));
             }
-            Update::NothingSelected(account) => send(JobUpdate::Problem(format!(
-                "{}: nijedna mapa nije odabrana za arhiviranje",
-                account.name
+            Update::NothingSelected(account) => send(JobUpdate::Problem(t!(
+                "{account}: no folder is selected for archiving",
+                account = account.name
             ))),
             Update::FolderProgress { folder, progress } => {
                 let name = imap::display_name(&folder.path);
@@ -145,9 +155,12 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
                     fetched: progress.fetched,
                     to_fetch: progress.to_fetch,
                 }));
-                send(JobUpdate::Status(format!(
-                    "{account_name} / {name}: {} od {}",
-                    progress.fetched, progress.to_fetch
+                send(JobUpdate::Status(t!(
+                    "{account} / {folder}: {fetched} of {total}",
+                    account = account_name,
+                    folder = name,
+                    fetched = progress.fetched,
+                    total = progress.to_fetch
                 )));
             }
             Update::FolderFinished { folder, report } => {
@@ -163,28 +176,34 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
                 "{account_name} / {}: {error}",
                 imap::display_name(&folder.path)
             ))),
-            Update::Indexing(progress) => send(JobUpdate::Status(format!(
-                "Indeksiranje: {} od {}",
-                progress.indexed, progress.to_index
+            Update::Indexing(progress) => send(JobUpdate::Status(t!(
+                "Indexing: {indexed} of {total}",
+                indexed = progress.indexed,
+                total = progress.to_index
             ))),
         },
     ));
 
     match result {
         Ok(summary) => {
-            let mut text = format!(
-                "Sinkronizirano: {} novih poruka, {} promjena oznaka, {} obrisano na poslužitelju",
-                summary.fetched, summary.flags_changed, summary.gone
+            let mut text = t!(
+                "Synced: {new} new messages, {flags} flag changes, {gone} deleted on the server",
+                new = summary.fetched,
+                flags = summary.flags_changed,
+                gone = summary.gone
             );
             if summary.failures > 0 {
-                text.push_str(&format!(" · neuspjelo: {}", summary.failures));
+                text.push_str(&t!(" · failed: {count}", count = summary.failures));
             }
             if summary.cancelled {
-                text.push_str(" · prekinuto; sljedeća sinkronizacija nastavlja odavde");
+                text.push_str(t!(" · stopped; the next sync continues from here"));
             }
             text
         }
-        Err(error) => format!("Sinkronizacija je prekinuta: {}", error_chain(&error)),
+        Err(error) => t!(
+            "The sync was interrupted: {error}",
+            error = error_chain(&error)
+        ),
     }
 }
 
@@ -199,7 +218,10 @@ pub enum CheckOutcome {
     Failed(String),
 }
 
-const LOCKED: &str = "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.";
+/// What a job says when another process holds the archive.
+fn locked() -> String {
+    t!("The archive is in use by another ImapBro process; try again later.").to_owned()
+}
 
 /// Runs `work` on a thread of its own and hands back what it returns.
 pub fn in_background<T: Send + 'static>(
@@ -227,16 +249,20 @@ pub fn spawn_check_account(
 fn login_problem(error: &ImapError) -> String {
     match error {
         ImapError::LoginRefused(_) => {
-            "Poslužitelj je odbio prijavu. Provjerite adresu i lozinku.".to_owned()
+            t!("The server refused the login. Check the address and the password.").to_owned()
         }
         ImapError::Connect { host, port, .. } | ImapError::Timeout { host, port } => {
-            format!("Ne mogu se spojiti na {host}:{port}. Provjerite naziv poslužitelja i port.")
+            t!(
+                "Cannot connect to {host}:{port}. Check the server name and the port.",
+                host = host,
+                port = port
+            )
         }
-        ImapError::InvalidHostName(_) => "Naziv poslužitelja nije ispravan.".to_owned(),
+        ImapError::InvalidHostName(_) => t!("The server name is not valid.").to_owned(),
         ImapError::StartTlsRefused(_) => {
-            "Poslužitelj na tom portu ne podržava STARTTLS.".to_owned()
+            t!("The server does not support STARTTLS on that port.").to_owned()
         }
-        other => format!("Prijava nije uspjela: {}", error_chain(other)),
+        other => t!("Login failed: {error}", error = error_chain(other)),
     }
 }
 
@@ -246,13 +272,16 @@ fn is_same_account(known: &Account, account: &NewAccount) -> bool {
         && known.username == account.username
 }
 
-const DUPLICATE: &str = "Arhiva već ima račun za tu adresu na tom poslužitelju.";
+/// What is said about an account the archive already has.
+fn duplicate() -> String {
+    t!("The archive already has an account for that address on that server.").to_owned()
+}
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("Vezu nije moguće pokrenuti: {error}"))
+        .map_err(|error| t!("Cannot start the connection: {error}", error = error))
 }
 
 /// The folders of a server that can hold mail, after a login.
@@ -280,13 +309,13 @@ fn run_check_account(
     let known = Archive::open_read_only(&dir).and_then(|archive| archive.accounts());
     match known {
         Ok(known) if known.iter().any(|known| is_same_account(known, &account)) => {
-            return failed(DUPLICATE.to_owned());
+            return failed(duplicate());
         }
         Ok(_) => {}
         Err(error) => {
-            return failed(format!(
-                "Arhivu nije moguće čitati: {}",
-                error_chain(&error)
+            return failed(t!(
+                "Cannot read the archive: {error}",
+                error = error_chain(&error)
             ));
         }
     }
@@ -312,7 +341,7 @@ fn run_check_account(
                 match imap::probe_certificate(&server).await {
                     Ok(fingerprint) => CheckOutcome::Untrusted(fingerprint),
                     Err(_) => {
-                        failed("Sigurnu vezu s poslužiteljem nije moguće uspostaviti.".to_owned())
+                        failed(t!("Cannot establish a secure connection to the server.").to_owned())
                     }
                 }
             }
@@ -336,8 +365,11 @@ pub fn spawn_add_account(
 
 fn open_for_writing(dir: &PathBuf) -> Result<Archive, String> {
     Archive::open(dir).map_err(|error| match error {
-        ArchiveError::Locked => LOCKED.to_owned(),
-        error => format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+        ArchiveError::Locked => locked(),
+        error => t!(
+            "Cannot open the archive: {error}",
+            error = error_chain(&error)
+        ),
     })
 }
 
@@ -351,10 +383,15 @@ fn run_add_account(
     let mut archive = open_for_writing(&dir)?;
     let known = archive.accounts().map_err(|error| error_chain(&error))?;
     if known.iter().any(|known| is_same_account(known, &account)) {
-        return Err(DUPLICATE.to_owned());
+        return Err(duplicate());
     }
     credentials::store_password(&account.host, account.port, &account.username, &password)
-        .map_err(|error| format!("Lozinku nije moguće spremiti: {}", error_chain(&error)))?;
+        .map_err(|error| {
+            t!(
+                "Cannot save the password: {error}",
+                error = error_chain(&error)
+            )
+        })?;
     (|| -> Result<(), ArchiveError> {
         let id = archive.add_account(account, imapbro_core::archive::now())?;
         if pin.is_some() {
@@ -371,7 +408,12 @@ fn run_add_account(
         }
         Ok(())
     })()
-    .map_err(|error| format!("Račun nije dodan: {}", error_chain(&error)))
+    .map_err(|error| {
+        t!(
+            "The account was not added: {error}",
+            error = error_chain(&error)
+        )
+    })
 }
 
 /// Asks an account's server which folders it has now and records the ones the
@@ -387,11 +429,11 @@ fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
     let mut archive = open_for_writing(&dir)?;
     let accounts = archive.accounts().map_err(|error| error_chain(&error))?;
     let Some(account) = accounts.iter().find(|known| known.id == account) else {
-        return Err("Račun više ne postoji u arhivi.".to_owned());
+        return Err(t!("The account is no longer in the archive.").to_owned());
     };
     let password = credentials::load_password(&account.host, account.port, &account.username)
         .map_err(|error| error_chain(&error))?
-        .ok_or_else(|| "Za račun nema spremljene lozinke.".to_owned())?;
+        .ok_or_else(|| t!("The account has no saved password.").to_owned())?;
     let server = Server::for_account(account);
     let listed = runtime()?
         .block_on(list_folders(&server, &account.username, &password))
@@ -422,7 +464,12 @@ pub fn save_folder_choices(dir: &PathBuf, choices: &[(i64, bool)]) -> Result<(),
     choices
         .iter()
         .try_for_each(|(folder, archived)| archive.select_folder(*folder, *archived))
-        .map_err(|error| format!("Odabir nije spremljen: {}", error_chain(&error)))
+        .map_err(|error| {
+            t!(
+                "The selection was not saved: {error}",
+                error = error_chain(&error)
+            )
+        })
 }
 
 /// What a move of the archive to another directory has got to.
@@ -465,19 +512,29 @@ fn run_move_archive(
         .copy_to(destination, &mut |copied, total| {
             let _ = sender.unbounded_send(MoveStep::Copied { copied, total });
         })
-        .map_err(|error| format!("Kopiranje nije uspjelo: {}", error_chain(&error)))?;
+        .map_err(|error| t!("Copying failed: {error}", error = error_chain(&error)))?;
     let _ = sender.unbounded_send(MoveStep::Checking);
-    let unusable = |error: ArchiveError| format!("Kopija nije ispravna: {}", error_chain(&error));
+    let unusable = |error: ArchiveError| {
+        t!(
+            "The copy is not valid: {error}",
+            error = error_chain(&error)
+        )
+    };
     let copy = Archive::open(destination).map_err(unusable)?;
     let verified = copy
         .packs()
         .verify()
-        .map_err(|error| format!("Kopiju nije moguće pročitati: {}", error_chain(&error)))?;
+        .map_err(|error| t!("Cannot read the copy: {error}", error = error_chain(&error)))?;
     if !verified.is_ok() || !copy.replay_report().problems.is_empty() {
-        return Err("Kopija se razlikuje od izvornika; arhiva nije premještena.".to_owned());
+        return Err(
+            t!("The copy differs from the original; the archive was not moved.").to_owned(),
+        );
     }
     if copy.stats().map_err(unusable)? != archive.stats().map_err(unusable)? {
-        return Err("Kopija nema sve što ima izvornik; arhiva nije premještena.".to_owned());
+        return Err(t!(
+            "The copy does not have everything the original has; the archive was not moved."
+        )
+        .to_owned());
     }
     Ok(())
 }
@@ -501,24 +558,29 @@ pub fn spawn_verify(dir: PathBuf) -> UnboundedReceiver<VerifyStep> {
 
 fn run_verify(dir: &PathBuf, sender: &UnboundedSender<VerifyStep>) -> Result<String, String> {
     {
-        let archive = Archive::open_read_only(dir)
-            .map_err(|error| format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)))?;
+        let archive = Archive::open_read_only(dir).map_err(|error| {
+            t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            )
+        })?;
         let report = archive
             .packs()
             .verify_with(&mut |read, total| {
                 let _ = sender.unbounded_send(VerifyStep::Read { read, total });
             })
-            .map_err(|error| format!("Provjera nije uspjela: {}", error_chain(&error)))?;
+            .map_err(|error| t!("The check failed: {error}", error = error_chain(&error)))?;
         if report.is_ok() {
-            Ok(format!(
-                "Arhiva je cjelovita: provjereno zapisa: {}, pack datoteka: {}.",
-                report.records, report.packs
+            Ok(t!(
+                "The archive is intact: records checked: {records}, pack files: {packs}.",
+                records = report.records,
+                packs = report.packs
             ))
         } else {
-            Err(format!(
-                "Oštećenih zapisa: {}. Pokrenite `imapbro verify` za pojedinosti; poruke \
-                 koje su još na poslužitelju sljedeća sinkronizacija može vratiti.",
-                report.problems.len()
+            Err(t!(
+                "Damaged records: {count}. Run `imapbro verify` for details; the next sync \
+                 can bring back messages that are still on the server.",
+                count = report.problems.len()
             ))
         }
     }
@@ -537,25 +599,35 @@ fn run_delete(dir: PathBuf, hash: ContentHash) -> String {
     let mut archive = match Archive::open(&dir) {
         Ok(archive) => archive,
         Err(ArchiveError::Locked) => {
-            return "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned();
+            return locked();
         }
-        Err(error) => return format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+        Err(error) => {
+            return t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            );
+        }
     };
     if let Err(error) = archive.delete_message(&hash, imapbro_core::archive::now()) {
-        return format!("Poruka nije izbrisana: {}", error_chain(&error));
+        return t!(
+            "The message was not deleted: {error}",
+            error = error_chain(&error)
+        );
     }
     // Deleting takes the message out of the archive; this takes it off the disk.
     match archive.compact() {
-        Ok(report) if report.packs_skipped == 0 => format!(
-            "Poruka je trajno izbrisana; oslobođeno {} KB.",
-            report.bytes_reclaimed.div_ceil(1000)
+        Ok(report) if report.packs_skipped == 0 => t!(
+            "The message was permanently deleted; {size} KB freed.",
+            size = report.bytes_reclaimed.div_ceil(1000)
         ),
-        Ok(_) => "Poruka je izbrisana iz arhive, ali jedna pack datoteka je oštećena pa \
-                  njezin sadržaj nije uklonjen s diska; pokrenite `imapbro verify`."
-            .to_owned(),
-        Err(error) => format!(
-            "Poruka je izbrisana iz arhive, ali nije uklonjena s diska: {}",
-            error_chain(&error)
+        Ok(_) => t!(
+            "The message was deleted from the archive, but a pack file is damaged, so its \
+             content was not removed from the disk; run `imapbro verify`."
+        )
+        .to_owned(),
+        Err(error) => t!(
+            "The message was deleted from the archive but not removed from the disk: {error}",
+            error = error_chain(&error)
         ),
     }
 }
@@ -604,19 +676,29 @@ fn run_restore(
     let mut archive = match opened {
         Ok(archive) => archive,
         Err(ArchiveError::Locked) => {
-            return "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned();
+            return locked();
         }
-        Err(error) => return format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+        Err(error) => {
+            return t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            );
+        }
     };
     let accounts = match archive.accounts() {
         Ok(accounts) => accounts,
-        Err(error) => return format!("Arhivu nije moguće čitati: {}", error_chain(&error)),
+        Err(error) => {
+            return t!(
+                "Cannot read the archive: {error}",
+                error = error_chain(&error)
+            );
+        }
     };
     let Some(destination) = accounts
         .iter()
         .find(|account| account.id == request.destination_account)
     else {
-        return "Odredišni račun više ne postoji u arhivi.".to_owned();
+        return t!("The destination account is no longer in the archive.").to_owned();
     };
     let password = match credentials::load_password(
         &destination.host,
@@ -624,7 +706,7 @@ fn run_restore(
         &destination.username,
     ) {
         Ok(Some(password)) => password,
-        Ok(None) => return format!("{}: nema spremljene lozinke.", destination.name),
+        Ok(None) => return t!("{account}: no saved password.", account = destination.name),
         Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -632,13 +714,13 @@ fn run_restore(
         .build()
     {
         Ok(runtime) => runtime,
-        Err(error) => return format!("Vraćanje nije moguće pokrenuti: {error}"),
+        Err(error) => return t!("Cannot start the restore: {error}", error = error),
     };
 
     runtime.block_on(async {
-        send(JobUpdate::Status(format!(
-            "{}: spajanje…",
-            destination.name
+        send(JobUpdate::Status(t!(
+            "{account}: connecting…",
+            account = destination.name
         )));
         let server = imap::Server::for_account(destination);
         let mut connection =
@@ -647,11 +729,16 @@ fn run_restore(
                 Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),
             };
         send(JobUpdate::Status(
-            "Uspoređujem arhivu s poslužiteljem…".to_owned(),
+            t!("Comparing the archive with the server…").to_owned(),
         ));
         let plan = match restore::plan(&archive, &mut connection, &request).await {
             Ok(plan) => plan,
-            Err(error) => return format!("Plan nije moguće izraditi: {}", error_chain(&error)),
+            Err(error) => {
+                return t!(
+                    "Cannot work out the plan: {error}",
+                    error = error_chain(&error)
+                );
+            }
         };
         let rows: Vec<PlanRow> = plan
             .folders
@@ -669,7 +756,10 @@ fn run_restore(
         send(JobUpdate::Plan(rows));
         if !execute {
             let _ = connection.logout().await;
-            return format!("Plan je spreman: {total} poruka za vraćanje.");
+            return t!(
+                "The plan is ready: {total} messages to restore.",
+                total = total
+            );
         }
 
         let outcomes = restore::execute(
@@ -677,11 +767,11 @@ fn run_restore(
             &mut connection,
             &plan,
             &mut |folder, progress| {
-                send(JobUpdate::Status(format!(
-                    "{}: {} od {}",
-                    imap::display_name(&folder.destination),
-                    progress.restored,
-                    progress.to_restore
+                send(JobUpdate::Status(t!(
+                    "{folder}: {restored} of {total}",
+                    folder = imap::display_name(&folder.destination),
+                    restored = progress.restored,
+                    total = progress.to_restore
                 )));
             },
         )
@@ -696,9 +786,10 @@ fn run_restore(
                     restored += report.restored;
                     refused += report.failed.len();
                     for failure in report.failed.iter().take(5) {
-                        send(JobUpdate::Problem(format!(
-                            "{name}: poslužitelj je odbio poruku: {}",
-                            failure.reason
+                        send(JobUpdate::Problem(t!(
+                            "{folder}: the server refused a message: {reason}",
+                            folder = name,
+                            reason = failure.reason
                         )));
                     }
                 }
@@ -711,13 +802,14 @@ fn run_restore(
                 }
             }
         }
-        let mut text = format!("Vraćeno poruka: {restored}");
+        let mut text = t!("Messages restored: {restored}", restored = restored);
         if refused > 0 {
-            text.push_str(&format!(" · odbijeno: {refused}"));
+            text.push_str(&t!(" · refused: {count}", count = refused));
         }
         if failed_folders > 0 {
-            text.push_str(&format!(
-                " · mapa s greškom: {failed_folders} (pokrenite ponovno za nastavak)"
+            text.push_str(&t!(
+                " · folders with errors: {count} (run again to continue)",
+                count = failed_folders
             ));
         }
         text

@@ -4233,6 +4233,7 @@ dependencies = [
  "lb-wry",
  "serde",
  "serde_json",
+ "sys-locale",
  "tokio",
  "ureq",
 ]

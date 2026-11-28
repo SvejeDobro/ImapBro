@@ -6,6 +6,7 @@ mod account_view;
 mod archive_view;
 mod discover;
 mod folders;
+mod i18n;
 mod images;
 mod jobs;
 mod page;
@@ -42,6 +43,7 @@ use imapbro_core::{Archive, ContentHash, error_chain, imap};
 use crate::account_view::{AccountsEvent, AccountsView};
 use crate::archive_view::{ArchiveEvent, ArchiveView};
 use crate::folders::{FolderInfo, FolderNode};
+use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
@@ -58,7 +60,7 @@ type SharedArchive = Rc<RefCell<Archive>>;
 fn local_time(unix_seconds: Option<i64>) -> String {
     unix_seconds
         .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-        .map(|time| time.format("%d.%m.%Y. %H:%M").to_string())
+        .map(|time| time.format(i18n::date_time_format()).to_string())
         .unwrap_or_default()
 }
 
@@ -161,7 +163,7 @@ impl ListDelegate for Messages {
             .unwrap_or_default();
         let subject = match row.subject.as_deref() {
             Some(subject) if !subject.trim().is_empty() => subject.to_owned(),
-            _ => "(bez predmeta)".to_owned(),
+            _ => t!("(no subject)").to_owned(),
         };
         let mut second = div().flex().items_center().gap_2().child(if row.unread {
             // Unread on the server at the last sync: bold, like a mail
@@ -488,7 +490,7 @@ fn safe_file_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').to_owned();
     if cleaned.is_empty() {
-        "privitak".to_owned()
+        t!("attachment").to_owned()
     } else {
         cleaned
     }
@@ -672,7 +674,9 @@ impl MainView {
             .new(|cx| ListState::new(Messages::new(archive.clone()), window, cx).searchable(false));
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Pretraži: račun from:ivan has:attachment since:2026-01-01")
+                .placeholder(t!(
+                    "Search: invoice from:ivan has:attachment since:2026-01-01"
+                ))
                 .default_value(start.search.clone().unwrap_or_default())
         });
 
@@ -757,7 +761,7 @@ impl MainView {
             return;
         }
         self.working = true;
-        self.job_status = Some("Sinkronizacija…".into());
+        self.job_status = Some(t!("Syncing…").into());
         self.job_problems.clear();
         self.sync_rows = self
             .archive
@@ -862,20 +866,22 @@ impl MainView {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Sinkronizacija"),
+                    .child(t!("Synchronization")),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("računa gotovo: {done} od {}", self.sync_rows.len())),
-            );
+            .child(div().flex_1().text_xs().text_color(muted).child(t!(
+                "accounts done: {done} of {total}",
+                done = done,
+                total = self.sync_rows.len()
+            )));
         if self.working {
             head = head.child(
                 Button::new("sync-cancel")
                     .xsmall()
-                    .label(if stopping { "Prekidam…" } else { "Prekini" })
+                    .label(if stopping {
+                        t!("Stopping…")
+                    } else {
+                        t!("Stop")
+                    })
                     .disabled(stopping)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(cancel) = &this.sync_cancel {
@@ -890,7 +896,7 @@ impl MainView {
                     .xsmall()
                     .ghost()
                     .icon(Icon::new(assets::IconName::X))
-                    .label("Zatvori")
+                    .label(t!("Close"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_shown = false;
                         cx.notify();
@@ -907,22 +913,29 @@ impl MainView {
             .overflow_y_scroll();
         for row in &self.sync_rows {
             let (state, colour, percent) = match &row.state {
-                SyncState::Waiting => ("čeka".to_owned(), muted, 0.),
+                SyncState::Waiting => (t!("waiting").to_owned(), muted, 0.),
                 SyncState::Running if row.to_fetch > 0 => (
-                    format!("{} — {} od {}", row.folder, row.fetched, row.to_fetch),
+                    t!(
+                        "{folder} — {fetched} of {total}",
+                        fetched = row.fetched,
+                        total = row.to_fetch,
+                        folder = row.folder
+                    ),
                     cx.theme().foreground,
                     row.fetched as f32 * 100. / row.to_fetch as f32,
                 ),
                 SyncState::Running if row.folder.is_empty() => {
-                    ("spajanje…".to_owned(), cx.theme().foreground, 0.)
+                    (t!("connecting…").to_owned(), cx.theme().foreground, 0.)
                 }
                 SyncState::Running => (
-                    format!("{} — provjera", row.folder),
+                    t!("{folder} — checking", folder = row.folder),
                     cx.theme().foreground,
                     0.,
                 ),
-                SyncState::Done => ("gotovo".to_owned(), muted, 100.),
-                SyncState::Failed(error) => (format!("greška: {error}"), cx.theme().red, 0.),
+                SyncState::Done => (t!("done").to_owned(), muted, 100.),
+                SyncState::Failed(error) => {
+                    (t!("error: {error}", error = error), cx.theme().red, 0.)
+                }
             };
             rows = rows.child(
                 div()
@@ -952,7 +965,7 @@ impl MainView {
                                     .flex_none()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(format!("novih poruka: {}", row.new)),
+                                    .child(t!("new messages: {count}", count = row.new)),
                             ),
                     )
                     .child(
@@ -1064,11 +1077,11 @@ impl MainView {
         let copy = match Archive::open_read_only(destination) {
             Ok(copy) => copy,
             Err(error) => {
-                return format!(
-                    "Kopija je na {}, ali je nije moguće otvoriti ({}); arhiva ostaje gdje je \
-                     bila.",
-                    destination.display(),
-                    error_chain(&error)
+                return t!(
+                    "The copy is at {path}, but it cannot be opened ({error}); the archive \
+                     stays where it was.",
+                    path = destination.display(),
+                    error = error_chain(&error)
                 )
                 .into();
             }
@@ -1088,16 +1101,16 @@ impl MainView {
         self.reload_folders(cx);
         self.refresh_list(cx);
         match Archive::remove_files(&old) {
-            Ok(()) => format!(
-                "Arhiva je premještena u {}. Stara mapa je obrisana.",
-                self.dir.display()
+            Ok(()) => t!(
+                "The archive was moved to {path}. The old folder was deleted.",
+                path = self.dir.display()
             ),
-            Err(error) => format!(
-                "Arhiva je premještena u {}, ali staru mapu {} nije bilo moguće obrisati \
-                 ({}); obrišite je ručno.",
-                self.dir.display(),
-                old.display(),
-                error_chain(&error)
+            Err(error) => t!(
+                "The archive was moved to {path}, but the old folder {old} could not be \
+                 deleted ({error}); delete it by hand.",
+                path = self.dir.display(),
+                old = old.display(),
+                error = error_chain(&error)
             ),
         }
         .into()
@@ -1125,9 +1138,10 @@ impl MainView {
                         this._account_subscription = None;
                         this.job_problems.clear();
                         this.job_status = Some(
-                            format!(
-                                "Račun je dodan; mapa za arhiviranje: {archived}. Pokrenite \
-                                 sinkronizaciju da se pošta preuzme."
+                            t!(
+                                "Account added; folders to archive: {archived}. Run a sync \
+                                 to fetch the mail.",
+                                archived = archived
                             )
                             .into(),
                         );
@@ -1187,15 +1201,21 @@ impl MainView {
         });
         self.job_problems.clear();
         self.job_status = Some(match written {
-            Ok(()) if archive_them => {
-                format!("Odobreno mapa: {count}. Arhivirat će se pri sljedećoj sinkronizaciji.")
+            Ok(()) if archive_them => t!(
+                "Folders approved: {count}. They will be archived at the next sync.",
+                count = count
+            )
+            .into(),
+            Ok(()) => t!("Folders that will not be archived: {count}.", count = count).into(),
+            Err(ArchiveError::Locked) => {
+                t!("Another ImapBro process is using the archive right now; try again later.")
                     .into()
             }
-            Ok(()) => format!("Mapa koje se neće arhivirati: {count}.").into(),
-            Err(ArchiveError::Locked) => {
-                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".into()
-            }
-            Err(error) => format!("Odluku nije moguće spremiti: {}", error_chain(&error)).into(),
+            Err(error) => t!(
+                "The decision cannot be saved: {error}",
+                error = error_chain(&error)
+            )
+            .into(),
         });
         self.reload_folders(cx);
         cx.notify();
@@ -1222,15 +1242,16 @@ impl MainView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(format!(
-                        "Mape koje čekaju odobrenje: {}. Dok ih ne odobrite, ne arhiviraju se.",
-                        self.pending.len()
+                    .child(div().flex_1().child(t!(
+                        "Folders awaiting approval: {count}. They are not archived until you \
+                         approve them.",
+                        count = self.pending.len()
                     )))
                     .child(
                         Button::new("approve-all")
                             .small()
                             .primary()
-                            .label("Arhiviraj sve")
+                            .label(t!("Archive all"))
                             .disabled(self.working)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decide(all.clone(), true, cx)
@@ -1239,7 +1260,7 @@ impl MainView {
                     .child(
                         Button::new("decline-all")
                             .small()
-                            .label("Nijednu")
+                            .label(t!("Archive none"))
                             .disabled(self.working)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decide(decline_all.clone(), false, cx)
@@ -1258,7 +1279,7 @@ impl MainView {
                     .child(
                         Button::new(SharedString::from(format!("approve-{id}")))
                             .small()
-                            .label("Arhiviraj")
+                            .label(t!("Archive it"))
                             .disabled(self.working)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.decide(vec![id], true, cx)),
@@ -1268,7 +1289,7 @@ impl MainView {
                         Button::new(SharedString::from(format!("decline-{id}")))
                             .small()
                             .ghost()
-                            .label("Ne arhiviraj")
+                            .label(t!("Don't archive"))
                             .disabled(self.working)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.decide(vec![id], false, cx)),
@@ -1281,7 +1302,10 @@ impl MainView {
                 div()
                     .pl_4()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("… i još {}", self.pending.len() - PENDING_SHOWN)),
+                    .child(t!(
+                        "… and {count} more",
+                        count = self.pending.len() - PENDING_SHOWN
+                    )),
             );
         }
         Some(bar)
@@ -1300,7 +1324,7 @@ impl MainView {
                 // Whatever was still waiting or running did not get its turn.
                 for row in &mut self.sync_rows {
                     if matches!(row.state, SyncState::Waiting | SyncState::Running) {
-                        row.state = SyncState::Failed("nije dovršeno".into());
+                        row.state = SyncState::Failed(t!("not finished").into());
                     }
                 }
                 self.job_status = Some(summary.into());
@@ -1389,9 +1413,10 @@ impl MainView {
                             imap::display_name(&place.folder_path)
                         );
                         match place.gone_at {
-                            Some(gone) => format!(
-                                "{folder} (obrisano na poslužitelju, uočeno {})",
-                                local_time(Some(gone))
+                            Some(gone) => t!(
+                                "{folder} (deleted on the server, noticed {time})",
+                                time = local_time(Some(gone)),
+                                folder = folder
                             ),
                             None => folder,
                         }
@@ -1435,7 +1460,7 @@ impl MainView {
                 to: String::new(),
                 cc: String::new(),
                 date: String::new(),
-                subject: "Poruku nije moguće pročitati iz arhive".to_owned(),
+                subject: t!("The message cannot be read from the archive").to_owned(),
                 attachments: Vec::new(),
                 text: error.to_string().into(),
                 html: None,
@@ -1524,7 +1549,7 @@ impl MainView {
         // and the list are read again.
         self.working = true;
         self.job_problems.clear();
-        self.job_status = Some("Brišem poruku…".into());
+        self.job_status = Some(t!("Deleting the message…").into());
         let mut updates = jobs::spawn_delete(self.dir.clone(), hash);
         self._job = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
@@ -1541,7 +1566,7 @@ impl MainView {
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (_, subject) = self.confirm_delete.as_ref()?;
         let subject = if subject.trim().is_empty() {
-            SharedString::from("(bez predmeta)")
+            SharedString::from(t!("(no subject)"))
         } else {
             subject.clone()
         };
@@ -1572,25 +1597,25 @@ impl MainView {
                             div()
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Izbrisati poruku iz arhive?"),
+                                .child(t!("Delete the message from the archive?")),
                         )
                         .child(div().truncate().child(subject))
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "Poruka se trajno briše iz arhive i s diska, i ne arhivira se \
-                             ponovno. Ovo se ne može poništiti. Na poslužitelju se ništa ne \
-                             mijenja.",
-                                ),
+                                .child(t!(
+                                    "The message is permanently deleted from the archive and \
+                                     from the disk, and is not archived again. This cannot be \
+                                     undone. Nothing changes on the server."
+                                )),
                         )
                         .child(
                             div()
                                 .flex()
                                 .justify_end()
                                 .gap_2()
-                                .child(Button::new("delete-no").label("Odustani").on_click(
+                                .child(Button::new("delete-no").label(t!("Cancel")).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.confirm_delete = None;
                                         cx.notify();
@@ -1599,7 +1624,7 @@ impl MainView {
                                 .child(
                                     Button::new("delete-yes")
                                         .danger()
-                                        .label("Izbriši")
+                                        .label(t!("Delete"))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.delete_confirmed(cx)),
                                         ),
@@ -1621,7 +1646,7 @@ impl MainView {
         let urls = images::remote_image_urls(&html);
         let wanted = urls.len();
         self.job_problems.clear();
-        self.job_status = Some("Preuzimam slike…".into());
+        self.job_status = Some(t!("Loading images…").into());
         let fetching = cx.background_spawn(async move { images::fetch(urls) });
         cx.spawn(async move |this, cx| {
             let fetched = fetching.await;
@@ -1646,7 +1671,14 @@ impl MainView {
                             })
                             .collect(),
                     );
-                    this.job_status = Some(format!("Preuzeto slika: {count} od {wanted}.").into());
+                    this.job_status = Some(
+                        t!(
+                            "Images loaded: {count} of {wanted}.",
+                            count = count,
+                            wanted = wanted
+                        )
+                        .into(),
+                    );
                     this.load_page(cx);
                 }
                 cx.notify();
@@ -1692,12 +1724,12 @@ impl MainView {
             return;
         };
         let Ok(raw) = self.archive.borrow().read_message(&hash) else {
-            self.job_status = Some("Poruku nije moguće pročitati iz arhive.".into());
+            self.job_status = Some(t!("The message cannot be read from the archive.").into());
             cx.notify();
             return;
         };
         let stem = if subject.trim().is_empty() {
-            "poruka".to_owned()
+            t!("message").to_owned()
         } else {
             safe_file_name(&subject).chars().take(80).collect()
         };
@@ -1706,7 +1738,7 @@ impl MainView {
             self.write_file(
                 &PathBuf::from(dir).join(&name),
                 &raw,
-                "Poruka spremljena",
+                t!("Message saved"),
                 cx,
             );
             return;
@@ -1715,7 +1747,7 @@ impl MainView {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = chosen.await {
                 this.update(cx, |this, cx| {
-                    this.write_file(&path, &raw, "Poruka spremljena", cx);
+                    this.write_file(&path, &raw, t!("Message saved"), cx);
                     cx.reveal_path(&path);
                 })
                 .ok();
@@ -1755,17 +1787,17 @@ impl MainView {
             ),
         };
         let mut lines = vec![
-            ("Od", preview.from.clone()),
-            ("Za", preview.to.clone()),
-            ("Kopija", preview.cc.clone()),
-            ("Datum", preview.date.clone()),
+            (t!("From"), preview.from.clone()),
+            (t!("To"), preview.to.clone()),
+            (t!("Cc"), preview.cc.clone()),
+            (t!("Date"), preview.date.clone()),
         ];
         let files: Vec<&str> = preview
             .attachments
             .iter()
             .map(|(name, _)| name.as_str())
             .collect();
-        lines.push(("Privici", files.join(", ")));
+        lines.push((t!("Attachments"), files.join(", ")));
         let rows: String = lines
             .iter()
             .filter(|(_, value)| !value.is_empty())
@@ -1779,7 +1811,7 @@ impl MainView {
             "data:"
         };
         let page = format!(
-            "<!doctype html><html lang=\"hr\"><head><meta charset=\"utf-8\">\
+            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
              <meta http-equiv=\"Content-Security-Policy\" \
              content=\"default-src 'none'; img-src {images}; style-src 'unsafe-inline'\">\
              <title>{title}</title><style>body {{ font-family: sans-serif; margin: 2em; }} \
@@ -1787,6 +1819,7 @@ impl MainView {
              table.h td:first-child {{ color: #666; }} hr {{ margin: 1em 0; }}</style></head>\
              <body><h2>{title}</h2><table class=\"h\">{rows}</table><hr>{body}</body></html>",
             title = escape_html(&preview.subject),
+            lang = i18n::language().code(),
         );
         let dir = opened_attachments_dir();
         let path = dir.join(format!("ispis-{}.html", &hash.to_string()[..12]));
@@ -1797,9 +1830,13 @@ impl MainView {
                 if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
                     cx.open_with_system(&path);
                 }
-                "Poruka je otvorena u pregledniku; ispišite je odande (Ctrl+P).".into()
+                t!("The message is open in the browser; print it from there (Ctrl+P).").into()
             }
-            Err(error) => format!("Poruku nije moguće pripremiti za ispis: {error}").into(),
+            Err(error) => t!(
+                "The message cannot be prepared for printing: {error}",
+                error = error
+            )
+            .into(),
         });
         cx.notify();
     }
@@ -1816,7 +1853,7 @@ impl MainView {
             .ok()
             .and_then(|raw| message::attachment(&raw, index));
         let Some(attachment) = attachment else {
-            self.job_status = Some("Privitak nije moguće pročitati iz arhive.".into());
+            self.job_status = Some(t!("The attachment cannot be read from the archive.").into());
             cx.notify();
             return;
         };
@@ -1839,7 +1876,7 @@ impl MainView {
     }
 
     fn write_attachment(&mut self, path: &Path, data: &[u8], cx: &mut Context<Self>) {
-        self.write_file(path, data, "Privitak spremljen", cx);
+        self.write_file(path, data, t!("Attachment saved"), cx);
     }
 
     /// Writes a file the user asked for and says how it went.
@@ -1850,7 +1887,12 @@ impl MainView {
                 mark_as_downloaded(path);
                 format!("{done}: {}", path.display()).into()
             }
-            Err(error) => format!("Nije spremljeno u {}: {error}", path.display()).into(),
+            Err(error) => t!(
+                "Not saved to {path}: {error}",
+                path = path.display(),
+                error = error
+            )
+            .into(),
         });
         cx.notify();
     }
@@ -1868,7 +1910,7 @@ impl MainView {
             .ok()
             .and_then(|raw| message::attachment(&raw, index));
         let Some(attachment) = attachment else {
-            self.job_status = Some("Privitak nije moguće pročitati iz arhive.".into());
+            self.job_status = Some(t!("The attachment cannot be read from the archive.").into());
             cx.notify();
             return;
         };
@@ -1889,9 +1931,9 @@ impl MainView {
                 if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
                     cx.open_with_system(&path);
                 }
-                format!("Otvoren privitak: {name}").into()
+                t!("Attachment opened: {name}", name = name).into()
             }
-            Err(error) => format!("Privitak nije moguće otvoriti: {error}").into(),
+            Err(error) => t!("The attachment cannot be opened: {error}", error = error).into(),
         });
         cx.notify();
     }
@@ -1924,7 +1966,7 @@ impl MainView {
                 .items_center()
                 .justify_center()
                 .text_color(muted)
-                .child("Odaberite poruku")
+                .child(t!("Select a message"))
                 .into_any_element();
         };
         let line = |label: &'static str, value: &str| {
@@ -1951,22 +1993,26 @@ impl MainView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(preview.subject.clone()),
             )
-            .child(line("Od:", &preview.from))
-            .child(line("Za:", &preview.to));
+            .child(line(t!("From:"), &preview.from))
+            .child(line(t!("To:"), &preview.to));
         if !preview.cc.is_empty() {
-            header = header.child(line("Kopija:", &preview.cc));
+            header = header.child(line(t!("Cc:"), &preview.cc));
         }
-        header = header.child(line("Datum:", &preview.date));
+        header = header.child(line(t!("Date:"), &preview.date));
         if !preview.archived.is_empty() {
-            header = header.child(line("Arhivirano:", &preview.archived));
+            header = header.child(line(t!("Archived:"), &preview.archived));
         }
         if !preview.places.is_empty() {
-            header = header.child(line("Mapa:", &preview.places.join("; ")));
+            header = header.child(line(t!("Folder:"), &preview.places.join("; ")));
         }
         if !preview.attachments.is_empty() {
             let mut files = div().flex().flex_wrap().gap_2();
             for (index, (name, size)) in preview.attachments.iter().enumerate() {
-                let name = if name.is_empty() { "(bez imena)" } else { name };
+                let name = if name.is_empty() {
+                    t!("(no name)")
+                } else {
+                    name
+                };
                 let opens = opens_directly(name);
                 files = files.child(
                     div()
@@ -1994,7 +2040,7 @@ impl MainView {
                                         )
                                         .child(format!("{name} · {}", readable_size(*size)))
                                 })
-                                .tooltip(if opens { "Otvori" } else { "Spremi kao…" })
+                                .tooltip(if opens { t!("Open") } else { t!("Save as…") })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_attachment(index, cx)
                                 })),
@@ -2003,8 +2049,8 @@ impl MainView {
                             Button::new(SharedString::from(format!("save-{index}")))
                                 .small()
                                 .ghost()
-                                .label("Spremi")
-                                .tooltip("Spremi kao…")
+                                .label(t!("Save"))
+                                .tooltip(t!("Save as…"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_attachment(index, cx)
                                 })),
@@ -2020,18 +2066,18 @@ impl MainView {
                             .w(px(92.))
                             .flex_none()
                             .text_color(muted)
-                            .child("Privici:"),
+                            .child(t!("Attachments:")),
                     )
                     .child(files),
             );
         }
         if preview.hash.is_some() {
-            let mut views = vec![(BodyView::Text, "Tekst")];
+            let mut views = vec![(BodyView::Text, t!("Text"))];
             if preview.html.is_some() {
-                views.insert(0, (BodyView::Original, "Izvorni izgled"));
+                views.insert(0, (BodyView::Original, t!("Original layout")));
             }
-            views.push((BodyView::Headers, "Zaglavlja"));
-            views.push((BodyView::Source, "Izvor poruke"));
+            views.push((BodyView::Headers, t!("Headers")));
+            views.push((BodyView::Source, t!("Message source")));
             let mut tools = div().flex().flex_wrap().items_center().gap_1();
             for (index, (view, label)) in views.into_iter().enumerate() {
                 let mut button = Button::new(SharedString::from(format!("view-{index}")))
@@ -2050,7 +2096,7 @@ impl MainView {
                         .small()
                         .ghost()
                         .icon(Icon::new(assets::IconName::Save))
-                        .label("Spremi kao EML")
+                        .label(t!("Save as EML"))
                         .on_click(cx.listener(|this, _, _, cx| this.save_message(cx))),
                 )
                 .child(
@@ -2058,8 +2104,10 @@ impl MainView {
                         .small()
                         .ghost()
                         .icon(Icon::new(assets::IconName::Printer))
-                        .label("Ispis")
-                        .tooltip("Otvara poruku u pregledniku, odakle se ispisuje")
+                        .label(t!("Print"))
+                        .tooltip(t!(
+                            "Opens the message in the browser, to print it from there"
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| this.print_message(cx))),
                 );
             header = header.child(tools);
@@ -2071,17 +2119,20 @@ impl MainView {
                     .text_sm()
                     .text_color(muted);
                 if preview.remote_allowed {
-                    note = note.child("Slike s interneta su zatražene za ovu poruku.");
+                    note = note.child(t!(
+                        "Images from the internet were requested for this message."
+                    ));
                 } else {
                     note = note
-                        .child(format!(
-                            "Slike s interneta nisu učitane ({}), radi zaštite privatnosti.",
-                            preview.remote_images
+                        .child(t!(
+                            "Images from the internet were not loaded ({count}), to protect \
+                             your privacy.",
+                            count = preview.remote_images
                         ))
                         .child(
                             Button::new("remote-images")
                                 .small()
-                                .label("Preuzmi slike")
+                                .label(t!("Load images"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.fetch_remote_images(cx)),
                                 ),
@@ -2219,7 +2270,7 @@ fn tree_items(
     };
     add(
         Place::default().tree_id(),
-        "Sve poruke".to_owned(),
+        t!("All messages").to_owned(),
         TreeRow {
             icon: assets::IconName::Mails,
             depth: 0,
@@ -2380,7 +2431,7 @@ impl Render for MainView {
                 };
                 let asker = asker.clone();
                 menu.item(
-                    PopupMenuItem::new("Izbriši iz arhive…")
+                    PopupMenuItem::new(t!("Delete from the archive…"))
                         .icon(Icon::new(assets::IconName::Trash))
                         .on_click(move |_, _, cx| {
                             let subject = SharedString::from(subject.clone());
@@ -2397,8 +2448,13 @@ impl Render for MainView {
         };
         let status: SharedString = match &self.problem {
             Some(problem) => problem.clone(),
-            None if (shown as u64) < total => format!("{total} poruka, učitano {shown}").into(),
-            None => format!("{total} poruka").into(),
+            None if (shown as u64) < total => t!(
+                "{total} messages, {shown} loaded",
+                total = total,
+                shown = shown
+            )
+            .into(),
+            None => t!("{total} messages", total = total).into(),
         };
         let status_color = if self.problem.is_some() {
             cx.theme().red
@@ -2446,14 +2502,14 @@ impl Render for MainView {
                                 Button::new("sync")
                                     .primary()
                                     .icon(Icon::new(assets::IconName::RefreshCw))
-                                    .label("Sinkroniziraj")
+                                    .label(t!("Sync"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
                             )
                             .child(
                                 Button::new("restore")
                                     .icon(Icon::new(assets::IconName::Undo2))
-                                    .label("Vrati poštu…")
+                                    .label(t!("Restore mail…"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_restore(window, cx)
@@ -2462,7 +2518,7 @@ impl Render for MainView {
                             .child(
                                 Button::new("accounts")
                                     .icon(Icon::new(assets::IconName::Users))
-                                    .label("Računi…")
+                                    .label(t!("Accounts…"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_account_form(window, cx)
@@ -2471,7 +2527,7 @@ impl Render for MainView {
                             .child(
                                 Button::new("archive")
                                     .icon(Icon::new(assets::IconName::HardDrive))
-                                    .label("Arhiva…")
+                                    .label(t!("Archive…"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_archive_view(window, cx)
@@ -2577,12 +2633,14 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
     // Started without an archive: the one that was open last.
     let path = path
         .or_else(|| settings.last_archive.as_deref().map(PathBuf::from))
-        .ok_or("Pokrenite s putanjom arhive: imapbro-app <mapa arhive>")?;
+        .ok_or(t!(
+            "Start with the path of an archive: imapbro-app <archive folder>"
+        ))?;
     let cannot_open = |error: ArchiveError| {
-        format!(
-            "Arhivu {} nije moguće otvoriti: {}",
-            path.display(),
-            error_chain(&error)
+        t!(
+            "The archive {path} cannot be opened: {error}",
+            path = path.display(),
+            error = error_chain(&error)
         )
     };
     // Bring the archive up to date as a writer, then let go of it: the window
@@ -2590,9 +2648,9 @@ fn open_archive() -> Result<(Archive, PathBuf, SharedString, Start), String> {
     match Archive::open(&path) {
         Ok(mut writer) => {
             writer.index_pending(&mut |_| {}).map_err(|error| {
-                format!(
-                    "Indeks pretrage nije moguće osvježiti: {}",
-                    error_chain(&error)
+                t!(
+                    "The search index cannot be updated: {error}",
+                    error = error_chain(&error)
                 )
             })?;
         }
@@ -2664,6 +2722,7 @@ fn remember_window(window: &Window) {
 
 fn main() {
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
+    i18n::choose_language(Settings::load().language.as_deref());
     let opened = open_archive();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);

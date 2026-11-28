@@ -13,7 +13,8 @@ The original concept document is in `docs/` (local only, not in the repo).
 - `crates/imapbro-cli` — the `imapbro` binary, a thin front end over the core.
 - `crates/imapbro-app` — the desktop app (`imapbro-app <archive-dir>`), built on
   `gpui-kit` 0.11 (GPUI plus the gpui-component library; import everything
-  through `gpui_kit::`, never `gpui::`). Its text is Croatian.
+  through `gpui_kit::`, never `gpui::`). Its text is English in the source
+  and translated to Croatian; see "Text and languages" below.
 
 ## Commands
 
@@ -209,6 +210,26 @@ backslash escapes inside a heredoc do not survive.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 
+## Text and languages
+
+- English is the app's language; Croatian is a translation, and the user's
+  own language. Every text a user can see is written in English inside
+  `t!("…")` (`imapbro-app/src/i18n.rs`), with values passed by name:
+  `t!("Copying: {copied} of {total}", copied = a, total = b)`. That English
+  is also the key of the translation.
+- Translations are `locales/hr/*.json`, `"English": "Hrvatski"`, built into
+  the program. A test fails if a `t!` text has no Croatian, if a translation
+  is no longer used, or if two files translate the same text differently. So
+  a new text means a new line in one of those files in the same change.
+- No plural forms: word counts as "Messages: 5", not "5 messages", where a
+  singular would read wrong.
+- The language is `IMAPBRO_LANG`, else the settings (chosen on the "Archive"
+  screen), else the system's if it is one of ours, else English. Tests and
+  `drive.ps1` runs are in English unless `IMAPBRO_LANG=hr` is set.
+- Errors from the core (`error_chain`) are English and are passed into
+  translated texts as values. Dates follow the language
+  (`i18n::date_time_format`).
+
 ## Out of scope for v1
 
 OAuth2 (M365, Gmail), SMTP journaling, PST, compliance features, archive
@@ -217,6 +238,7 @@ system tray.
 
 ## Conventions
 
-- Code, comments and commit messages in English; the user talks in Croatian.
+- Code, comments, commit messages and the app's source text in English; the
+  user talks in Croatian.
 - No `unsafe`. Message content is untrusted input.
 - No `LICENSE` file until the licensing model is decided.

@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 use imapbro_core::archive::{Stats, SyncRun};
 
+use crate::i18n::{self, Language, t};
 use crate::jobs::{self, MoveStep, VerifyStep};
+use crate::settings::Settings;
 use crate::{NO_OPEN_VARIABLE, SharedArchive, local_time, readable_size};
 
 /// How many syncs the log shows.
@@ -71,22 +73,25 @@ fn duration(seconds: i64) -> String {
 /// How a sync ended, in the user's words, and whether that is good news.
 fn outcome(run: &SyncRun) -> (String, bool) {
     if let Some(error) = &run.error {
-        return (format!("Nije uspjelo: {error}"), false);
+        return (t!("Failed: {error}", error = error), false);
     }
     let mut parts = Vec::new();
     if run.cancelled {
-        parts.push("Prekinuto".to_owned());
+        parts.push(t!("Cancelled").to_owned());
     } else if run.failed_folders == 0 {
-        parts.push("Uspjelo".to_owned());
+        parts.push(t!("Succeeded").to_owned());
     }
     if run.failed_folders > 0 {
-        parts.push(format!("Mapa s greškom: {}", run.failed_folders));
+        parts.push(t!(
+            "Folders with errors: {count}",
+            count = run.failed_folders
+        ));
     }
     if run.flags_changed > 0 {
-        parts.push(format!("promjena oznaka: {}", run.flags_changed));
+        parts.push(t!("flag changes: {count}", count = run.flags_changed));
     }
     if run.gone > 0 {
-        parts.push(format!("obrisano na poslužitelju: {}", run.gone));
+        parts.push(t!("deleted on the server: {count}", count = run.gone));
     }
     (parts.join(" · "), !run.cancelled && run.failed_folders == 0)
 }
@@ -99,7 +104,7 @@ impl ArchiveView {
         cx: &mut Context<Self>,
     ) -> Self {
         let destination =
-            cx.new(|cx| InputState::new(window, cx).placeholder("npr. E:\\Arhiva pošte"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. E:\\Mail archive")));
         let mut view = Self {
             dir,
             archive,
@@ -141,7 +146,7 @@ impl ArchiveView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Odaberi mapu".into()),
+            prompt: Some(t!("Choose folder").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
@@ -172,14 +177,19 @@ impl ArchiveView {
         let text = self.destination.read(cx).value().trim().to_owned();
         let destination = PathBuf::from(&text);
         self.problem = if text.is_empty() {
-            Some("Upišite ili odaberite mapu u koju se arhiva premješta.".into())
+            Some(t!("Enter or choose the folder to move the archive to.").into())
         } else if !destination.is_absolute() {
-            Some("Upišite cijelu putanju mape, npr. E:\\Arhiva pošte.".into())
+            Some(t!("Enter the full path of the folder, e.g. E:\\Mail archive.").into())
         } else if destination == self.dir || destination.starts_with(&self.dir) {
-            Some("Odredište je sadašnja mapa arhive ili mapa unutar nje.".into())
+            Some(
+                t!("The destination is the archive's current folder or a folder inside it.").into(),
+            )
         } else if std::fs::read_dir(&destination).is_ok_and(|mut entries| entries.next().is_some())
         {
-            Some("Odredišna mapa nije prazna. Arhiva treba vlastitu, praznu mapu.".into())
+            Some(
+                t!("The destination folder is not empty. The archive needs an empty folder of its own.")
+                    .into(),
+            )
         } else {
             self.confirming = Some(destination);
             None
@@ -286,7 +296,7 @@ impl ArchiveView {
             return div()
                 .text_sm()
                 .text_color(muted)
-                .child("Još nema zabilježenih sinkronizacija.")
+                .child(t!("No syncs have been recorded yet."))
                 .into_any_element();
         }
         let cell = |width: f32| div().w(px(width)).flex_none();
@@ -306,11 +316,11 @@ impl ArchiveView {
                     .bg(cx.theme().secondary)
                     .text_xs()
                     .text_color(muted)
-                    .child(cell(130.).child("Početak"))
-                    .child(cell(190.).child("Račun"))
-                    .child(cell(90.).child("Novih poruka"))
-                    .child(cell(80.).child("Trajanje"))
-                    .child(div().flex_1().child("Ishod")),
+                    .child(cell(130.).child(t!("Started")))
+                    .child(cell(190.).child(t!("Account")))
+                    .child(cell(90.).child(t!("New messages")))
+                    .child(cell(80.).child(t!("Duration")))
+                    .child(div().flex_1().child(t!("Outcome"))),
             );
         for run in &self.runs {
             let (text, good) = outcome(run);
@@ -318,7 +328,7 @@ impl ArchiveView {
                 .account_names
                 .get(&run.account_id)
                 .cloned()
-                .unwrap_or_else(|| format!("račun {}", run.account_id).into());
+                .unwrap_or_else(|| t!("account {id}", id = run.account_id).into());
             table = table.child(
                 div()
                     .flex()
@@ -400,7 +410,7 @@ impl Render for ArchiveView {
                             .w(px(150.))
                             .flex_none()
                             .text_color(muted)
-                            .child("Lokacija:"),
+                            .child(t!("Location:")),
                     )
                     .child(
                         div()
@@ -412,7 +422,7 @@ impl Render for ArchiveView {
                         Button::new("archive-reveal")
                             .xsmall()
                             .icon(Icon::new(IconName::FolderOpen))
-                            .label("Otvori mapu")
+                            .label(t!("Open folder"))
                             .on_click(move |_, _, cx| {
                                 if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
                                     cx.open_with_system(&dir);
@@ -421,16 +431,16 @@ impl Render for ArchiveView {
                     ),
             )
             .child(line(
-                "Poruka:",
+                t!("Messages:"),
                 number(self.stats.map(|stats| stats.messages)),
             ))
             .child(line(
-                "Veličina poruka:",
+                t!("Size of messages:"),
                 size(self.stats.map(|stats| stats.message_bytes)),
             ))
-            .child(line("Zauzeće na disku:", size(self.disk_bytes)))
+            .child(line(t!("Size on disk:"), size(self.disk_bytes)))
             .child(line(
-                "Računa / mapa:",
+                t!("Accounts / folders:"),
                 format!(
                     "{} / {}",
                     number(self.stats.map(|stats| stats.accounts)),
@@ -439,12 +449,13 @@ impl Render for ArchiveView {
             ));
 
         body =
-            body.child(section("Premještanje arhive"))
-                .child(div().text_xs().text_color(muted).child(
-                    "Arhiva se kopira u novu, praznu mapu, kopija se pročita i provjeri, i tek \
-                 tada se stara mapa briše. Dok traje, sinkronizacija nije moguća. Arhiva \
-                 treba biti na lokalnom disku; mrežni disk je mjesto za sigurnosnu kopiju.",
-                ))
+            body.child(section(t!("Moving the archive")))
+                .child(div().text_xs().text_color(muted).child(t!(
+                    "The archive is copied to a new, empty folder, the copy is read and checked, \
+                     and only then is the old folder deleted. Syncing is not possible meanwhile. \
+                     The archive should be on a local disk; a network drive is a place for a \
+                     backup."
+                )))
                 .child(
                     div()
                         .flex()
@@ -458,7 +469,7 @@ impl Render for ArchiveView {
                         .child(
                             Button::new("move-pick")
                                 .icon(Icon::new(IconName::FolderOpen))
-                                .label("Odaberi…")
+                                .label(t!("Choose…"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pick_destination(window, cx)
@@ -466,7 +477,7 @@ impl Render for ArchiveView {
                         )
                         .child(
                             Button::new("move-ask")
-                                .label("Premjesti")
+                                .label(t!("Move"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
                         ),
@@ -482,15 +493,16 @@ impl Render for ArchiveView {
                     .border_1()
                     .border_color(cx.theme().yellow)
                     .text_sm()
-                    .child(div().flex_1().min_w_0().child(format!(
-                        "Premjestiti arhivu u {}? Nakon provjere kopije mapa {} se briše.",
-                        destination.display(),
-                        self.dir.display()
+                    .child(div().flex_1().min_w_0().child(t!(
+                        "Move the archive to {destination}? Once the copy has been checked, \
+                         the folder {old} is deleted.",
+                        destination = destination.display(),
+                        old = self.dir.display()
                     )))
                     .child(
                         Button::new("move-cancel")
                             .small()
-                            .label("Odustani")
+                            .label(t!("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirming = None;
                                 cx.notify();
@@ -500,7 +512,7 @@ impl Render for ArchiveView {
                         Button::new("move-go")
                             .small()
                             .primary()
-                            .label("Da, premjesti")
+                            .label(t!("Yes, move"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_move(cx))),
                     ),
             );
@@ -518,10 +530,10 @@ impl Render for ArchiveView {
                             .color(cx.theme().green)
                             .value(percent),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "Kopiram: {} od {}",
-                        readable_size(*copied),
-                        readable_size(*total)
+                    .child(div().text_xs().text_color(muted).child(t!(
+                        "Copying: {copied} of {total}",
+                        copied = readable_size(*copied),
+                        total = readable_size(*total)
                     )));
             }
             Some(Busy::CheckingCopy) => {
@@ -529,7 +541,7 @@ impl Render for ArchiveView {
                     div()
                         .text_sm()
                         .text_color(muted)
-                        .child("Provjeravam kopiju; stara mapa je još netaknuta…"),
+                        .child(t!("Checking the copy; the old folder is still untouched…")),
                 );
             }
             Some(Busy::Verifying { .. }) | None => {}
@@ -552,7 +564,7 @@ impl Render for ArchiveView {
         }
 
         body = body
-            .child(section("Održavanje"))
+            .child(section(t!("Maintenance")))
             .child(
                 div()
                     .flex()
@@ -561,14 +573,14 @@ impl Render for ArchiveView {
                     .child(
                         Button::new("archive-verify")
                             .icon(Icon::new(IconName::ShieldCheck))
-                            .label("Provjeri cjelovitost")
+                            .label(t!("Check integrity"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.verify(cx))),
                     )
-                    .child(div().flex_1().text_xs().text_color(muted).child(
-                        "Čita svaku spremljenu poruku i uspoređuje je s njezinim otiskom. \
-                         Na velikoj arhivi traje nekoliko minuta.",
-                    )),
+                    .child(div().flex_1().text_xs().text_color(muted).child(t!(
+                        "Reads every stored message and compares it with its fingerprint. \
+                         On a large archive this takes a few minutes."
+                    ))),
             )
             .children(match (&self.busy, &self.verified) {
                 // Right under the button that started it.
@@ -588,10 +600,10 @@ impl Render for ArchiveView {
                                     .color(cx.theme().green)
                                     .value(percent),
                             )
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "Provjeravam: {} od {}",
-                                readable_size(*read),
-                                readable_size(*total)
+                            .child(div().text_xs().text_color(muted).child(t!(
+                                "Checking: {read} of {total}",
+                                read = readable_size(*read),
+                                total = readable_size(*total)
                             )))
                             .into_any_element(),
                     )
@@ -609,8 +621,36 @@ impl Render for ArchiveView {
                 ),
                 _ => None,
             })
-            .child(section("Zadnje sinkronizacije"))
+            .child(section(t!("Recent syncs")))
             .child(self.render_runs(cx));
+
+        let current = i18n::language();
+        let mut languages = div().flex().items_center().gap_2();
+        for language in Language::ALL {
+            let button = Button::new(SharedString::from(format!("language-{}", language.code())))
+                .small()
+                .label(language.name());
+            languages = languages.child(
+                if language == current {
+                    button.primary()
+                } else {
+                    button
+                }
+                .on_click(move |_, _, cx| {
+                    i18n::set_language(language);
+                    let mut settings = Settings::load();
+                    settings.language = Some(language.code().to_owned());
+                    settings.save();
+                    cx.refresh_windows();
+                }),
+            );
+        }
+        body = body.child(section(t!("Language"))).child(languages).child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(t!("Some texts change only after the app is restarted.")),
+        );
 
         let card = div()
             .w(px(940.))
@@ -637,13 +677,13 @@ impl Render for ArchiveView {
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Arhiva"),
+                            .child(t!("Archive")),
                     )
                     .child(
                         Button::new("archive-close")
                             .xsmall()
                             .icon(Icon::new(IconName::X))
-                            .label("Zatvori")
+                            .label(t!("Close"))
                             .disabled(busy)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ArchiveEvent::Closed))),
                     ),
@@ -685,7 +725,7 @@ mod tests {
             fetched: 5,
             ..SyncRun::default()
         };
-        assert_eq!(outcome(&run), ("Uspjelo".to_owned(), true));
+        assert_eq!(outcome(&run), ("Succeeded".to_owned(), true));
         let changed = SyncRun {
             flags_changed: 2,
             gone: 1,
@@ -693,25 +733,25 @@ mod tests {
         };
         assert_eq!(
             outcome(&changed).0,
-            "Uspjelo · promjena oznaka: 2 · obrisano na poslužitelju: 1"
+            "Succeeded · flag changes: 2 · deleted on the server: 1"
         );
         let cancelled = SyncRun {
             cancelled: true,
             ..run.clone()
         };
-        assert_eq!(outcome(&cancelled), ("Prekinuto".to_owned(), false));
+        assert_eq!(outcome(&cancelled), ("Cancelled".to_owned(), false));
         let partly = SyncRun {
             failed_folders: 2,
             ..run.clone()
         };
-        assert_eq!(outcome(&partly), ("Mapa s greškom: 2".to_owned(), false));
+        assert_eq!(
+            outcome(&partly),
+            ("Folders with errors: 2".to_owned(), false)
+        );
         let refused = SyncRun {
             error: Some("odbijeno".to_owned()),
             ..run
         };
-        assert_eq!(
-            outcome(&refused),
-            ("Nije uspjelo: odbijeno".to_owned(), false)
-        );
+        assert_eq!(outcome(&refused), ("Failed: odbijeno".to_owned(), false));
     }
 }

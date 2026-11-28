@@ -14,6 +14,7 @@ use imapbro_core::archive::{Account, Scope};
 use imapbro_core::restore::Request;
 
 use crate::folders::FolderNode;
+use crate::i18n::t;
 use crate::jobs::{self, JobUpdate, PlanRow};
 use crate::{account_label, readable_size};
 
@@ -104,9 +105,9 @@ impl RestoreView {
             .or_else(|| accounts.first().map(|account| account.id))
             .unwrap_or_default();
         let at = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("npr. 31.10.2026. ili 31.10.2026. 14:30")
+            InputState::new(window, cx).placeholder(t!("e.g. 2026-10-31 or 2026-10-31 14:30"))
         });
-        let into = cx.new(|cx| InputState::new(window, cx).placeholder("npr. Vraćeno"));
+        let into = cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. Restored")));
         // Any change to what is asked for makes a shown plan stale.
         let forget_plan = |this: &mut Self,
                            _: &Entity<InputState>,
@@ -177,7 +178,7 @@ impl RestoreView {
                 let text = self.at.read(cx).value().to_string();
                 Scope::At(
                     parse_local_time(&text)
-                        .ok_or("Upišite datum, npr. 31.10.2026. ili 31.10.2026. 14:30")?,
+                        .ok_or(t!("Enter a date, e.g. 2026-10-31 or 2026-10-31 14:30"))?,
                 )
             }
         };
@@ -189,7 +190,7 @@ impl RestoreView {
             .map(|folder| folder.path.clone())
             .collect();
         if folders.is_empty() {
-            return Err("Odaberite barem jednu mapu za vraćanje.".to_owned());
+            return Err(t!("Choose at least one folder to restore.").to_owned());
         }
         let into = self.into.read(cx).value().trim().to_owned();
         Ok(Request {
@@ -219,7 +220,7 @@ impl RestoreView {
         self.working = true;
         self.restored = false;
         self.problems.clear();
-        self.status = Some("Pripremam…".into());
+        self.status = Some(t!("Preparing…").into());
         let mut updates = jobs::spawn_restore(self.dir.clone(), request, execute);
         self._job = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
@@ -360,7 +361,7 @@ impl RestoreView {
                     .pl(px(48.))
                     .py_1()
                     .text_color(muted)
-                    .child("Iz ovog računa još ništa nije arhivirano.")
+                    .child(t!("Nothing has been archived from this account yet."))
                     .into_any_element(),
             ];
         }
@@ -401,7 +402,7 @@ impl RestoreView {
                             .flex_none()
                             .text_sm()
                             .text_color(muted)
-                            .child(format!("{} poruka", folder.messages)),
+                            .child(t!("{count} messages", count = folder.messages)),
                     );
                 }
                 row.into_any_element()
@@ -427,7 +428,7 @@ impl RestoreView {
                 Button::new("folders-all")
                     .small()
                     .ghost()
-                    .label("Označi sve")
+                    .label(t!("Select all"))
                     .disabled(self.working)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.chosen = all.clone();
@@ -438,16 +439,17 @@ impl RestoreView {
                 Button::new("folders-none")
                     .small()
                     .ghost()
-                    .label("Poništi sve")
+                    .label(t!("Clear all"))
                     .disabled(self.working)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chosen.clear();
                         this.changed(cx);
                     })),
             )
-            .child(div().text_sm().text_color(muted).child(format!(
-                "Odabrano mapa: {} od {total}. Neželjena pošta i smeće nisu odabrani dok ih sami ne označite.",
-                self.chosen.len()
+            .child(div().text_sm().text_color(muted).child(t!(
+                "Folders selected: {chosen} of {total}. Junk and trash are not selected until you tick them yourself.",
+                chosen = self.chosen.len(),
+                total = total
             )))
     }
 
@@ -466,12 +468,12 @@ impl RestoreView {
                 div()
                     .p_3()
                     .text_color(muted)
-                    .child("U arhivi nema poruka za ovaj odabir."),
+                    .child(t!("The archive has no messages for this selection.")),
             );
         }
         for row in rows {
             let destination = if row.new_folder {
-                format!("{} (nova mapa)", row.destination)
+                t!("{folder} (new folder)", folder = row.destination)
             } else {
                 row.destination.clone()
             };
@@ -486,17 +488,17 @@ impl RestoreView {
                     .child(div().w(px(220.)).flex_none().child(row.source.clone()))
                     .child(div().flex_none().text_color(muted).child("→"))
                     .child(div().flex_1().child(destination))
-                    .child(div().w(px(230.)).flex_none().child(format!(
-                        "vratiti {} ({})",
-                        row.to_restore,
-                        readable_size(row.bytes)
+                    .child(div().w(px(230.)).flex_none().child(t!(
+                        "to restore: {count} ({size})",
+                        count = row.to_restore,
+                        size = readable_size(row.bytes)
                     )))
                     .child(
                         div()
                             .w(px(150.))
                             .flex_none()
                             .text_color(muted)
-                            .child(format!("već tamo: {}", row.already_there)),
+                            .child(t!("already there: {count}", count = row.already_there)),
                     ),
             );
         }
@@ -508,17 +510,19 @@ impl RestoreView {
                 div().flex().child(
                     Button::new("run")
                         .primary()
-                        .label(format!("Vrati {total} poruka ({})", readable_size(bytes)))
+                        .label(t!(
+                            "Restore {total} messages ({size})",
+                            total = total,
+                            size = readable_size(bytes)
+                        ))
                         .disabled(self.working)
                         .on_click(cx.listener(|this, _, _, cx| this.start(true, cx))),
                 ),
             );
         } else if !rows.is_empty() {
-            block = block.child(
-                div()
-                    .text_color(muted)
-                    .child("Sve je već na odredištu; nema se što vratiti."),
-            );
+            block = block.child(div().text_color(muted).child(t!(
+                "Everything is already at the destination; there is nothing to restore."
+            )));
         }
         block.child(table)
     }
@@ -541,9 +545,9 @@ impl Render for RestoreView {
                 div()
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Vraćanje pošte na poslužitelj"),
+                    .child(t!("Restore mail to the server")),
             )
-            .child(section("Što se vraća"))
+            .child(section(t!("What is restored")))
             .child(div().max_w(px(620.)).child(self.render_accounts(
                 "source",
                 self.source,
@@ -552,7 +556,7 @@ impl Render for RestoreView {
                 cx,
             )))
             .child(self.render_folder_tools(cx))
-            .child(section("Na račun"))
+            .child(section(t!("To account")))
             .child(div().max_w(px(620.)).child(self.render_accounts(
                 "destination",
                 self.destination,
@@ -560,22 +564,19 @@ impl Render for RestoreView {
                 false,
                 cx,
             )))
-            .child(div().text_sm().text_color(muted).child(
-                "Poruke koje su već na odredištu se preskaču, pa se vraćanje može ponoviti.",
-            ))
-            .child(section("Što vratiti"))
+            .child(div().text_sm().text_color(muted).child(t!(
+                "Messages already at the destination are skipped, so a restore can be repeated."
+            )))
+            .child(section(t!("What to restore")))
             .child(self.choice(
                 "scope",
                 vec![
-                    (
-                        ScopeChoice::Current,
-                        "Stanje pri zadnjoj sinkronizaciji".into(),
-                    ),
+                    (ScopeChoice::Current, t!("State at the last sync").into()),
                     (
                         ScopeChoice::Everything,
-                        "Sve, i obrisano na poslužitelju".into(),
+                        t!("Everything, including mail deleted on the server").into(),
                     ),
-                    (ScopeChoice::At, "Stanje na dan…".into()),
+                    (ScopeChoice::At, t!("State on a date…").into()),
                 ],
                 self.scope,
                 |this, scope| this.scope = scope,
@@ -585,10 +586,10 @@ impl Render for RestoreView {
             form = form.child(div().w(px(360.)).child(Input::new(&self.at)));
         }
         form = form
-            .child(section("Vrati u podmapu (neobavezno)"))
+            .child(section(t!("Restore into a subfolder (optional)")))
             .child(div().w(px(360.)).child(Input::new(&self.into)))
             .child(div().text_sm().text_color(muted).child(
-                "Prazno vraća u izvorne mape. Upisana mapa prima sve vraćene mape kao podmape.",
+                t!("Leave empty to restore into the original folders. A folder entered here receives all restored folders as subfolders."),
             ))
             .child(
                 div()
@@ -596,14 +597,14 @@ impl Render for RestoreView {
                     .gap_2()
                     .child(
                         Button::new("plan")
-                            .label("Pripremi plan")
+                            .label(t!("Prepare plan"))
                             .disabled(self.working)
                             .on_click(cx.listener(|this, _, _, cx| this.start(false, cx))),
                     )
                     .child(
                         Button::new("close")
                             .ghost()
-                            .label(if self.restored { "Zatvori" } else { "Odustani" })
+                            .label(if self.restored { t!("Close") } else { t!("Cancel") })
                             .disabled(self.working)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
                     ),
