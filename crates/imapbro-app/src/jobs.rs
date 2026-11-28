@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use imapbro_core::archive::{Account, ArchiveError};
+use futures::channel::oneshot;
+use imapbro_core::archive::{Account, ArchiveError, NewAccount, Security};
+use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server};
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
 
@@ -183,6 +185,159 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
             text
         }
         Err(error) => format!("Sinkronizacija je prekinuta: {}", error_chain(&error)),
+    }
+}
+
+/// How an attempt to add an account ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AddOutcome {
+    /// The account is in the archive, with this many folders found on the
+    /// server.
+    Added {
+        folders: usize,
+    },
+    /// The server's certificate cannot be verified; this is its fingerprint.
+    /// Nothing was added. Trying again with the fingerprint trusts it.
+    Untrusted(ContentHash),
+    Failed(String),
+}
+
+/// Logs in to check that an account works and, if it does, stores its
+/// password, adds it to the archive and records the folders the server has.
+/// `pin` is the fingerprint of a certificate the user chose to trust.
+pub fn spawn_add_account(
+    dir: PathBuf,
+    account: NewAccount,
+    password: String,
+    pin: Option<ContentHash>,
+) -> oneshot::Receiver<AddOutcome> {
+    let (sender, receiver) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run_add_account(dir, account, password, pin));
+    });
+    receiver
+}
+
+/// Why a login did not work, in the user's words.
+fn login_problem(error: &ImapError) -> String {
+    match error {
+        ImapError::LoginRefused(_) => {
+            "Poslužitelj je odbio prijavu. Provjerite adresu i lozinku.".to_owned()
+        }
+        ImapError::Connect { host, port, .. } | ImapError::Timeout { host, port } => {
+            format!("Ne mogu se spojiti na {host}:{port}. Provjerite naziv poslužitelja i port.")
+        }
+        ImapError::InvalidHostName(_) => "Naziv poslužitelja nije ispravan.".to_owned(),
+        ImapError::StartTlsRefused(_) => {
+            "Poslužitelj na tom portu ne podržava STARTTLS.".to_owned()
+        }
+        other => format!("Prijava nije uspjela: {}", error_chain(other)),
+    }
+}
+
+fn run_add_account(
+    dir: PathBuf,
+    account: NewAccount,
+    password: String,
+    pin: Option<ContentHash>,
+) -> AddOutcome {
+    let failed = AddOutcome::Failed;
+    let mut archive = match Archive::open(&dir) {
+        Ok(archive) => archive,
+        Err(ArchiveError::Locked) => {
+            return failed(
+                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned(),
+            );
+        }
+        Err(error) => {
+            return failed(format!(
+                "Arhivu nije moguće otvoriti: {}",
+                error_chain(&error)
+            ));
+        }
+    };
+    let known = match archive.accounts() {
+        Ok(known) => known,
+        Err(error) => return failed(error_chain(&error)),
+    };
+    let duplicate = known.iter().any(|known| {
+        known.host.eq_ignore_ascii_case(&account.host)
+            && known.port == account.port
+            && known.username == account.username
+    });
+    if duplicate {
+        return failed("Arhiva već ima račun za tu adresu na tom poslužitelju.".to_owned());
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return failed(format!("Provjeru nije moguće pokrenuti: {error}")),
+    };
+    let server = Server {
+        host: account.host.clone(),
+        port: account.port,
+        security: account.security,
+        certificates: match pin {
+            Some(pin) => CertificateCheck::Pinned(pin),
+            None => CertificateCheck::Verify,
+        },
+    };
+    let listed = runtime.block_on(async {
+        let mut connection = match Connection::connect(&server, &account.username, &password).await
+        {
+            Ok(connection) => connection,
+            // Most likely a certificate the system does not trust. Read it,
+            // and let the user decide about it.
+            Err(ImapError::Tls(_)) if pin.is_none() && account.security != Security::Plain => {
+                return Err(match imap::probe_certificate(&server).await {
+                    Ok(fingerprint) => AddOutcome::Untrusted(fingerprint),
+                    Err(_) => {
+                        failed("Sigurnu vezu s poslužiteljem nije moguće uspostaviti.".to_owned())
+                    }
+                });
+            }
+            Err(error) => return Err(failed(login_problem(&error))),
+        };
+        let listed = connection.list_folders().await;
+        let _ = connection.logout().await;
+        listed.map_err(|error| failed(format!("Popis mapa nije pročitan: {}", error_chain(&error))))
+    });
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(outcome) => return outcome,
+    };
+
+    // The login worked; only now is anything kept.
+    if let Err(error) =
+        credentials::store_password(&account.host, account.port, &account.username, &password)
+    {
+        return failed(format!(
+            "Lozinku nije moguće spremiti: {}",
+            error_chain(&error)
+        ));
+    }
+    let added = (|| -> Result<usize, ArchiveError> {
+        let id = archive.add_account(account, imapbro_core::archive::now())?;
+        if pin.is_some() {
+            archive.pin_certificate(id, pin)?;
+        }
+        let mut folders = 0;
+        for folder in listed.iter().filter(|folder| folder.selectable) {
+            archive.see_folder(
+                id,
+                &folder.name,
+                folder.delimiter.as_deref(),
+                folder.special_use,
+            )?;
+            folders += 1;
+        }
+        Ok(folders)
+    })();
+    match added {
+        Ok(folders) => AddOutcome::Added { folders },
+        Err(error) => failed(format!("Račun nije dodan: {}", error_chain(&error))),
     }
 }
 

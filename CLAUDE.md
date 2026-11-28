@@ -184,6 +184,12 @@ backslash escapes inside a heredoc do not survive.
   shared with the restore screen.
 - The app registers `assets::AllAssets`; the default `Assets` bundle has only
   about a hundred icons and anything else draws blank.
+- An account is added from the app (`account_view.rs`, `jobs::spawn_add_account`)
+  or with `imapbro account add`. Either way nothing is kept until a login has
+  worked; then the password goes to the keyring, the account to the archive,
+  and the server's folders are recorded as undecided. A certificate that
+  cannot be verified is never accepted silently: the form shows its
+  fingerprint and the user chooses to pin it.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 

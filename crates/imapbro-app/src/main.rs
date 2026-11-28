@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account_view;
 mod folders;
 mod images;
 mod jobs;
@@ -35,6 +36,7 @@ use imapbro_core::message::{self, Person};
 use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, ContentHash, error_chain, imap};
 
+use crate::account_view::{AccountEvent, AccountForm};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
@@ -611,6 +613,9 @@ struct MainView {
     /// The restore screen, while it is open in place of the list.
     restore: Option<Entity<RestoreView>>,
     _restore_subscription: Option<Subscription>,
+    /// The form for adding an account, while it is open over the window.
+    account_form: Option<Entity<AccountForm>>,
+    _account_subscription: Option<Subscription>,
     /// Folders on the server waiting for the user's yes or no.
     pending: Vec<PendingFolder>,
     /// Whether a job is changing the archive right now.
@@ -700,6 +705,8 @@ impl MainView {
             problem: None,
             restore: None,
             _restore_subscription: None,
+            account_form: None,
+            _account_subscription: None,
             pending,
             working: false,
             job_status: None,
@@ -990,6 +997,34 @@ impl MainView {
                 cx.notify();
             }));
         self.restore = Some(view);
+        cx.notify();
+    }
+
+    /// Opens the form for adding an account.
+    fn open_account_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working || self.account_form.is_some() {
+            return;
+        }
+        let dir = self.dir.clone();
+        let form = cx.new(|cx| AccountForm::new(dir, window, cx));
+        self._account_subscription =
+            Some(cx.subscribe(&form, |this, _, event: &AccountEvent, cx| {
+                this.account_form = None;
+                this._account_subscription = None;
+                if let AccountEvent::Added { folders } = event {
+                    this.job_problems.clear();
+                    this.job_status = Some(
+                        format!(
+                            "Račun je dodan. Na poslužitelju je mapa: {folders}. Odaberite \
+                             koje se arhiviraju, pa pokrenite sinkronizaciju."
+                        )
+                        .into(),
+                    );
+                    this.reload_folders(cx);
+                }
+                cx.notify();
+            }));
+        self.account_form = Some(form);
         cx.notify();
     }
 
@@ -1337,6 +1372,7 @@ impl MainView {
     fn shows_page(&self) -> bool {
         self.page.is_some()
             && self.restore.is_none()
+            && self.account_form.is_none()
             && self.confirm_delete.is_none()
             && !self.page_covered
             && self.preview.as_ref().is_some_and(|preview| {
@@ -2270,6 +2306,14 @@ impl Render for MainView {
                             .child(status),
                     )
                     .child(
+                        Button::new("add-account")
+                            .label("Dodaj račun…")
+                            .disabled(self.working || self.restore.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_account_form(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("sync")
                             .label("Sinkroniziraj")
                             .disabled(self.working || self.restore.is_some())
@@ -2327,6 +2371,7 @@ impl Render for MainView {
             .children(self.render_sync_panel(cx))
             .children(self.render_job_bar(cx))
             .children(self.render_confirm(cx))
+            .children(self.account_form.clone())
     }
 }
 
