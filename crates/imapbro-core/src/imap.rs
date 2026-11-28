@@ -2,16 +2,20 @@
 
 pub mod mutf7;
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_imap::imap_proto::Response;
+use async_imap::imap_proto::rfc3501::{Outcome, ResponseCode, Status};
+use async_imap::imap_proto::rfc4315::UidSetMember;
 use async_imap::types::{Fetch, Flag, Name, NameAttribute};
 use async_imap::{Client, Session};
 use futures_util::TryStreamExt;
 use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
@@ -53,6 +57,10 @@ pub enum ImapError {
     LoginRefused(String),
     #[error("the server reports no UIDVALIDITY for {0}, so its messages cannot be tracked")]
     NoUidValidity(String),
+    #[error("{0:?} cannot be used as a folder name")]
+    InvalidFolderName(String),
+    #[error("the server refused the message: {0}")]
+    Rejected(String),
     #[error("IMAP command failed")]
     Command(#[from] async_imap::error::Error),
 }
@@ -283,25 +291,163 @@ impl Connection {
     }
 
     /// Adds a message to a folder with the given flags and received date.
+    /// Returns the UID the server gave it, if the server tells (UIDPLUS).
+    ///
+    /// A message the server refuses is [`ImapError::Rejected`]; the connection
+    /// stays usable.
     pub async fn append(
         &mut self,
         folder: &str,
         flags: &[String],
         internal_date: Option<i64>,
         raw: &[u8],
-    ) -> Result<()> {
-        let flags = format!("({})", flags.join(" "));
-        let date = internal_date.map(|date| format!("\"{}\"", imap_date_time(date)));
-        Ok(self
-            .session
-            .append(folder, Some(&flags), date.as_deref(), raw)
-            .await?)
+    ) -> Result<Option<u32>> {
+        // async-imap's own `append` drops the APPENDUID response code, so the
+        // command is spoken by hand here.
+        let mut command = format!("APPEND {} ({})", quote(folder)?, flags.join(" "));
+        if let Some(date) = internal_date {
+            command.push_str(&format!(" \"{}\"", imap_date_time(date)));
+        }
+        command.push_str(&format!(" {{{}}}", raw.len()));
+        let id = self.session.run_command(&command).await?;
+
+        // The server either asks for the message or refuses the command.
+        loop {
+            let response = received(self.session.read_response().await)?;
+            match response.parsed() {
+                Response::Continue(_) => break,
+                Response::Done { tag, outcome, .. } if *tag == id => {
+                    return Err(ImapError::Rejected(outcome_text(outcome)));
+                }
+                _ => {}
+            }
+        }
+
+        let stream = self.session.as_mut();
+        let sent = async {
+            stream.write_all(raw).await?;
+            stream.write_all(b"\r\n").await?;
+            stream.flush().await
+        };
+        sent.await
+            .map_err(|source| ImapError::Command(source.into()))?;
+
+        loop {
+            let response = received(self.session.read_response().await)?;
+            if let Response::Done {
+                tag,
+                status,
+                outcome,
+            } = response.parsed()
+                && *tag == id
+            {
+                return match status {
+                    Status::Ok => Ok(match &outcome.code {
+                        Some(ResponseCode::AppendUid(_, uids)) => {
+                            uids.first().map(|member| match member {
+                                UidSetMember::Uid(uid) => *uid,
+                                UidSetMember::UidRange(range) => *range.start(),
+                            })
+                        }
+                        _ => None,
+                    }),
+                    _ => Err(ImapError::Rejected(outcome_text(outcome))),
+                };
+            }
+        }
+    }
+
+    /// Message-IDs of the given messages of the open folder. Messages without
+    /// one contribute nothing.
+    pub async fn message_ids(&mut self, uids: &[u32]) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        for chunk in uids.chunks(500) {
+            let fetches: Vec<Fetch> = self
+                .session
+                .uid_fetch(
+                    uid_set(chunk),
+                    "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+                )
+                .await?
+                .try_collect()
+                .await?;
+            ids.extend(
+                fetches
+                    .iter()
+                    .filter_map(|fetch| message_id(fetch.header()?)),
+            );
+        }
+        Ok(ids)
     }
 
     /// Says goodbye to the server.
     pub async fn logout(mut self) -> Result<()> {
         Ok(self.session.logout().await?)
     }
+}
+
+/// Unwraps what the session read: an error or the end of the stream both mean
+/// the conversation with the server is over.
+fn received<T>(read: io::Result<Option<T>>) -> Result<T> {
+    match read {
+        Ok(Some(response)) => Ok(response),
+        Ok(None) => Err(ImapError::Command(async_imap::error::Error::ConnectionLost)),
+        Err(source) => Err(ImapError::Command(source.into())),
+    }
+}
+
+/// Writes a mailbox name as an IMAP quoted string.
+fn quote(name: &str) -> Result<String> {
+    if name.contains(['\r', '\n']) || !name.is_ascii() {
+        return Err(ImapError::InvalidFolderName(name.to_owned()));
+    }
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for character in name.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+fn outcome_text(outcome: &Outcome<'_>) -> String {
+    outcome
+        .information
+        .as_deref()
+        .unwrap_or("no reason given")
+        .to_owned()
+}
+
+/// Finds the Message-ID in a message or in its header block. The value is
+/// returned as written, angle brackets included, for comparing messages.
+pub fn message_id(message: &[u8]) -> Option<String> {
+    const NAME: &[u8] = b"message-id:";
+    let mut lines = message.split(|&byte| byte == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            // End of the header block.
+            return None;
+        }
+        if line.len() < NAME.len() || !line[..NAME.len()].eq_ignore_ascii_case(NAME) {
+            continue;
+        }
+        let mut value = line[NAME.len()..].to_vec();
+        // The value may continue on following lines that start with space.
+        while let Some(next) = lines.peek() {
+            if !next.starts_with(b" ") && !next.starts_with(b"\t") {
+                break;
+            }
+            value.extend_from_slice(next.strip_suffix(b"\r").unwrap_or(next));
+            lines.next();
+        }
+        let value = String::from_utf8_lossy(&value).trim().to_owned();
+        return (!value.is_empty()).then_some(value);
+    }
+    None
 }
 
 fn flags_of(fetch: &Fetch) -> Vec<String> {
@@ -523,6 +669,31 @@ mod tests {
             "[AUTHENTICATIONFAILED] Authentication failed."
         );
         assert_eq!(server_text("something else"), "something else");
+    }
+
+    #[test]
+    fn folder_names_are_quoted_for_commands() {
+        assert_eq!(quote("INBOX").unwrap(), "\"INBOX\"");
+        assert_eq!(quote("Sent Items").unwrap(), "\"Sent Items\"");
+        assert_eq!(quote("a\"b\\c").unwrap(), "\"a\\\"b\\\\c\"");
+        assert!(quote("a\r\nb").is_err());
+        assert!(quote("Računi").is_err());
+    }
+
+    #[test]
+    fn message_id_is_found_in_headers_only() {
+        let message = b"From: a@example.com\r\nMESSAGE-ID:\r\n <abc@example.com>\r\n\
+            Subject: x\r\n\r\nMessage-ID: <body@example.com>\r\n";
+        assert_eq!(message_id(message).as_deref(), Some("<abc@example.com>"));
+        assert_eq!(
+            message_id(b"Message-Id: <one@x>\nSubject: y\n\nbody").as_deref(),
+            Some("<one@x>")
+        );
+        assert_eq!(
+            message_id(b"Subject: none\r\n\r\nMessage-ID: <no@x>\r\n"),
+            None
+        );
+        assert_eq!(message_id(b"Message-ID:   \r\n\r\n"), None);
     }
 
     #[test]

@@ -1,0 +1,1113 @@
+//! Putting archived mail back on an IMAP server.
+//!
+//! A restore is planned first and executed second. The plan maps each source
+//! folder to a destination folder and works out which messages the destination
+//! already holds, so that running a restore twice, or resuming one that was
+//! cut short, never duplicates mail. Printing the plan is the dry run.
+//!
+//! A message counts as already present in a destination folder when
+//!
+//! - restore put it there before and the UID it got then still exists, or
+//! - the archive saw it there during a sync and that UID still exists, or
+//! - a message nobody told the archive about has the same Message-ID.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::archive::{ArchiveError, Batch, Event, Folder, RestoreItem, Scope, now};
+use crate::imap::{self, Connection, ImapError, ServerFolder, mutf7};
+use crate::{Archive, ContentHash};
+
+/// Messages appended between two commits of the restore log.
+const LOG_EVERY: usize = 25;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError {
+    #[error(transparent)]
+    Imap(#[from] ImapError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    #[error("the source account has no folder named {0:?}")]
+    UnknownFolder(String),
+}
+
+/// What to restore and where.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// Account whose archived mail is restored.
+    pub source_account: i64,
+    /// Account the plan's connection is logged in to.
+    pub destination_account: i64,
+    /// Source folders by name, decoded or as stored; empty means all of them.
+    pub folders: Vec<String>,
+    pub scope: Scope,
+    /// Restore everything below this destination folder instead of into the
+    /// folders of the same name.
+    pub into: Option<String>,
+    /// Source folder name → destination folder name, overriding the mapping.
+    pub mappings: Vec<(String, String)>,
+}
+
+/// One source folder's part of a plan.
+#[derive(Debug, Clone)]
+pub struct FolderPlan {
+    pub source: Folder,
+    /// Destination folder, named as the server spells or will spell it.
+    pub destination: String,
+    pub destination_exists: bool,
+    /// Messages to append, oldest first.
+    pub messages: Vec<RestoreItem>,
+    /// Messages in scope that the destination folder already holds.
+    pub already_there: u64,
+}
+
+impl FolderPlan {
+    pub fn bytes(&self) -> u64 {
+        self.messages.iter().map(|message| message.size).sum()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub destination_account: i64,
+    pub folders: Vec<FolderPlan>,
+    layout: Layout,
+    existing: HashSet<String>,
+}
+
+/// How far the restore of a folder has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub restored: u64,
+    pub to_restore: u64,
+}
+
+/// A message the server would not take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub hash: ContentHash,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FolderReport {
+    /// The destination folder did not exist and was created.
+    pub created: bool,
+    pub restored: u64,
+    pub restored_bytes: u64,
+    pub failed: Vec<Failure>,
+}
+
+#[derive(Debug)]
+pub struct FolderOutcome {
+    /// Index into [`Plan::folders`].
+    pub folder: usize,
+    pub result: Result<FolderReport, RestoreError>,
+}
+
+/// How an account names its folders: the hierarchy separator and the prefix
+/// every folder but INBOX carries on servers that keep personal folders under
+/// INBOX (`INBOX.Sent` on Courier and many cPanel hosts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layout {
+    delimiter: Option<String>,
+    prefix: String,
+}
+
+impl Layout {
+    fn of<'a>(folders: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone) -> Self {
+        let delimiter = folders
+            .clone()
+            .find_map(|(_, delimiter)| delimiter)
+            .map(str::to_owned);
+        let mut prefix = String::new();
+        if let Some(delimiter) = &delimiter {
+            let under_inbox = format!("INBOX{delimiter}");
+            let mut others = folders
+                .map(|(name, _)| name)
+                .filter(|name| !name.eq_ignore_ascii_case("INBOX"))
+                .peekable();
+            if others.peek().is_some() && others.all(|name| name.starts_with(&under_inbox)) {
+                prefix = under_inbox;
+            }
+        }
+        Self { delimiter, prefix }
+    }
+
+    /// Splits a folder name of this account into decoded path components,
+    /// without the account's prefix.
+    fn components(&self, name: &str) -> Vec<String> {
+        let bare = name.strip_prefix(&self.prefix).unwrap_or(name);
+        let decoded = imap::display_name(bare);
+        match &self.delimiter {
+            Some(delimiter) => decoded
+                .split(delimiter.as_str())
+                .map(str::to_owned)
+                .collect(),
+            None => vec![decoded],
+        }
+    }
+
+    /// Builds this account's name for a folder with the given components.
+    fn name(&self, components: &[String]) -> String {
+        if let [only] = components
+            && only.eq_ignore_ascii_case("INBOX")
+        {
+            return "INBOX".to_owned();
+        }
+        let delimiter = self.delimiter.as_deref().unwrap_or("_");
+        // A component must not contain the separator, or it would turn into
+        // extra levels of hierarchy.
+        let safe: Vec<String> = components
+            .iter()
+            .map(|component| component.replace(delimiter, "_"))
+            .collect();
+        format!("{}{}", self.prefix, mutf7::encode(&safe.join(delimiter)))
+    }
+
+    /// Names of the folders above `name`, outermost first.
+    fn ancestors(&self, name: &str) -> Vec<String> {
+        let components = self.components(name);
+        (1..components.len())
+            .map(|depth| self.name(&components[..depth]))
+            .collect()
+    }
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    a == b
+        || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+        || imap::display_name(a) == imap::display_name(b)
+}
+
+/// Works out the destination folder for a source folder.
+fn destination_for(
+    source: &Folder,
+    source_layout: &Layout,
+    destination_layout: &Layout,
+    listed: &[ServerFolder],
+    request: &Request,
+) -> String {
+    let display = imap::display_name(&source.path);
+    let mapped = request
+        .mappings
+        .iter()
+        .find(|(from, _)| *from == display || *from == source.path);
+    if let Some((_, to)) = mapped {
+        return mutf7::encode(to);
+    }
+
+    let mut components = source_layout.components(&source.path);
+    if let Some(parent) = &request.into {
+        let mut below = destination_layout.components(&mutf7::encode(parent));
+        below.append(&mut components);
+        return destination_layout.name(&below);
+    }
+    // A folder with a role goes to the folder with that role, whatever the
+    // two servers call it: "Sent" here may be "Poslano" there.
+    if let Some(role) = &source.special_use
+        && let Some(same_role) = listed
+            .iter()
+            .find(|folder| folder.selectable && folder.special_use == Some(role.as_str()))
+    {
+        return same_role.name.clone();
+    }
+    destination_layout.name(&components)
+}
+
+/// Plans a restore. `connection` is logged in to the destination account and
+/// is only read from.
+pub async fn plan(
+    archive: &Archive,
+    connection: &mut Connection,
+    request: &Request,
+) -> Result<Plan, RestoreError> {
+    let sources = archive.folders(request.source_account)?;
+    for wanted in &request.folders {
+        let known = sources
+            .iter()
+            .any(|folder| *wanted == folder.path || *wanted == imap::display_name(&folder.path));
+        if !known {
+            return Err(RestoreError::UnknownFolder(wanted.clone()));
+        }
+    }
+
+    let listed = connection.list_folders().await?;
+    let source_layout = Layout::of(
+        sources
+            .iter()
+            .map(|folder| (folder.path.as_str(), folder.delimiter.as_deref())),
+    );
+    let destination_layout = Layout::of(
+        listed
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.delimiter.as_deref())),
+    );
+    // What the archive itself knows about the destination account's folders.
+    let synced = archive.folders(request.destination_account)?;
+
+    let mut folders = Vec::new();
+    let mut planned: HashMap<String, HashSet<ContentHash>> = HashMap::new();
+    for source in sources {
+        let display = imap::display_name(&source.path);
+        let named = request
+            .folders
+            .iter()
+            .any(|wanted| *wanted == source.path || *wanted == display);
+        if !request.folders.is_empty() && !named {
+            continue;
+        }
+        let items = archive.restorable(source.id, request.scope)?;
+        if items.is_empty() && !named {
+            continue;
+        }
+
+        let wanted = destination_for(
+            &source,
+            &source_layout,
+            &destination_layout,
+            &listed,
+            request,
+        );
+        let existing = listed
+            .iter()
+            .find(|folder| folder.selectable && same_folder(&folder.name, &wanted));
+        let destination = existing.map_or(wanted, |folder| folder.name.clone());
+
+        let mut present: HashSet<ContentHash> = HashSet::new();
+        let mut foreign_ids: HashSet<String> = HashSet::new();
+        if existing.is_some() {
+            let mailbox = connection.examine(&destination).await?;
+            let uidvalidity = mailbox.uid_validity;
+            let uids: Vec<u32> = if mailbox.exists == 0 {
+                Vec::new()
+            } else {
+                connection
+                    .list_messages()
+                    .await?
+                    .iter()
+                    .map(|message| message.uid)
+                    .collect()
+            };
+            let mut explained =
+                archive.restored_by_uid(request.destination_account, &destination, uidvalidity)?;
+            let synced_folder = synced.iter().find(|folder| {
+                folder.path == destination && folder.uidvalidity == Some(uidvalidity)
+            });
+            if let Some(folder) = synced_folder {
+                explained.extend(archive.hashes_by_uid(folder.id, uidvalidity)?);
+            }
+            let mut unexplained = Vec::new();
+            for uid in uids {
+                match explained.get(&uid) {
+                    Some(hash) => {
+                        present.insert(*hash);
+                    }
+                    None => unexplained.push(uid),
+                }
+            }
+            if !unexplained.is_empty() {
+                foreign_ids = connection.message_ids(&unexplained).await?;
+            }
+        }
+
+        let taken = planned.entry(destination.clone()).or_default();
+        let mut messages = Vec::new();
+        let mut already_there = 0;
+        for item in items {
+            let there = present.contains(&item.hash)
+                || taken.contains(&item.hash)
+                || (!foreign_ids.is_empty()
+                    && archive
+                        .read_message(&item.hash)
+                        .ok()
+                        .and_then(|raw| imap::message_id(&raw))
+                        .is_some_and(|id| foreign_ids.contains(&id)));
+            if there {
+                already_there += 1;
+            } else {
+                taken.insert(item.hash);
+                messages.push(item);
+            }
+        }
+        folders.push(FolderPlan {
+            source,
+            destination,
+            destination_exists: existing.is_some(),
+            messages,
+            already_there,
+        });
+    }
+
+    Ok(Plan {
+        destination_account: request.destination_account,
+        folders,
+        layout: destination_layout,
+        existing: listed.into_iter().map(|folder| folder.name).collect(),
+    })
+}
+
+/// Carries out a plan on the destination account `connection` is logged in to.
+///
+/// A message the server refuses is reported and skipped. A folder that fails
+/// altogether does not stop the others. Every appended message is recorded in
+/// the archive, so running the same restore again continues after it.
+pub async fn execute(
+    archive: &mut Archive,
+    connection: &mut Connection,
+    plan: &Plan,
+    progress: &mut dyn FnMut(&FolderPlan, Progress),
+) -> Vec<FolderOutcome> {
+    let mut created: HashSet<String> = HashSet::new();
+    let mut outcomes = Vec::new();
+    for (index, folder) in plan.folders.iter().enumerate() {
+        let result = restore_folder(
+            archive,
+            connection,
+            plan,
+            folder,
+            &mut created,
+            &mut |update| progress(folder, update),
+        )
+        .await;
+        outcomes.push(FolderOutcome {
+            folder: index,
+            result,
+        });
+    }
+    outcomes
+}
+
+async fn restore_folder(
+    archive: &mut Archive,
+    connection: &mut Connection,
+    plan: &Plan,
+    folder: &FolderPlan,
+    created: &mut HashSet<String>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<FolderReport, RestoreError> {
+    let mut report = FolderReport::default();
+    let name = &folder.destination;
+
+    if !folder.destination_exists && !created.contains(name) {
+        // Some servers want the levels above created first; others create them
+        // on their own and then object, which does not matter.
+        for ancestor in plan.layout.ancestors(name) {
+            if !plan.existing.contains(&ancestor) && created.insert(ancestor.clone()) {
+                let _ = connection.create_folder(&ancestor).await;
+            }
+        }
+        connection.create_folder(name).await?;
+        created.insert(name.clone());
+        report.created = true;
+    }
+    if folder.messages.is_empty() {
+        return Ok(report);
+    }
+
+    let uidvalidity = connection.examine(name).await?.uid_validity;
+    let to_restore = folder.messages.len() as u64;
+    let mut log = Batch::new();
+    for (index, item) in folder.messages.iter().enumerate() {
+        let raw = match archive.read_message(&item.hash) {
+            Ok(raw) => raw,
+            Err(error) => {
+                report.failed.push(Failure {
+                    hash: item.hash,
+                    reason: format!("cannot be read from the archive: {error}"),
+                });
+                continue;
+            }
+        };
+        match append(connection, name, item, &raw).await {
+            Ok(uid) => {
+                report.restored += 1;
+                report.restored_bytes += raw.len() as u64;
+                log.push(Event::Restored {
+                    account_id: plan.destination_account,
+                    folder: name.clone(),
+                    uidvalidity,
+                    uid,
+                    hash: item.hash,
+                    at: now(),
+                });
+            }
+            Err(ImapError::Rejected(reason)) => report.failed.push(Failure {
+                hash: item.hash,
+                reason,
+            }),
+            Err(error) => {
+                // The connection is gone. Keep what was done, so that the
+                // next run continues from here.
+                archive.commit(log)?;
+                return Err(error.into());
+            }
+        }
+        if (index + 1).is_multiple_of(LOG_EVERY) {
+            archive.commit(std::mem::take(&mut log))?;
+            progress(Progress {
+                restored: index as u64 + 1,
+                to_restore,
+            });
+        }
+    }
+    archive.commit(log)?;
+    if !folder.messages.len().is_multiple_of(LOG_EVERY) {
+        progress(Progress {
+            restored: to_restore,
+            to_restore,
+        });
+    }
+    Ok(report)
+}
+
+/// Appends one message with the flags it had, minus the ones that make no
+/// sense on a restored message.
+async fn append(
+    connection: &mut Connection,
+    folder: &str,
+    item: &RestoreItem,
+    raw: &[u8],
+) -> Result<Option<u32>, ImapError> {
+    // A message waiting to be expunged would vanish again; `\Recent` is the
+    // server's to give.
+    let flags: Vec<String> = item
+        .flags
+        .iter()
+        .filter(|flag| !matches!(flag.as_str(), "\\Deleted" | "\\Recent"))
+        .cloned()
+        .collect();
+    let result = connection
+        .append(folder, &flags, item.internal_date, raw)
+        .await;
+    let system_only: Vec<String> = flags
+        .iter()
+        .filter(|flag| flag.starts_with('\\'))
+        .cloned()
+        .collect();
+    match result {
+        // Not every server accepts keywords it has not seen before.
+        Err(ImapError::Rejected(_)) if system_only.len() < flags.len() => {
+            connection
+                .append(folder, &system_only, item.internal_date, raw)
+                .await
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(delimiter: &str, prefix: &str) -> Layout {
+        Layout {
+            delimiter: Some(delimiter.to_owned()),
+            prefix: prefix.to_owned(),
+        }
+    }
+
+    fn folder(path: &str, delimiter: &str, special_use: Option<&str>) -> Folder {
+        Folder {
+            id: 1,
+            account_id: 1,
+            path: path.to_owned(),
+            delimiter: Some(delimiter.to_owned()),
+            special_use: special_use.map(str::to_owned),
+            selected: true,
+            uidvalidity: Some(1),
+            last_uid: 0,
+        }
+    }
+
+    fn listed(name: &str, special_use: Option<&'static str>) -> ServerFolder {
+        ServerFolder {
+            name: name.to_owned(),
+            display_name: imap::display_name(name),
+            delimiter: Some("/".to_owned()),
+            special_use,
+            selectable: true,
+        }
+    }
+
+    fn request() -> Request {
+        Request {
+            source_account: 1,
+            destination_account: 2,
+            folders: Vec::new(),
+            scope: Scope::Current,
+            into: None,
+            mappings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_inbox_prefix_is_recognised_only_when_every_folder_has_it() {
+        let courier = [
+            ("INBOX", Some(".")),
+            ("INBOX.Sent", Some(".")),
+            ("INBOX.Trash", Some(".")),
+        ];
+        assert_eq!(Layout::of(courier.into_iter()), layout(".", "INBOX."));
+
+        let dovecot = [
+            ("INBOX", Some("/")),
+            ("Sent", Some("/")),
+            ("INBOX/Stari", Some("/")),
+        ];
+        assert_eq!(Layout::of(dovecot.into_iter()), layout("/", ""));
+
+        let only_inbox = [("INBOX", Some("."))];
+        assert_eq!(Layout::of(only_inbox.into_iter()), layout(".", ""));
+    }
+
+    #[test]
+    fn folder_names_are_translated_between_separators_and_prefixes() {
+        let courier = layout(".", "INBOX.");
+        let dovecot = layout("/", "");
+
+        let components = courier.components("INBOX.Ra&AQ0-uni.2024");
+        assert_eq!(components, vec!["Računi", "2024"]);
+        assert_eq!(dovecot.name(&components), "Ra&AQ0-uni/2024");
+        assert_eq!(
+            courier.name(&dovecot.components("Ra&AQ0-uni/2024")),
+            "INBOX.Ra&AQ0-uni.2024"
+        );
+
+        // INBOX is INBOX everywhere and never gets the prefix.
+        assert_eq!(courier.name(&dovecot.components("INBOX")), "INBOX");
+        assert_eq!(dovecot.name(&courier.components("INBOX")), "INBOX");
+
+        // A dot in a name would become a level on a server that separates by dots.
+        assert_eq!(
+            courier.name(&dovecot.components("Verzija 1.0")),
+            "INBOX.Verzija 1_0"
+        );
+    }
+
+    #[test]
+    fn ancestors_are_listed_outermost_first() {
+        let dovecot = layout("/", "");
+        assert_eq!(dovecot.ancestors("a/b/c"), vec!["a", "a/b"]);
+        assert!(dovecot.ancestors("INBOX").is_empty());
+        let courier = layout(".", "INBOX.");
+        assert_eq!(courier.ancestors("INBOX.a.b"), vec!["INBOX.a"]);
+    }
+
+    #[test]
+    fn a_folder_with_a_role_goes_to_the_destination_folder_with_that_role() {
+        let source = folder("INBOX.Sent", ".", Some("\\Sent"));
+        let on_server = [listed("INBOX", None), listed("Poslano", Some("\\Sent"))];
+        let destination = destination_for(
+            &source,
+            &layout(".", "INBOX."),
+            &layout("/", ""),
+            &on_server,
+            &request(),
+        );
+        assert_eq!(destination, "Poslano");
+
+        // Without a folder of that role, the name decides.
+        let destination = destination_for(
+            &source,
+            &layout(".", "INBOX."),
+            &layout("/", ""),
+            &[listed("INBOX", None)],
+            &request(),
+        );
+        assert_eq!(destination, "Sent");
+    }
+
+    #[test]
+    fn an_explicit_mapping_or_parent_folder_overrides_the_usual_mapping() {
+        let source = folder("Sent", "/", Some("\\Sent"));
+        let on_server = [listed("INBOX", None), listed("Sent", Some("\\Sent"))];
+        let same = layout("/", "");
+
+        let mut mapped = request();
+        mapped.mappings = vec![("Sent".to_owned(), "Arhiva/Poslano".to_owned())];
+        assert_eq!(
+            destination_for(&source, &same, &same, &on_server, &mapped),
+            "Arhiva/Poslano"
+        );
+
+        let mut below = request();
+        below.into = Some("Vraćeno".to_owned());
+        assert_eq!(
+            destination_for(&source, &same, &same, &on_server, &below),
+            "Vra&AQc-eno/Sent"
+        );
+        let inbox = folder("INBOX", "/", None);
+        assert_eq!(
+            destination_for(&inbox, &same, &same, &on_server, &below),
+            "Vra&AQc-eno/INBOX"
+        );
+    }
+}
+
+/// Tests against the Dovecot container from `dev/docker-compose.yml`.
+/// Run with `cargo test -- --ignored` while it is up.
+#[cfg(test)]
+mod dovecot_tests {
+    use futures_util::TryStreamExt;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::archive::{AuthKind, NewAccount, Security};
+    use crate::imap::test_server::{PASSWORD, TLS_PORT, fresh_user, tls};
+    use crate::sync::{SyncOptions, sync_account};
+
+    const RECEIVED: i64 = 1_700_000_000;
+
+    fn message(subject: &str) -> Vec<u8> {
+        let mut raw = format!(
+            "From: Ivan <ivan@example.com>\r\nSubject: {subject}\r\n\
+             Message-ID: <{}@example.com>\r\n\r\n",
+            subject.replace(' ', "-")
+        )
+        .into_bytes();
+        raw.extend_from_slice(b"Po\x9atovani, ra\xe8un je u privitku.\r\n");
+        raw
+    }
+
+    struct Fixture {
+        _dir: TempDir,
+        archive: Archive,
+        source: Connection,
+        source_account: i64,
+        destination: Connection,
+        destination_account: i64,
+    }
+
+    impl Fixture {
+        async fn new(test: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut archive = Archive::create(dir.path().join("arhiva")).unwrap();
+            let mut accounts = Vec::new();
+            for role in ["izvor", "odrediste"] {
+                let user = fresh_user(&format!("{test}-{role}"));
+                let id = archive
+                    .add_account(
+                        NewAccount {
+                            name: role.to_owned(),
+                            host: "127.0.0.1".to_owned(),
+                            port: TLS_PORT,
+                            username: user.clone(),
+                            security: Security::Tls,
+                            auth: AuthKind::Password,
+                        },
+                        now(),
+                    )
+                    .unwrap();
+                let connection = Connection::connect(&tls(), &user, PASSWORD).await.unwrap();
+                accounts.push((id, connection));
+            }
+            let (destination_account, destination) = accounts.pop().unwrap();
+            let (source_account, source) = accounts.pop().unwrap();
+            Self {
+                _dir: dir,
+                archive,
+                source,
+                source_account,
+                destination,
+                destination_account,
+            }
+        }
+
+        async fn put(&mut self, folder: &str, flags: &[&str], raw: &[u8]) {
+            let flags: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+            self.source
+                .append(folder, &flags, Some(RECEIVED), raw)
+                .await
+                .unwrap();
+        }
+
+        /// Selects every folder of the source account and syncs it.
+        async fn archive_source(&mut self) {
+            for listed in self.source.list_folders().await.unwrap() {
+                if !listed.selectable {
+                    continue;
+                }
+                let id = self
+                    .archive
+                    .see_folder(
+                        self.source_account,
+                        &listed.name,
+                        listed.delimiter.as_deref(),
+                        listed.special_use,
+                    )
+                    .unwrap();
+                self.archive.select_folder(id, true).unwrap();
+            }
+            let outcomes = sync_account(
+                &mut self.archive,
+                &mut self.source,
+                self.source_account,
+                &SyncOptions::default(),
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap();
+            for outcome in outcomes {
+                outcome.result.unwrap();
+            }
+        }
+
+        fn request(&self) -> Request {
+            Request {
+                source_account: self.source_account,
+                destination_account: self.destination_account,
+                folders: Vec::new(),
+                scope: Scope::Current,
+                into: None,
+                mappings: Vec::new(),
+            }
+        }
+
+        async fn plan(&mut self, request: &Request) -> Plan {
+            plan(&self.archive, &mut self.destination, request)
+                .await
+                .unwrap()
+        }
+
+        /// Plans and executes; returns restored message counts by destination.
+        async fn restore(&mut self, request: &Request) -> HashMap<String, u64> {
+            let plan = self.plan(request).await;
+            let outcomes = execute(
+                &mut self.archive,
+                &mut self.destination,
+                &plan,
+                &mut |_, _| {},
+            )
+            .await;
+            outcomes
+                .into_iter()
+                .map(|outcome| {
+                    let report = outcome.result.unwrap();
+                    assert_eq!(report.failed, Vec::new());
+                    (
+                        plan.folders[outcome.folder].destination.clone(),
+                        report.restored,
+                    )
+                })
+                .filter(|(_, restored)| *restored > 0)
+                .collect()
+        }
+
+        /// What a destination folder holds: content hash, flags and date.
+        async fn contents(&mut self, folder: &str) -> Vec<(ContentHash, Vec<String>, Option<i64>)> {
+            let mailbox = self.destination.examine(folder).await.unwrap();
+            if mailbox.exists == 0 {
+                return Vec::new();
+            }
+            let uids: Vec<u32> = self
+                .destination
+                .list_messages()
+                .await
+                .unwrap()
+                .iter()
+                .map(|message| message.uid)
+                .collect();
+            self.destination
+                .fetch_messages(&uids)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|message| {
+                    (
+                        ContentHash::of(&message.raw),
+                        message.flags,
+                        message.internal_date,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_whole_account_is_restored_into_an_empty_one_and_only_once() {
+        let mut fixture = Fixture::new("restore-all").await;
+        let (one, two, sent, bill) = (
+            message("prva"),
+            message("druga"),
+            message("poslana"),
+            message("racun"),
+        );
+        let nested = mutf7::encode("Računi/2024");
+        fixture.source.create_folder(&nested).await.unwrap();
+        fixture.put("INBOX", &["\\Seen"], &one).await;
+        fixture.put("INBOX", &["\\Flagged", "$Vazno"], &two).await;
+        fixture.put("Sent", &["\\Seen", "\\Answered"], &sent).await;
+        fixture.put(&nested, &[], &bill).await;
+        fixture.archive_source().await;
+
+        let request = fixture.request();
+        let plan = fixture.plan(&request).await;
+        let planned: Vec<(&str, bool, usize)> = plan
+            .folders
+            .iter()
+            .map(|folder| {
+                (
+                    folder.destination.as_str(),
+                    folder.destination_exists,
+                    folder.messages.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            planned,
+            vec![
+                ("INBOX", true, 2),
+                (nested.as_str(), false, 1),
+                ("Sent", true, 1)
+            ]
+        );
+        // Planning changes nothing on the server.
+        assert!(fixture.contents("INBOX").await.is_empty());
+
+        let restored = fixture.restore(&request).await;
+        assert_eq!(restored.values().sum::<u64>(), 4);
+
+        // Same bytes, flags and received dates as on the source.
+        assert_eq!(
+            fixture.contents("INBOX").await,
+            vec![
+                (
+                    ContentHash::of(&one),
+                    vec!["\\Seen".to_owned()],
+                    Some(RECEIVED)
+                ),
+                (
+                    ContentHash::of(&two),
+                    vec!["$Vazno".to_owned(), "\\Flagged".to_owned()],
+                    Some(RECEIVED)
+                ),
+            ]
+        );
+        assert_eq!(
+            fixture.contents("Sent").await,
+            vec![(
+                ContentHash::of(&sent),
+                vec!["\\Answered".to_owned(), "\\Seen".to_owned()],
+                Some(RECEIVED)
+            )]
+        );
+        assert_eq!(fixture.contents(&nested).await[0].0, ContentHash::of(&bill));
+
+        // A second run finds everything in place.
+        let again = fixture.plan(&request).await;
+        for folder in &again.folders {
+            assert!(folder.messages.is_empty(), "{folder:?}");
+            assert!(folder.destination_exists);
+        }
+        assert_eq!(
+            again
+                .folders
+                .iter()
+                .map(|folder| folder.already_there)
+                .sum::<u64>(),
+            4
+        );
+        assert!(fixture.restore(&request).await.is_empty());
+        assert_eq!(fixture.contents("INBOX").await.len(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn mail_deleted_on_the_server_comes_back_without_duplicating_the_rest() {
+        let mut fixture = Fixture::new("restore-same").await;
+        let (kept, lost) = (message("ostaje"), message("obrisana"));
+        fixture.put("INBOX", &[], &kept).await;
+        fixture.put("INBOX", &["\\Seen"], &lost).await;
+        fixture.archive_source().await;
+
+        // The second message is deleted on the server and the next sync sees it.
+        let session = &mut fixture.source.session;
+        session.select("INBOX").await.unwrap();
+        let _: Vec<_> = session
+            .uid_store("2", "+FLAGS (\\Deleted)")
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let _: Vec<_> = session
+            .expunge()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        fixture.archive_source().await;
+
+        // Restore into the account the mail came from.
+        let Fixture {
+            archive,
+            source,
+            source_account,
+            ..
+        } = &mut fixture;
+        let mut request = Request {
+            source_account: *source_account,
+            destination_account: *source_account,
+            folders: Vec::new(),
+            scope: Scope::Current,
+            into: None,
+            mappings: Vec::new(),
+        };
+        // The current state is what the server has: nothing to do.
+        let current = plan(archive, source, &request).await.unwrap();
+        assert!(
+            current
+                .folders
+                .iter()
+                .all(|folder| folder.messages.is_empty())
+        );
+
+        // Everything ever archived: only the deleted message is missing.
+        request.scope = Scope::Everything;
+        let everything = plan(archive, source, &request).await.unwrap();
+        assert_eq!(everything.folders.len(), 1);
+        assert_eq!(everything.folders[0].already_there, 1);
+        assert_eq!(everything.folders[0].messages.len(), 1);
+        assert_eq!(
+            everything.folders[0].messages[0].hash,
+            ContentHash::of(&lost)
+        );
+
+        let outcomes = execute(archive, source, &everything, &mut |_, _| {}).await;
+        assert_eq!(outcomes[0].result.as_ref().unwrap().restored, 1);
+        let mailbox = source.examine("INBOX").await.unwrap();
+        assert_eq!(mailbox.exists, 2);
+
+        let after = plan(archive, source, &request).await.unwrap();
+        assert!(after.folders[0].messages.is_empty());
+        assert_eq!(after.folders[0].already_there, 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn mail_that_reached_the_destination_some_other_way_is_not_duplicated() {
+        let mut fixture = Fixture::new("restore-foreign").await;
+        let (there, missing) = (message("vec tamo"), message("nedostaje"));
+        fixture.put("INBOX", &[], &there).await;
+        fixture.put("INBOX", &[], &missing).await;
+        fixture.archive_source().await;
+        // Someone copied one message to the destination by other means, and
+        // the server holds one more that the archive has never seen.
+        fixture
+            .destination
+            .append("INBOX", &[], None, &there)
+            .await
+            .unwrap();
+        fixture
+            .destination
+            .append("INBOX", &[], None, &message("tudja"))
+            .await
+            .unwrap();
+
+        let request = fixture.request();
+        let plan = fixture.plan(&request).await;
+        assert_eq!(plan.folders[0].already_there, 1);
+        assert_eq!(plan.folders[0].messages.len(), 1);
+        assert_eq!(plan.folders[0].messages[0].hash, ContentHash::of(&missing));
+
+        fixture.restore(&request).await;
+        assert_eq!(fixture.contents("INBOX").await.len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn chosen_folders_can_be_restored_below_a_parent_folder() {
+        let mut fixture = Fixture::new("restore-into").await;
+        fixture.put("INBOX", &[], &message("ulazna")).await;
+        fixture.put("Sent", &[], &message("poslana")).await;
+        fixture
+            .put("Drafts", &["\\Deleted"], &message("skica"))
+            .await;
+        fixture.archive_source().await;
+
+        let mut request = fixture.request();
+        request.folders = vec!["INBOX".to_owned(), "Drafts".to_owned()];
+        request.into = Some("Vraćeno 2026".to_owned());
+        let restored = fixture.restore(&request).await;
+
+        let parent = mutf7::encode("Vraćeno 2026");
+        assert_eq!(
+            restored,
+            HashMap::from([
+                (format!("{parent}/INBOX"), 1),
+                (format!("{parent}/Drafts"), 1)
+            ])
+        );
+        // The real folders are untouched.
+        assert!(fixture.contents("INBOX").await.is_empty());
+        assert!(fixture.contents("Sent").await.is_empty());
+        // A message that was waiting to be expunged comes back without that mark.
+        let drafts = fixture.contents(&format!("{parent}/Drafts")).await;
+        assert_eq!(drafts[0].1, Vec::<String>::new());
+
+        let unknown = Request {
+            folders: vec!["Nema".to_owned()],
+            ..fixture.request()
+        };
+        assert!(matches!(
+            plan(&fixture.archive, &mut fixture.destination, &unknown).await,
+            Err(RestoreError::UnknownFolder(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn an_interrupted_restore_continues_where_it_stopped() {
+        let mut fixture = Fixture::new("restore-resume").await;
+        for number in 0..6 {
+            fixture
+                .put("INBOX", &[], &message(&format!("poruka {number}")))
+                .await;
+        }
+        fixture.archive_source().await;
+        let request = fixture.request();
+
+        // Restore only the first half, as an interrupted run would have.
+        let mut half = fixture.plan(&request).await;
+        half.folders[0].messages.truncate(3);
+        let outcomes = execute(
+            &mut fixture.archive,
+            &mut fixture.destination,
+            &half,
+            &mut |_, _| {},
+        )
+        .await;
+        assert_eq!(outcomes[0].result.as_ref().unwrap().restored, 3);
+
+        // The restore log survives a rebuild of the database.
+        let dir = fixture.archive.dir().to_path_buf();
+        let Fixture {
+            _dir,
+            archive,
+            mut destination,
+            ..
+        } = fixture;
+        drop(archive);
+        let mut archive = Archive::rebuild(&dir).unwrap();
+
+        let rest = plan(&archive, &mut destination, &request).await.unwrap();
+        assert_eq!(rest.folders[0].already_there, 3);
+        assert_eq!(rest.folders[0].messages.len(), 3);
+        let mut updates = Vec::new();
+        let outcomes = execute(&mut archive, &mut destination, &rest, &mut |_, update| {
+            updates.push(update)
+        })
+        .await;
+        assert_eq!(outcomes[0].result.as_ref().unwrap().restored, 3);
+        assert_eq!(
+            updates,
+            vec![Progress {
+                restored: 3,
+                to_restore: 3
+            }]
+        );
+        assert_eq!(destination.examine("INBOX").await.unwrap().exists, 6);
+    }
+}

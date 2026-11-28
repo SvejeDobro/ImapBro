@@ -27,7 +27,8 @@ const JOURNAL_VERSION: u32 = 1;
 
 /// Schema migrations, applied in order. `PRAGMA user_version` is the number of
 /// migrations already applied. Never edit an entry that has shipped; add one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE replay_state (
         id        INTEGER PRIMARY KEY CHECK (id = 1),
         pack_id   INTEGER NOT NULL,
@@ -80,7 +81,20 @@ const MIGRATIONS: &[&str] = &["
     ) WITHOUT ROWID;
 
     CREATE INDEX locations_by_message ON locations (message_hash);
-"];
+",
+    "
+    -- What restore has put where: one row per message per destination folder.
+    CREATE TABLE restores (
+        account_id   INTEGER NOT NULL REFERENCES accounts(id),
+        folder       TEXT NOT NULL,
+        uidvalidity  INTEGER NOT NULL,
+        message_hash BLOB NOT NULL,
+        uid          INTEGER,
+        restored_at  INTEGER NOT NULL,
+        PRIMARY KEY (account_id, folder, uidvalidity, message_hash)
+    ) WITHOUT ROWID;
+",
+];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -250,6 +264,16 @@ pub enum Event {
         uid: u32,
         at: i64,
     },
+    /// Restore appended a message to a folder of an account. `uid` is the UID
+    /// the server gave it, when the server tells.
+    Restored {
+        account_id: i64,
+        folder: String,
+        uidvalidity: u32,
+        uid: Option<u32>,
+        hash: ContentHash,
+        at: i64,
+    },
 }
 
 #[derive(Serialize)]
@@ -360,6 +384,26 @@ pub struct Stats {
     pub locations: u64,
     /// Locations still present on the server at the last sync.
     pub live_locations: u64,
+}
+
+/// Which of a folder's messages a restore brings back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The messages that were in the folder at the last sync.
+    Current,
+    /// The messages that were in the folder at this time (Unix seconds).
+    At(i64),
+    /// Every message ever archived from the folder, deleted ones included.
+    Everything,
+}
+
+/// A message to restore, with the flags and date it had in its folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreItem {
+    pub hash: ContentHash,
+    pub flags: Vec<String>,
+    pub internal_date: Option<i64>,
+    pub size: u64,
 }
 
 /// What opening the archive had to replay from the packs.
@@ -674,6 +718,81 @@ impl Archive {
             selected,
         });
         self.commit(batch)
+    }
+
+    /// The messages of a folder that fall in `scope`, each once, oldest
+    /// first. Messages whose content was lost to disk damage are left out.
+    pub fn restorable(&self, folder_id: i64, scope: Scope) -> Result<Vec<RestoreItem>> {
+        let (condition, at) = match scope {
+            Scope::Current => ("l.gone_at IS NULL AND ?2 = ?2", 0),
+            Scope::At(at) => (
+                "l.first_seen_at <= ?2 AND (l.gone_at IS NULL OR l.gone_at > ?2)",
+                at,
+            ),
+            Scope::Everything => ("?2 = ?2", 0),
+        };
+        // Of several locations of one message, the newest tells its flags.
+        let mut statement = self.db.prepare(&format!(
+            "SELECT l.message_hash, l.flags, l.internal_date, m.size
+             FROM locations l JOIN messages m ON m.hash = l.message_hash
+             WHERE l.folder_id = ?1 AND {condition}
+             ORDER BY l.uidvalidity DESC, l.uid DESC"
+        ))?;
+        let rows = statement.query_map(params![folder_id, at], |row| {
+            let flags: String = row.get(1)?;
+            Ok(RestoreItem {
+                hash: ContentHash::from_bytes(row.get(0)?),
+                flags: flags.split_whitespace().map(str::to_owned).collect(),
+                internal_date: row.get(2)?,
+                size: row.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for row in rows {
+            let item = row?;
+            if seen.insert(item.hash) {
+                items.push(item);
+            }
+        }
+        items.reverse();
+        items.sort_by_key(|item| item.internal_date);
+        Ok(items)
+    }
+
+    /// Which message each UID of a folder held, for every UID the archive has
+    /// ever seen under this UIDVALIDITY.
+    pub fn hashes_by_uid(
+        &self,
+        folder_id: i64,
+        uidvalidity: u32,
+    ) -> Result<HashMap<u32, ContentHash>> {
+        let mut statement = self.db.prepare(
+            "SELECT uid, message_hash FROM locations
+             WHERE folder_id = ?1 AND uidvalidity = ?2",
+        )?;
+        let rows = statement.query_map(params![folder_id, uidvalidity], |row| {
+            Ok((row.get(0)?, ContentHash::from_bytes(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Which message restore put at each UID of a destination folder. Only
+    /// restores whose UID the server reported are included.
+    pub fn restored_by_uid(
+        &self,
+        account_id: i64,
+        folder: &str,
+        uidvalidity: u32,
+    ) -> Result<HashMap<u32, ContentHash>> {
+        let mut statement = self.db.prepare(
+            "SELECT uid, message_hash FROM restores
+             WHERE account_id = ?1 AND folder = ?2 AND uidvalidity = ?3 AND uid IS NOT NULL",
+        )?;
+        let rows = statement.query_map(params![account_id, folder, uidvalidity], |row| {
+            Ok((row.get(0)?, ContentHash::from_bytes(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Flags by UID of the messages that were in the folder at the last sync.
@@ -1020,6 +1139,28 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                 params![folder_id, uidvalidity, uid, at],
             )?;
         }
+        Event::Restored {
+            account_id,
+            folder,
+            uidvalidity,
+            uid,
+            hash,
+            at,
+        } => {
+            db.execute(
+                "INSERT OR REPLACE INTO restores
+                    (account_id, folder, uidvalidity, message_hash, uid, restored_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    account_id,
+                    folder,
+                    uidvalidity,
+                    hash.as_bytes().as_slice(),
+                    uid,
+                    at
+                ],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1300,6 +1441,79 @@ mod tests {
         let folder = &archive.folders(1).unwrap()[0];
         assert_eq!((folder.uidvalidity, folder.last_uid), (Some(8), 1));
         assert_eq!(archive.stats().unwrap().messages, 1);
+    }
+
+    #[test]
+    fn restorable_messages_follow_the_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(inbox, 2, a, &["\\Seen"], 200));
+        batch.push(seen(inbox, 1, b, &[], 200));
+        archive.commit(batch).unwrap();
+        // B is deleted at 300; C arrives at 400; A shows up a second time.
+        let mut batch = Batch::new();
+        let c = batch.add_message(MESSAGE_C.to_vec());
+        batch.push(Event::LocationGone {
+            folder_id: inbox,
+            uidvalidity: 7,
+            uid: 1,
+            at: 300,
+        });
+        batch.push(seen(inbox, 3, c, &[], 400));
+        batch.push(seen(inbox, 4, a, &["\\Flagged"], 400));
+        archive.commit(batch).unwrap();
+
+        let hashes = |scope| -> Vec<ContentHash> {
+            archive
+                .restorable(inbox, scope)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.hash)
+                .collect()
+        };
+        // Oldest first by received date, which `seen` derives from the UID.
+        assert_eq!(hashes(Scope::Current), vec![c, a]);
+        assert_eq!(hashes(Scope::Everything), vec![b, c, a]);
+        assert_eq!(hashes(Scope::At(250)), vec![b, a]);
+        assert_eq!(hashes(Scope::At(300)), vec![a]);
+        assert_eq!(hashes(Scope::At(100)), Vec::<ContentHash>::new());
+
+        // A message in the folder twice is restored once, with its newest flags.
+        let current = archive.restorable(inbox, Scope::Current).unwrap();
+        assert_eq!(current[1].flags, vec!["\\Flagged"]);
+        assert_eq!(current[1].size, MESSAGE_A.len() as u64);
+    }
+
+    #[test]
+    fn restores_are_remembered_per_destination_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, _, _) = archive_with_folders(dir.path());
+        let (a, b) = (ContentHash::of(MESSAGE_A), ContentHash::of(MESSAGE_B));
+        let restored = |uidvalidity, uid, hash| Event::Restored {
+            account_id: 1,
+            folder: "Vraceno".into(),
+            uidvalidity,
+            uid,
+            hash,
+            at: 500,
+        };
+        let mut batch = Batch::new();
+        batch.push(restored(9, Some(1), a));
+        batch.push(restored(9, None, b));
+        batch.push(restored(10, Some(1), b));
+        archive.commit(batch).unwrap();
+
+        let known = archive.restored_by_uid(1, "Vraceno", 9).unwrap();
+        assert_eq!(known, HashMap::from([(1, a)]));
+        assert!(archive.restored_by_uid(1, "Drugo", 9).unwrap().is_empty());
+        drop(archive);
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert!(rebuilt.replay_report().problems.is_empty());
+        assert_eq!(rebuilt.restored_by_uid(1, "Vraceno", 9).unwrap(), known);
     }
 
     #[test]

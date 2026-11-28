@@ -65,8 +65,16 @@ gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
 - A message deleted on the server stays in the archive. Locations carry
   `first_seen_at` / `gone_at` so restore can target a point in time; the
   default restore is the state at the last sync.
-- Restore deduplicates through a local restore log (hash → target folder →
-  APPENDUID), with Message-ID + size only as a fallback.
+- Restore is planned, then executed; the plan is the dry run. A message is
+  already in a destination folder if the restore log put it at a UID that still
+  exists, if a sync saw it at a UID that still exists, or (for mail the archive
+  knows nothing about) if the Message-ID matches. Never trust the log alone:
+  the user may have deleted what was restored.
+- Restore appends oldest first, keeps flags and INTERNALDATE, drops `\Deleted`,
+  and maps folders by explicit mapping, then SPECIAL-USE role, then name
+  (translating separator and the `INBOX.` prefix).
+- APPEND is spoken by hand in `imap::Connection::append` because async-imap
+  drops the APPENDUID response code.
 - A folder is identified by its name exactly as the server sends it (modified
   UTF-7); that is what `folders.path` holds. Decode only for display
   (`imap::display_name`).

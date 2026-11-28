@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{Args, Parser, Subcommand};
-use imapbro_core::archive::{Account, AuthKind, NewAccount, Security, now};
+use imapbro_core::archive::{Account, AuthKind, NewAccount, Scope, Security, now};
 use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
 use imapbro_core::pack::{PackStore, TailAction};
+use imapbro_core::restore;
 use imapbro_core::sync::{self, SyncOptions};
 use imapbro_core::{Archive, PACKS_DIR, credentials};
 
@@ -71,6 +73,43 @@ enum Command {
         /// Only this account
         #[arg(long)]
         account: Option<i64>,
+        #[command(flatten)]
+        connection: ConnectionOptions,
+    },
+    /// Put archived mail back on a server
+    ///
+    /// Restores the mail archived from one account into the same or another
+    /// account of the archive. Mail the destination already holds is skipped,
+    /// so a restore can be repeated or resumed.
+    Restore {
+        /// Archive directory
+        archive: PathBuf,
+        /// Account whose archived mail is restored
+        #[arg(long)]
+        from: i64,
+        /// Account to restore into; the --from account if not given
+        #[arg(long)]
+        to: Option<i64>,
+        /// Restore only this folder; may be given more than once
+        #[arg(long = "folder", value_name = "NAME")]
+        folders: Vec<String>,
+        /// Restore the folders as they were at this local time, as far as the
+        /// syncs recorded it: "2026-11-01" (end of that day) or "2026-11-01 14:30"
+        #[arg(long, value_name = "TIME", conflicts_with = "include_deleted")]
+        at: Option<String>,
+        /// Also restore mail that has since been deleted on the server
+        #[arg(long)]
+        include_deleted: bool,
+        /// Restore below this folder instead of into the original folders
+        #[arg(long, value_name = "FOLDER")]
+        into: Option<String>,
+        /// Send a folder somewhere else, e.g. --map "Sent=Arhiva/Poslano"; may
+        /// be given more than once
+        #[arg(long = "map", value_name = "FROM=TO")]
+        mappings: Vec<String>,
+        /// Show what would be restored and change nothing
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         connection: ConnectionOptions,
     },
@@ -197,6 +236,46 @@ fn run(cli: Cli) -> Result<ExitCode> {
             account,
             connection,
         } => block_on(sync_archive(&archive, account, connection.certificates())),
+        Command::Restore {
+            archive,
+            from,
+            to,
+            folders,
+            at,
+            include_deleted,
+            into,
+            mappings,
+            dry_run,
+            connection,
+        } => {
+            let scope = match at {
+                Some(text) => Scope::At(parse_local_time(&text)?),
+                None if include_deleted => Scope::Everything,
+                None => Scope::Current,
+            };
+            let mappings = mappings
+                .iter()
+                .map(|pair| {
+                    pair.split_once('=')
+                        .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                        .with_context(|| format!("--map expects FROM=TO, got {pair:?}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let request = restore::Request {
+                source_account: from,
+                destination_account: to.unwrap_or(from),
+                folders,
+                scope,
+                into,
+                mappings,
+            };
+            block_on(restore_mail(
+                &archive,
+                request,
+                dry_run,
+                connection.certificates(),
+            ))
+        }
         Command::Verify { archive } => verify(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
     }
@@ -452,6 +531,118 @@ async fn sync_archive(
         let _ = connection.logout().await;
     }
     Ok(exit_code(clean))
+}
+
+/// Reads "2026-11-01 14:30" or "2026-11-01" (taken as the end of that day)
+/// as local time and returns Unix seconds.
+fn parse_local_time(text: &str) -> Result<i64> {
+    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+        .or_else(|_| {
+            NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .map(|date| date.and_time(NaiveTime::from_hms_opt(23, 59, 59).expect("valid time")))
+        })
+        .with_context(|| {
+            format!("cannot read {text:?} as a time; use \"2026-11-01\" or \"2026-11-01 14:30\"")
+        })?;
+    let local = naive
+        .and_local_timezone(Local)
+        .earliest()
+        .with_context(|| format!("{text} does not exist in the local time zone"))?;
+    Ok(local.timestamp())
+}
+
+async fn restore_mail(
+    dir: &Path,
+    request: restore::Request,
+    dry_run: bool,
+    certificates: CertificateCheck,
+) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let accounts = archive.accounts()?;
+    let find = |id: i64| {
+        accounts
+            .iter()
+            .find(|account| account.id == id)
+            .with_context(|| format!("the archive has no account {id}"))
+    };
+    let source = find(request.source_account)?;
+    let destination = find(request.destination_account)?;
+    let mut connection = connect(destination, certificates).await?;
+
+    let plan = restore::plan(&archive, &mut connection, &request).await?;
+    println!("Restore from {} to {}:", source.name, destination.name);
+    let mut to_restore = 0;
+    for folder in &plan.folders {
+        to_restore += folder.messages.len();
+        let new = if folder.destination_exists {
+            ""
+        } else {
+            " (new folder)"
+        };
+        println!(
+            "  {} -> {}{new}: {} to restore ({} bytes), {} already there",
+            imap::display_name(&folder.source.path),
+            imap::display_name(&folder.destination),
+            folder.messages.len(),
+            folder.bytes(),
+            folder.already_there
+        );
+    }
+    if plan.folders.is_empty() {
+        println!("  nothing is archived for this account in the chosen scope");
+    }
+    if dry_run {
+        println!("Dry run: nothing was changed.");
+        let _ = connection.logout().await;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if to_restore == 0 && plan.folders.iter().all(|folder| folder.destination_exists) {
+        println!("Everything is already in place.");
+        let _ = connection.logout().await;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let outcomes = restore::execute(
+        &mut archive,
+        &mut connection,
+        &plan,
+        &mut |folder, progress| {
+            eprintln!(
+                "  {}: {}/{}",
+                imap::display_name(&folder.destination),
+                progress.restored,
+                progress.to_restore
+            );
+        },
+    )
+    .await;
+    let _ = connection.logout().await;
+
+    let (mut restored, mut failed, mut clean) = (0, 0, true);
+    for outcome in outcomes {
+        let name = imap::display_name(&plan.folders[outcome.folder].destination);
+        match outcome.result {
+            Ok(report) => {
+                restored += report.restored;
+                failed += report.failed.len();
+                for failure in &report.failed {
+                    eprintln!(
+                        "  {name}: message {} not restored: {}",
+                        failure.hash, failure.reason
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("  {name}: error: {:#}", anyhow::Error::from(error));
+                clean = false;
+            }
+        }
+    }
+    println!("Restored {restored} messages, {failed} refused by the server.");
+    if !clean {
+        println!("Some folders failed; run the same command again to continue.");
+    }
+    Ok(exit_code(clean && failed == 0))
 }
 
 async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Connection> {
