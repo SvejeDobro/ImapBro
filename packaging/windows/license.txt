@@ -1,0 +1,9 @@
+ImapBro
+
+LICENCE PLACEHOLDER
+
+The licence terms for ImapBro have not been written yet. This file stands in
+for them so that the installer has a licence page to show; it grants nothing
+and must be replaced with the real terms before ImapBro is given to anyone.
+
+© 2026 Sve je dobro j.d.o.o.

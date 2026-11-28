@@ -12,6 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
@@ -89,10 +90,19 @@ pub struct TransferView {
     exported: Option<Outcome>,
     /// Where the last export that worked wrote its files.
     exported_to: Option<PathBuf>,
+    /// The tab that is shown.
+    pane: Pane,
     _task: Option<Task<()>>,
 }
 
 impl EventEmitter<TransferEvent> for TransferView {}
+
+/// The screen's two tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Import,
+    Export,
+}
 
 /// The most specific of the choices the main window's selection allows.
 fn default_what(has_place: bool, marked: usize) -> What {
@@ -162,6 +172,12 @@ impl TransferView {
             imported: None,
             exported: None,
             exported_to: None,
+            // Someone who marked messages and came here wants them out.
+            pane: if what == What::Marked {
+                Pane::Export
+            } else {
+                Pane::Import
+            },
             _task: None,
         }
     }
@@ -411,8 +427,6 @@ impl Render for TransferView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
-        let section =
-            |title: &'static str| div().pt_2().font_weight(FontWeight::SEMIBOLD).child(title);
         let note = |text: &'static str| div().text_xs().text_color(muted).child(text);
         let labelled = |label: &'static str| {
             div()
@@ -423,14 +437,10 @@ impl Render for TransferView {
                 .child(div().w(px(150.)).flex_none().text_color(muted).child(label))
         };
 
-        let mut body = div()
-            .id("transfer-body")
-            .size_full()
-            .p_4()
+        let mut import = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(section(t!("Import mail")))
             .child(note(t!(
                 "A folder is read as a tree of .eml files, each subfolder becoming a folder; \
                  a file is read as an MBOX file. Imported mail goes into a local account: it \
@@ -517,9 +527,10 @@ impl Render for TransferView {
                 } else {
                     t!("Reading: {done} of {total}", done = done, total = total)
                 };
-                body = body.child(self.render_progress("import-progress", done, total, text, cx));
+                import =
+                    import.child(self.render_progress("import-progress", done, total, text, cx));
             }
-            (_, Some(outcome)) => body = body.child(self.render_outcome(outcome, cx)),
+            (_, Some(outcome)) => import = import.child(self.render_outcome(outcome, cx)),
             _ => {}
         }
 
@@ -537,8 +548,10 @@ impl Render for TransferView {
                 .into(),
             ));
         }
-        body = body
-            .child(section(t!("Export mail")))
+        let mut export = div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(labelled(t!("What:")).child(self.choice(
                 "export-what",
                 what,
@@ -598,7 +611,8 @@ impl Render for TransferView {
         match (self.busy, &self.exported) {
             (Some(Busy::Exporting { done, total }), _) => {
                 let text = t!("Exporting: {done} of {total}", done = done, total = total);
-                body = body.child(self.render_progress("export-progress", done, total, text, cx));
+                export =
+                    export.child(self.render_progress("export-progress", done, total, text, cx));
             }
             (_, Some(outcome)) => {
                 let mut line = div().flex().items_center().gap_3().child(
@@ -620,10 +634,41 @@ impl Render for TransferView {
                             }),
                     );
                 }
-                body = body.child(line);
+                export = export.child(line);
             }
             _ => {}
         }
+
+        // One thing at a time: importing and exporting are separate tabs.
+        let tabs = [
+            (Pane::Import, t!("Import mail")),
+            (Pane::Export, t!("Export mail")),
+        ];
+        let selected = tabs
+            .iter()
+            .position(|(pane, _)| *pane == self.pane)
+            .unwrap_or(0);
+        let tab_bar = TabBar::new("transfer-tabs")
+            .underline()
+            .selected_index(selected)
+            .children(tabs.iter().map(|(_, label)| Tab::new().label(*label)))
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                // A job belongs to the tab it was started on.
+                if this.busy.is_none()
+                    && let Some((pane, _)) = tabs.get(*index)
+                {
+                    this.pane = *pane;
+                    cx.notify();
+                }
+            }));
+        let body = div()
+            .id("transfer-body")
+            .size_full()
+            .p_4()
+            .child(match self.pane {
+                Pane::Import => import,
+                Pane::Export => export,
+            });
 
         let card = div()
             .w(px(940.))
@@ -661,6 +706,7 @@ impl Render for TransferView {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),
                     ),
             )
+            .child(div().px_4().pt_1().child(tab_bar))
             .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
 
         div()

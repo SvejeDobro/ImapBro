@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ImapBro">
+  <rect width="512" height="512" rx="112" fill="#2F5FD0"/>
+  <rect x="150" y="400" width="44" height="34" rx="10" fill="#FFFFFF"/>
+  <rect x="318" y="400" width="44" height="34" rx="10" fill="#FFFFFF"/>
+  <rect x="116" y="74" width="280" height="338" rx="32" fill="#FFFFFF"/>
+  <path d="M116 243 H396" stroke="#2F5FD0" stroke-width="14"/>
+  <path d="M164 116 L256 180 L348 116" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#2F5FD0" stroke-width="26"/>
+  <path d="M164 285 L256 349 L348 285" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#2F5FD0" stroke-width="26"/>
+</svg>

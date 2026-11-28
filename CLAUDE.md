@@ -306,3 +306,15 @@ system tray.
   user talks in Croatian.
 - No `unsafe`. Message content is untrusted input.
 - No `LICENSE` file until the licensing model is decided.
+  `packaging/windows/license.txt` is a placeholder for the installer's
+  licence page and grants nothing; the owner writes the real one.
+- The app's mark is the owner's design: the SVGs in
+  `crates/imapbro-app/assets/icon/` (a detailed and a small drawing, each for
+  light and dark). `brand::mark` draws them in the window; `imapbro.ico` is
+  drawn from the same shapes by `dev/icon.py` and built into both programs
+  by their `build.rs` (winresource), with the publisher's name. The help
+  link is `brand::HELP_URL`.
+- Releases will be packaged and signed as the owner's other app is: Inno
+  Setup, per user, and Azure Artifact Signing through signtool, run from the
+  owner's machine and not from CI. Nothing of that is in the repository yet;
+  do not build an installer or sign anything unless asked.

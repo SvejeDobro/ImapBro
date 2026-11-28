@@ -41,6 +41,7 @@
   "Folders that will not be archived: {count}.": "Mapa koje se neće arhivirati: {count}.",
   "From": "Od",
   "Headers": "Zaglavlja",
+  "Help": "Pomoć",
   "Images from the internet were not loaded ({count}), to protect your privacy.": "Slike s interneta nisu učitane ({count}), radi zaštite privatnosti.",
   "Images from the internet were requested for this message.": "Slike s interneta su zatražene za ovu poruku.",
   "Images loaded: {count} of {wanted}.": "Preuzeto slika: {count} od {wanted}.",

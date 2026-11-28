@@ -10,7 +10,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
+    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::i18n::t;
@@ -140,21 +140,7 @@ impl Render for Welcome {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(36.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(9.))
-                            .bg(cx.theme().primary)
-                            .child(
-                                Icon::new(IconName::Mail)
-                                    .size(px(20.))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    )
+                    .child(crate::brand::mark(40., cx.theme().mode.is_dark()))
                     .child(
                         div()
                             .text_size(px(22.))
@@ -194,8 +180,15 @@ impl Render for Welcome {
             div()
                 .flex()
                 .items_center()
-                .justify_end()
                 .gap_2()
+                .child(
+                    Button::new("welcome-help")
+                        .ghost()
+                        .icon(Icon::new(IconName::CircleQuestionMark))
+                        .label(t!("Help"))
+                        .on_click(|_, _, cx| crate::brand::open_help(cx)),
+                )
+                .child(div().flex_1())
                 .child(
                     Button::new("welcome-open")
                         .outline()

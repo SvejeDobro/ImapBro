@@ -5,6 +5,7 @@
 mod account_view;
 mod archive_view;
 mod avatar;
+mod brand;
 mod discover;
 mod folders;
 mod i18n;
@@ -3216,7 +3217,16 @@ impl Render for MainView {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child(self.title.clone()))
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(brand::mark(16., cx.theme().mode.is_dark()))
+                        .child(self.title.clone()),
+                ),
+            )
             .child(
                 div()
                     .flex()
@@ -3236,24 +3246,10 @@ impl Render for MainView {
                     )
                     // The actions stand apart from the search: they are about
                     // the archive, not about what is being looked for.
-                    // Pushed to the right with the buttons; empty until
-                    // the archive has been synced once.
                     .child(
                         div()
                             .flex_none()
                             .ml_auto()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .children(self.last_sync.map(|at| {
-                                t!(
-                                    "Last sync: {time}",
-                                    time = list_time(Some(at), Local::now())
-                                )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -3298,6 +3294,13 @@ impl Render for MainView {
                                     })),
                             )
                             .child(
+                                Button::new("help")
+                                    .ghost()
+                                    .icon(Icon::new(assets::IconName::CircleQuestionMark))
+                                    .tooltip(t!("Help"))
+                                    .on_click(|_, _, cx| brand::open_help(cx)),
+                            )
+                            .child(
                                 Button::new("archive")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::HardDrive))
@@ -3320,10 +3323,29 @@ impl Render for MainView {
                                 .child(
                                     div()
                                         .size_full()
-                                        .p_1()
+                                        .flex()
+                                        .flex_col()
                                         .text_sm()
                                         .bg(cx.theme().secondary.opacity(0.45))
-                                        .child(folders),
+                                        .child(div().flex_1().min_h_0().p_1().child(folders))
+                                        // When the archive was last brought
+                                        // up to date, under the folders it
+                                        // is about.
+                                        .children(self.last_sync.map(|at| {
+                                            div()
+                                                .flex_none()
+                                                .px_3()
+                                                .py_2()
+                                                .border_t_1()
+                                                .border_color(cx.theme().border.opacity(0.5))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t!(
+                                                    "Last sync: {time}",
+                                                    time = list_time(Some(at), Local::now())
+                                                ))
+                                        })),
                                 ),
                         )
                         .child(
