@@ -122,6 +122,12 @@ const MIGRATIONS: &[&str] = &[
     -- SHA-256 of a server certificate the user chose to trust for the account.
     ALTER TABLE accounts ADD COLUMN certificate_pin BLOB;
 ",
+    "
+    -- Whether the user has said yes or no to archiving the folder. A folder
+    -- that shows up on the server is not archived until someone decides.
+    ALTER TABLE folders ADD COLUMN decided INTEGER NOT NULL DEFAULT 0;
+    UPDATE folders SET decided = selected;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -264,7 +270,8 @@ pub enum Event {
         delimiter: Option<String>,
         special_use: Option<String>,
     },
-    /// The user chose whether the folder is archived.
+    /// The user chose whether the folder is archived. Until this happens for
+    /// a folder, it is neither archived nor considered decided.
     FolderSelected { id: i64, selected: bool },
     /// The folder's UIDVALIDITY was learned or has changed. UIDs seen under
     /// any other UIDVALIDITY no longer exist on the server.
@@ -393,7 +400,11 @@ pub struct Folder {
     pub path: String,
     pub delimiter: Option<String>,
     pub special_use: Option<String>,
+    /// Whether the folder is archived.
     pub selected: bool,
+    /// Whether the user has decided about archiving the folder. A folder
+    /// found on the server stays unarchived and undecided until they do.
+    pub decided: bool,
     pub uidvalidity: Option<u32>,
     /// Highest UID archived under the current UIDVALIDITY.
     pub last_uid: u32,
@@ -943,7 +954,8 @@ impl Archive {
 
     pub fn folders(&self, account_id: i64) -> Result<Vec<Folder>> {
         let mut statement = self.db.prepare(
-            "SELECT id, account_id, path, delimiter, special_use, selected, uidvalidity, last_uid
+            "SELECT id, account_id, path, delimiter, special_use, selected, uidvalidity, last_uid,
+                    decided
              FROM folders WHERE account_id = ?1 ORDER BY path",
         )?;
         let rows = statement.query_map([account_id], |row| {
@@ -956,6 +968,7 @@ impl Archive {
                 selected: row.get(5)?,
                 uidvalidity: row.get(6)?,
                 last_uid: row.get(7)?,
+                decided: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1161,7 +1174,7 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
         }
         Event::FolderSelected { id, selected } => {
             db.execute(
-                "UPDATE folders SET selected = ?2 WHERE id = ?1",
+                "UPDATE folders SET selected = ?2, decided = 1 WHERE id = ?1",
                 params![id, selected],
             )?;
         }
@@ -1470,6 +1483,32 @@ mod tests {
                 .messages,
             1
         );
+    }
+
+    #[test]
+    fn a_folder_is_undecided_until_the_user_says_yes_or_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let new = archive.see_folder(1, "Novo", Some("/"), None).unwrap();
+        let state = |archive: &Archive, id: i64| {
+            let folders = archive.folders(1).unwrap();
+            let folder = folders.iter().find(|folder| folder.id == id).unwrap();
+            (folder.selected, folder.decided)
+        };
+        assert_eq!(state(&archive, inbox), (true, true));
+        assert_eq!(state(&archive, new), (false, false));
+
+        // Saying no is a decision too.
+        archive.select_folder(new, false).unwrap();
+        assert_eq!(state(&archive, new), (false, true));
+        // Seeing the folder again on the server does not reopen the question.
+        archive.see_folder(1, "Novo", Some("."), None).unwrap();
+        assert_eq!(state(&archive, new), (false, true));
+        drop(archive);
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(state(&rebuilt, new), (false, true));
+        assert_eq!(state(&rebuilt, inbox), (true, true));
     }
 
     #[test]

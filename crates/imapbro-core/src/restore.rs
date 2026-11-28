@@ -514,6 +514,7 @@ mod tests {
             delimiter: Some(delimiter.to_owned()),
             special_use: special_use.map(str::to_owned),
             selected: true,
+            decided: true,
             uidvalidity: Some(1),
             last_uid: 0,
         }

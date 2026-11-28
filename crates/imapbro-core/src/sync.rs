@@ -105,6 +105,9 @@ pub struct Summary {
     /// Accounts and folders that could not be synced.
     pub failures: u64,
     pub indexed: u64,
+    /// Folders on the server that nobody has decided about yet. They are not
+    /// archived until the user approves them.
+    pub undecided_folders: u64,
 }
 
 /// Syncs every account of the archive (or only one), then indexes what was
@@ -194,6 +197,13 @@ pub async fn sync_archive(
 
     let indexed = archive.index_pending(&mut |progress| update(Update::Indexing(progress)))?;
     summary.indexed = indexed.indexed;
+    for account in archive.accounts()? {
+        if only.is_none_or(|id| id == account.id) {
+            let folders = archive.folders(account.id)?;
+            summary.undecided_folders +=
+                folders.iter().filter(|folder| !folder.decided).count() as u64;
+        }
+    }
     Ok(summary)
 }
 

@@ -394,8 +394,11 @@ fn info(dir: &Path) -> Result<ExitCode> {
             account.id, account.name, account.username, account.host, account.port
         );
         for folder in archive.folders(account.id)? {
-            let mark = if folder.selected { "x" } else { " " };
-            println!("  [{mark}] {}", imap::display_name(&folder.path));
+            println!(
+                "  [{}] {}",
+                folder_mark(folder.selected, folder.decided),
+                imap::display_name(&folder.path)
+            );
         }
     }
     Ok(exit_code(clean))
@@ -515,10 +518,10 @@ async fn folders(dir: &Path, account_id: i64, certificates: CertificateCheck) ->
             continue;
         }
         let count = connection.message_count(&folder.name).await?;
-        let selected = known
+        let mark = known
             .iter()
-            .any(|known| known.path == folder.name && known.selected);
-        let mark = if selected { "x" } else { " " };
+            .find(|known| known.path == folder.name)
+            .map_or("?", |known| folder_mark(known.selected, known.decided));
         let role = folder
             .special_use
             .map(|role| format!("  ({role})"))
@@ -527,6 +530,15 @@ async fn folders(dir: &Path, account_id: i64, certificates: CertificateCheck) ->
     }
     let _ = connection.logout().await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `x` archived, blank not archived, `?` nobody has decided yet.
+fn folder_mark(selected: bool, decided: bool) -> &'static str {
+    match (selected, decided) {
+        (true, _) => "x",
+        (false, true) => " ",
+        (false, false) => "?",
+    }
 }
 
 fn select(
@@ -564,7 +576,7 @@ fn select(
         }
     }
     for (folder, display) in chosen {
-        if folder.selected != selected {
+        if folder.selected != selected || !folder.decided {
             archive.select_folder(folder.id, selected)?;
         }
         let mark = if selected { "x" } else { " " };
@@ -633,6 +645,13 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
     .await?;
     if summary.indexed > 0 {
         println!("Indexed {} messages for search.", summary.indexed);
+    }
+    if summary.undecided_folders > 0 {
+        println!(
+            "{} folders on the server are not archived because nobody has decided about them \
+             (marked [?] by `imapbro info`); use `imapbro select`, with --remove to decline.",
+            summary.undecided_folders
+        );
     }
     Ok(exit_code(clean && summary.failures == 0))
 }

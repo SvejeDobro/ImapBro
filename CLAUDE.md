@@ -86,6 +86,11 @@ never point it at an archive of real mail.
   sides.
 - `message_meta` and `message_text` are filled by `Archive::index_pending`,
   never by `archive::apply`. They do not survive a rebuild and do not need to.
+- A folder found on the server is never archived on its own. It stays
+  undecided (`Folder::decided`) until the user approves or declines it in the
+  app (or with `imapbro select`); both answers are `Event::FolderSelected`.
+  This is the user's explicit decision: no "archive new folders automatically"
+  switch.
 - Sync lists every UID with flags and size (`UID FETCH 1:* (UID FLAGS
   RFC822.SIZE)`) and diffs that against the archive: unknown UIDs are fetched,
   changed flags updated, missing UIDs marked gone. `last_uid` is informational.

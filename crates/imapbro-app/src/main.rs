@@ -10,13 +10,14 @@ use std::rc::Rc;
 
 use chrono::{Local, TimeZone};
 use futures::StreamExt as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, TitleBar, h_resizable, resizable_panel, v_resizable,
+    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, h_resizable, resizable_panel,
+    v_resizable,
 };
 use gpui_kit::*;
 use imapbro_core::archive::ArchiveError;
@@ -28,6 +29,8 @@ use crate::jobs::JobUpdate;
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
+/// Most folders awaiting approval listed one by one.
+const PENDING_SHOWN: usize = 6;
 /// Most characters of a message's text shown in the preview.
 const PREVIEW_CHARS: usize = 100_000;
 
@@ -199,6 +202,30 @@ impl Place {
     }
 }
 
+/// A folder found on the server that the user has not decided about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFolder {
+    id: i64,
+    /// Account and folder name.
+    label: SharedString,
+}
+
+fn pending_folders(archive: &Archive) -> Vec<PendingFolder> {
+    let mut pending = Vec::new();
+    for account in archive.accounts().unwrap_or_default() {
+        for folder in archive.folders(account.id).unwrap_or_default() {
+            if !folder.decided {
+                pending.push(PendingFolder {
+                    id: folder.id,
+                    label: format!("{} / {}", account.name, imap::display_name(&folder.path))
+                        .into(),
+                });
+            }
+        }
+    }
+    pending
+}
+
 /// What the window shows when it opens, from the command line.
 #[derive(Debug, Default, Clone)]
 struct Start {
@@ -220,6 +247,8 @@ struct MainView {
     preview: Option<Preview>,
     /// Shown instead of the result count when the query cannot be read.
     problem: Option<SharedString>,
+    /// Folders on the server waiting for the user's yes or no.
+    pending: Vec<PendingFolder>,
     /// Whether a job is changing the archive right now.
     working: bool,
     /// What the running job is doing, or how the last one ended.
@@ -240,6 +269,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Self {
         let items = tree_items(&archive);
+        let pending = pending_folders(&archive);
         let archive: SharedArchive = Rc::new(RefCell::new(archive));
         let tree = cx.new(|cx| TreeState::new(cx).items(items));
         let table = cx.new(|cx| {
@@ -276,6 +306,7 @@ impl MainView {
             place: Place::default(),
             preview: None,
             problem: None,
+            pending,
             working: false,
             job_status: None,
             job_problems: Vec::new(),
@@ -313,6 +344,129 @@ impl MainView {
         cx.notify();
     }
 
+    /// Re-reads accounts and folders after the archive has changed.
+    fn reload_folders(&mut self, cx: &mut Context<Self>) {
+        let (items, pending) = {
+            let archive = self.archive.borrow();
+            (tree_items(&archive), pending_folders(&archive))
+        };
+        self.pending = pending;
+        self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
+    }
+
+    /// Records the user's answer for folders that were waiting for one.
+    fn decide(&mut self, folders: Vec<i64>, archive_them: bool, cx: &mut Context<Self>) {
+        if self.working || folders.is_empty() {
+            return;
+        }
+        let count = folders.len();
+        let written = Archive::open(&self.dir).and_then(|mut writer| {
+            folders
+                .into_iter()
+                .try_for_each(|folder| writer.select_folder(folder, archive_them))
+        });
+        self.job_problems.clear();
+        self.job_status = Some(match written {
+            Ok(()) if archive_them => {
+                format!("Odobreno mapa: {count}. Arhivirat će se pri sljedećoj sinkronizaciji.")
+                    .into()
+            }
+            Ok(()) => format!("Mapa koje se neće arhivirati: {count}.").into(),
+            Err(ArchiveError::Locked) => {
+                "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".into()
+            }
+            Err(error) => format!("Odluku nije moguće spremiti: {}", error_chain(&error)).into(),
+        });
+        self.reload_folders(cx);
+        cx.notify();
+    }
+
+    /// The bar that asks about folders nobody has decided on yet.
+    fn render_pending(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let all: Vec<i64> = self.pending.iter().map(|folder| folder.id).collect();
+        let decline_all = all.clone();
+        let mut bar = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(format!(
+                        "Mape koje čekaju odobrenje: {}. Dok ih ne odobrite, ne arhiviraju se.",
+                        self.pending.len()
+                    )))
+                    .child(
+                        Button::new("approve-all")
+                            .small()
+                            .primary()
+                            .label("Arhiviraj sve")
+                            .disabled(self.working)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide(all.clone(), true, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("decline-all")
+                            .small()
+                            .label("Nijednu")
+                            .disabled(self.working)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide(decline_all.clone(), false, cx)
+                            })),
+                    ),
+            );
+        for folder in self.pending.iter().take(PENDING_SHOWN) {
+            let id = folder.id;
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_4()
+                    .child(div().flex_1().child(folder.label.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!("approve-{id}")))
+                            .small()
+                            .label("Arhiviraj")
+                            .disabled(self.working)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.decide(vec![id], true, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("decline-{id}")))
+                            .small()
+                            .ghost()
+                            .label("Ne arhiviraj")
+                            .disabled(self.working)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.decide(vec![id], false, cx)),
+                            ),
+                    ),
+            );
+        }
+        if self.pending.len() > PENDING_SHOWN {
+            bar = bar.child(
+                div()
+                    .pl_4()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("… i još {}", self.pending.len() - PENDING_SHOWN)),
+            );
+        }
+        Some(bar)
+    }
+
     fn job_update(&mut self, update: JobUpdate, cx: &mut Context<Self>) {
         match update {
             JobUpdate::Status(status) => self.job_status = Some(status.into()),
@@ -321,8 +475,7 @@ impl MainView {
                 self.working = false;
                 self.job_status = Some(summary.into());
                 // Show what the job brought in.
-                let items = tree_items(&self.archive.borrow());
-                self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
+                self.reload_folders(cx);
                 self.refresh_list(cx);
             }
         }
@@ -569,6 +722,7 @@ impl Render for MainView {
                             .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
                     ),
             )
+            .children(self.render_pending(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("main")
