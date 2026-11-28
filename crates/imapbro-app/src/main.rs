@@ -3011,7 +3011,8 @@ impl Render for MainView {
             // empty so that icons line up.
             let arrow = match row.and_then(|row| row.account) {
                 Some((account, open)) => {
-                    name = name.font_weight(FontWeight::SEMIBOLD);
+                    // Heavier than the folders under it, so a size smaller.
+                    name = name.font_weight(FontWeight::SEMIBOLD).text_xs();
                     let toggler = view.clone();
                     div()
                         .id(SharedString::from(format!("toggle-{account}")))
