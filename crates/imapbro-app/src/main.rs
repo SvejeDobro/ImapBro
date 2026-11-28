@@ -5,6 +5,7 @@
 mod folders;
 mod images;
 mod jobs;
+mod page;
 mod restore_view;
 mod settings;
 
@@ -259,6 +260,11 @@ struct Preview {
     remote_allowed: bool,
     /// The internet images fetched since, by the address the message gives.
     remote: Arc<HashMap<String, Arc<Image>>>,
+    /// The message's own images as it carried them, for the web view:
+    /// address (`cid:…`), content type, bytes.
+    inline: Vec<(String, String, Vec<u8>)>,
+    /// The fetched internet images as they arrived, for the web view.
+    remote_raw: Vec<(String, &'static str, Vec<u8>)>,
     view: BodyView,
     /// The header block as it was written.
     headers: SharedString,
@@ -311,6 +317,20 @@ fn base64(data: &[u8]) -> String {
 /// An image source that shows nothing, for images that are not to be loaded.
 fn no_image() -> ImageSource {
     ImageSource::Image(Arc::new(Image::empty()))
+}
+
+/// The content type to serve a fetched picture as.
+fn mime_of(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::Webp => "image/webp",
+        ImageFormat::Bmp => "image/bmp",
+        ImageFormat::Svg => "image/svg+xml",
+        ImageFormat::Tiff => "image/tiff",
+        _ => "application/octet-stream",
+    }
 }
 
 fn image_format(content_type: &str) -> Option<ImageFormat> {
@@ -576,6 +596,13 @@ struct MainView {
     list: Entity<ListState<Messages>>,
     /// The message the user is being asked about deleting, with its subject.
     confirm_delete: Option<(ContentHash, SharedString)>,
+    /// The web view that shows a message as its sender laid it out; `None`
+    /// where the system has none, and the message is then drawn the simple
+    /// way.
+    page: Option<page::MessagePage>,
+    /// The web view has stepped aside for a menu drawn over it.
+    page_covered: bool,
+    _links: Task<()>,
     search: Entity<InputState>,
     place: Place,
     preview: Option<Preview>,
@@ -637,6 +664,24 @@ impl MainView {
             }),
         ];
 
+        // Links clicked in the web view arrive here and open in the
+        // system browser; the web view itself goes nowhere.
+        let (link_sender, mut clicked) = futures::channel::mpsc::unbounded::<String>();
+        let page = page::MessagePage::new(settings::web_data_dir(), link_sender, window, cx)
+            .inspect_err(|error| eprintln!("{error}; messages are drawn the simple way"))
+            .ok();
+        let links = cx.spawn(async move |_, cx| {
+            while let Some(url) = clicked.next().await {
+                let lower = url.to_ascii_lowercase();
+                let known = ["http://", "https://", "mailto:"]
+                    .iter()
+                    .any(|scheme| lower.starts_with(scheme));
+                if known && std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                    cx.update(|cx| cx.open_url(&url));
+                }
+            }
+        });
+
         let mut view = Self {
             archive,
             dir,
@@ -646,6 +691,9 @@ impl MainView {
             expanded,
             list,
             confirm_delete: None,
+            page,
+            page_covered: false,
+            _links: links,
             search,
             place: Place::default(),
             preview: None,
@@ -1106,6 +1154,17 @@ impl MainView {
                 if text.len() < parsed.text.len() {
                     text.push_str("\n\n[…]");
                 }
+                let inline = original
+                    .inline_images
+                    .iter()
+                    .map(|image| {
+                        (
+                            format!("cid:{}", image.content_id),
+                            image.content_type.clone(),
+                            image.data.clone(),
+                        )
+                    })
+                    .collect();
                 let images: HashMap<String, Arc<Image>> = original
                     .inline_images
                     .into_iter()
@@ -1161,6 +1220,8 @@ impl MainView {
                     },
                     remote_allowed: false,
                     remote: Arc::default(),
+                    inline,
+                    remote_raw: Vec::new(),
                     headers: message::headers(&raw).into(),
                     source: None,
                     archived,
@@ -1184,6 +1245,8 @@ impl MainView {
                 remote_images: 0,
                 remote_allowed: false,
                 remote: Arc::default(),
+                inline: Vec::new(),
+                remote_raw: Vec::new(),
                 view: BodyView::Text,
                 headers: SharedString::default(),
                 source: None,
@@ -1191,7 +1254,53 @@ impl MainView {
                 places: Vec::new(),
             }),
         };
+        self.page_covered = false;
+        self.load_page(cx);
         cx.notify();
+    }
+
+    /// Hands the shown message to the web view, if there is one.
+    fn load_page(&mut self, cx: &mut Context<Self>) {
+        let (Some(page), Some(preview)) = (&self.page, &self.preview) else {
+            return;
+        };
+        let Some(html) = &preview.html else {
+            return;
+        };
+        let cleaned = message::styled_html(html, preview.remote_allowed);
+        let inline = preview
+            .inline
+            .iter()
+            .map(|(address, kind, data)| (address, kind.as_str(), data));
+        let remote = preview
+            .remote_raw
+            .iter()
+            .map(|(address, kind, data)| (address, *kind, data));
+        let pictures = inline
+            .chain(remote)
+            .map(|(address, kind, data)| page::Picture {
+                address: address.clone(),
+                content_type: kind.to_owned(),
+                data: data.clone(),
+            })
+            .collect();
+        page.show(&cleaned, pictures, cx);
+    }
+
+    /// Whether the web view is what shows the message right now. It is a
+    /// native view and covers whatever the app draws over it, so it steps
+    /// aside for menus and questions; the message is then drawn the simple
+    /// way underneath.
+    fn shows_page(&self) -> bool {
+        self.page.is_some()
+            && self.restore.is_none()
+            && self.confirm_delete.is_none()
+            && !self.page_covered
+            && self.preview.as_ref().is_some_and(|preview| {
+                preview.view == BodyView::Original
+                    && preview.html.is_some()
+                    && preview.hash.is_some()
+            })
     }
 
     /// Asks before deleting the message in a row of the list.
@@ -1324,6 +1433,10 @@ impl MainView {
                     .as_mut()
                     .filter(|preview| preview.hash == Some(hash))
                 {
+                    preview.remote_raw = fetched
+                        .iter()
+                        .map(|image| (image.url.clone(), mime_of(image.format), image.data.clone()))
+                        .collect();
                     preview.remote = Arc::new(
                         fetched
                             .into_iter()
@@ -1334,6 +1447,7 @@ impl MainView {
                             .collect(),
                     );
                     this.job_status = Some(format!("Preuzeto slika: {count} od {wanted}.").into());
+                    this.load_page(cx);
                 }
                 cx.notify();
             })
@@ -1773,6 +1887,19 @@ impl MainView {
             }
         }
 
+        if self.shows_page()
+            && let Some(page) = &self.page
+        {
+            // The web view scrolls by itself and fills what is left.
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(page.view.clone()))
+                .into_any_element();
+        }
+
         let plain = |text: &SharedString| div().child(text.clone()).into_any_element();
         let body = match (preview.view, &preview.html, preview.hash) {
             (BodyView::Original, Some(html), Some(hash)) => {
@@ -1941,6 +2068,10 @@ fn tree_items(
 
 impl Render for MainView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let web = self.shows_page();
+        if let Some(page) = &self.page {
+            page.set_visible(web, cx);
+        }
         let view = cx.entity().downgrade();
         let rows = self.tree_rows.clone();
         let folders = tree(&self.tree, move |ix, entry, selected, _, cx| {
@@ -2019,33 +2150,41 @@ impl Render for MainView {
         // The list, with what a right click on a message offers.
         let asker = cx.entity().downgrade();
         let list = self.list.clone();
-        let messages =
-            div()
-                .size_full()
-                .child(List::new(&self.list))
-                .context_menu(move |menu, _, cx| {
-                    let clicked = {
-                        let messages = list.read(cx).delegate();
-                        messages
-                            .right_clicked
-                            .and_then(|row| messages.rows.get(row))
-                            .map(|hit| (hit.hash, hit.subject.clone().unwrap_or_default()))
-                    };
-                    let Some((hash, subject)) = clicked else {
-                        return menu;
-                    };
-                    let asker = asker.clone();
-                    menu.item(
-                        PopupMenuItem::new("Izbriši iz arhive…")
-                            .icon(Icon::new(assets::IconName::Trash))
-                            .on_click(move |_, _, cx| {
-                                let subject = SharedString::from(subject.clone());
-                                asker
-                                    .update(cx, |this, cx| this.ask_delete(hash, subject, cx))
-                                    .ok();
-                            }),
-                    )
-                });
+        let messages = div()
+            .size_full()
+            .child(List::new(&self.list))
+            // The menu may reach over the message; the web view would
+            // cover it.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.page_covered = true;
+                    cx.notify();
+                }),
+            )
+            .context_menu(move |menu, _, cx| {
+                let clicked = {
+                    let messages = list.read(cx).delegate();
+                    messages
+                        .right_clicked
+                        .and_then(|row| messages.rows.get(row))
+                        .map(|hit| (hit.hash, hit.subject.clone().unwrap_or_default()))
+                };
+                let Some((hash, subject)) = clicked else {
+                    return menu;
+                };
+                let asker = asker.clone();
+                menu.item(
+                    PopupMenuItem::new("Izbriši iz arhive…")
+                        .icon(Icon::new(assets::IconName::Trash))
+                        .on_click(move |_, _, cx| {
+                            let subject = SharedString::from(subject.clone());
+                            asker
+                                .update(cx, |this, cx| this.ask_delete(hash, subject, cx))
+                                .ok();
+                        }),
+                )
+            });
 
         let (shown, total) = {
             let messages = self.list.read(cx).delegate();
@@ -2125,7 +2264,19 @@ impl Render for MainView {
                                 .size_range(px(240.)..px(900.))
                                 .child(messages),
                         )
-                        .child(resizable_panel().child(self.render_preview(cx)))
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                        if this.page_covered {
+                                            this.page_covered = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.render_preview(cx)),
+                            ),
+                        )
                         .into_any_element(),
                 }),
             )

@@ -179,6 +179,54 @@ pub fn safe_html(html: &str, allow_remote_images: bool) -> String {
         .to_string()
 }
 
+/// Cleans a message's HTML for showing it in a web view as its sender laid it
+/// out. Unlike [`safe_html`] this keeps the styling (style attributes, style
+/// sheets, table colours and sizes), because the layout of mail is made of
+/// it. What can run or submit something is still removed: scripts, event
+/// handlers, forms, frames and embedded objects.
+///
+/// Styling can name things to load (`background: url(...)`), so this is only
+/// safe in a view that loads nothing by itself: the caller must show it with
+/// scripting off and under a Content-Security-Policy. Images in `img` tags
+/// are filtered here as in [`safe_html`].
+pub fn styled_html(html: &str, allow_remote_images: bool) -> String {
+    const STYLING: [&str; 16] = [
+        "style",
+        "class",
+        "id",
+        "bgcolor",
+        "background",
+        "color",
+        "align",
+        "valign",
+        "width",
+        "height",
+        "border",
+        "cellpadding",
+        "cellspacing",
+        "nowrap",
+        "dir",
+        "lang",
+    ];
+    ammonia::Builder::default()
+        .add_url_schemes(["cid"])
+        .add_tags(["font", "center", "style"])
+        .rm_clean_content_tags(["style"])
+        .add_generic_attributes(STYLING)
+        .add_tag_attributes("font", ["face", "size"])
+        .url_relative(ammonia::UrlRelative::Deny)
+        .attribute_filter(move |element, attribute, value| {
+            if element != "img" || attribute != "src" {
+                return Some(value.into());
+            }
+            let lower = value.trim_start().to_ascii_lowercase();
+            let remote = lower.starts_with("http://") || lower.starts_with("https://");
+            (lower.starts_with("cid:") || (remote && allow_remote_images)).then(|| value.into())
+        })
+        .clean(html)
+        .to_string()
+}
+
 /// Extracts one attachment; `index` counts as [`Parsed::attachments`] does.
 pub fn attachment(raw: &[u8], index: usize) -> Option<Attachment> {
     let message = MessageParser::new().parse(raw)?;
@@ -383,6 +431,44 @@ mod tests {
         // Remote images come back only when asked for.
         assert!(safe_html(html, true).contains("https://tracker.example/p.gif"));
         assert!(!safe_html(html, true).contains("file:"));
+    }
+
+    #[test]
+    fn html_for_the_web_view_keeps_its_looks_but_nothing_that_runs() {
+        let html = "<style>.box { background: #333; color: white }</style>\
+            <table width=\"600\" bgcolor=\"#f4f4f4\" cellpadding=\"0\" align=\"center\">\
+            <tr><td class=\"box\" style=\"padding: 20px\" onmouseover=\"steal()\">Naslov</td></tr>\
+            </table><script>alert(1)</script><img src=\"cid:logo@x\" width=\"120\">\
+            <img src=\"https://tracker.example/p.gif\"><form action=\"/x\"><input></form>\
+            <iframe src=\"https://example.com\"></iframe><a href=\"javascript:alert(1)\">x</a>\
+            <a href=\"https://example.com/\" style=\"color: #c00\">stranica</a>";
+        let shown = styled_html(html, false);
+
+        for kept in [
+            ".box { background: #333; color: white }",
+            "bgcolor=\"#f4f4f4\"",
+            "width=\"600\"",
+            "align=\"center\"",
+            "class=\"box\"",
+            "style=\"padding: 20px\"",
+            "cid:logo@x",
+            "https://example.com/",
+        ] {
+            assert!(shown.contains(kept), "{kept} is missing from {shown}");
+        }
+        for gone in [
+            "onmouseover",
+            "<script",
+            "alert",
+            "tracker.example",
+            "<form",
+            "<input",
+            "<iframe",
+            "javascript",
+        ] {
+            assert!(!shown.contains(gone), "{gone} survived in {shown}");
+        }
+        assert!(styled_html(html, true).contains("https://tracker.example/p.gif"));
     }
 
     #[test]

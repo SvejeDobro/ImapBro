@@ -54,6 +54,18 @@ fn settings_path() -> PathBuf {
     base.join("ImapBro").join("settings.json")
 }
 
+/// Where the web view that shows messages keeps its own files.
+pub fn web_data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os(SETTINGS_VARIABLE) {
+        return PathBuf::from(path).with_extension("webview");
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("ImapBro").join("webview")
+}
+
 impl Settings {
     pub fn load() -> Self {
         Self::load_from(&settings_path())

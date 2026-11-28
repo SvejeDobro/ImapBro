@@ -142,15 +142,25 @@ backslash escapes inside a heredoc do not survive.
 - `Archive::open_read_only` takes no lock and follows what a writer commits.
   The app browses through a read-only archive and takes the writer only while
   it syncs, restores or indexes, so the CLI can run next to an open window.
-- A message's HTML is drawn by gpui-kit's native `TextView::html`, not by a web
-  view: nothing in it can run, and nothing loads unless our image resolver
-  hands it over. The resolver serves the message's own `cid:` images from the
-  archive and nothing else, so opening a message never tells its sender
-  anything. Images on the internet are fetched by our own code
+- A message's HTML is shown in the system web view (`imapbro-app/src/page.rs`,
+  gpui-webview / WebView2), because only a browser engine lays mail out as
+  its sender meant it. The web view is locked down: scripting off, HTML
+  cleaned by `message::styled_html` (keeps styling, drops what runs or
+  submits), the page and its pictures served from memory through our own
+  protocol under a Content-Security-Policy that allows pictures from that
+  address and nothing else, navigation and downloads refused. So opening a
+  message still never tells its sender anything. Links are handed to the app
+  and open in the system browser.
+- Images on the internet are fetched by our own code
   (`imapbro-app/src/images.rs`) only after the user clicks "Preuzmi slike" for
-  that message, and are then handed to the resolver as bytes. GPUI has no HTTP
-  client of its own here, so an image URI given to it loads nothing. Links
-  open in the system browser on click.
+  that message, and are then served to the web view as bytes; the web view
+  never fetches anything itself.
+- The web view is a native child window: on Windows it covers anything GPUI
+  draws over it. `MainView::shows_page` hides it while a menu, the delete
+  question or the restore screen is up, and the message is then drawn by
+  gpui-kit's `TextView::html`, which is also the fallback where no web view
+  can be built. Posted clicks from `drive.ps1` do not reach the web view; use
+  `rclick` there.
 - Printing goes through the web browser: the app writes a page of the message
   to the temp folder and opens it. That page is the one place where a
   message's HTML reaches a browser, so it is cleaned with `message::safe_html`
