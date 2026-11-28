@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod jobs;
+mod restore_view;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use imapbro_core::search::{Hit, Query};
 use imapbro_core::{Archive, error_chain, imap};
 
 use crate::jobs::JobUpdate;
+use crate::restore_view::{RestoreEvent, RestoreView};
 
 /// Messages fetched from the archive per page of the list.
 const PAGE: u32 = 200;
@@ -247,6 +249,9 @@ struct MainView {
     preview: Option<Preview>,
     /// Shown instead of the result count when the query cannot be read.
     problem: Option<SharedString>,
+    /// The restore screen, while it is open in place of the list.
+    restore: Option<Entity<RestoreView>>,
+    _restore_subscription: Option<Subscription>,
     /// Folders on the server waiting for the user's yes or no.
     pending: Vec<PendingFolder>,
     /// Whether a job is changing the archive right now.
@@ -306,6 +311,8 @@ impl MainView {
             place: Place::default(),
             preview: None,
             problem: None,
+            restore: None,
+            _restore_subscription: None,
             pending,
             working: false,
             job_status: None,
@@ -341,6 +348,44 @@ impl MainView {
                 }
             }
         }));
+        cx.notify();
+    }
+
+    /// Opens the restore screen, starting from what is selected in the tree.
+    fn open_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working || self.restore.is_some() {
+            return;
+        }
+        let (accounts, folder) = {
+            let archive = self.archive.borrow();
+            let accounts = archive.accounts().unwrap_or_default();
+            let folder = self
+                .place
+                .account
+                .zip(self.place.folder)
+                .and_then(|(account, id)| {
+                    let folders = archive.folders(account).unwrap_or_default();
+                    let found = folders.into_iter().find(|folder| folder.id == id)?;
+                    let shown = imap::display_name(&found.path);
+                    Some((found.path, shown))
+                });
+            (accounts, folder)
+        };
+        let dir = self.dir.clone();
+        let account = self.place.account;
+        let view = cx.new(|cx| RestoreView::new(dir, accounts, account, folder, window, cx));
+        self._restore_subscription =
+            Some(cx.subscribe(&view, |this, _, event: &RestoreEvent, cx| {
+                match event {
+                    RestoreEvent::Closed => {
+                        this.restore = None;
+                        this._restore_subscription = None;
+                    }
+                    RestoreEvent::Restored => this.reload_folders(cx),
+                }
+                cx.notify();
+            }));
+        self.restore = Some(view);
         cx.notify();
     }
 
@@ -471,6 +516,8 @@ impl MainView {
         match update {
             JobUpdate::Status(status) => self.job_status = Some(status.into()),
             JobUpdate::Problem(problem) => self.job_problems.push(problem.into()),
+            // Only restore jobs make plans, and they report to their own screen.
+            JobUpdate::Plan(_) => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
                 self.job_status = Some(summary.into());
@@ -718,14 +765,23 @@ impl Render for MainView {
                     .child(
                         Button::new("sync")
                             .label("Sinkroniziraj")
-                            .disabled(self.working)
+                            .disabled(self.working || self.restore.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
+                    )
+                    .child(
+                        Button::new("restore")
+                            .label("Vrati poštu…")
+                            .disabled(self.working || self.restore.is_some())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_restore(window, cx)),
+                            ),
                     ),
             )
             .children(self.render_pending(cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("main")
+                div().flex_1().min_h_0().child(match &self.restore {
+                    Some(view) => view.clone().into_any_element(),
+                    None => h_resizable("main")
                         .child(
                             resizable_panel()
                                 .size(px(250.))
@@ -745,8 +801,9 @@ impl Render for MainView {
                                             .child(self.render_preview(cx)),
                                     ),
                             ),
-                        ),
-                ),
+                        )
+                        .into_any_element(),
+                }),
             )
             .children(self.render_job_bar(cx))
     }

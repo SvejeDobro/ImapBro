@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use imapbro_core::archive::{Account, ArchiveError};
 use imapbro_core::sync::{self, SyncOptions, Update};
-use imapbro_core::{Archive, credentials, error_chain, imap};
+use imapbro_core::{Archive, credentials, error_chain, imap, restore};
 
 /// What a running job tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub enum JobUpdate {
     Status(String),
     /// Something that went wrong without stopping the job.
     Problem(String),
+    /// The restore plan a restore job worked out.
+    Plan(Vec<PlanRow>),
     /// The job is over; the text sums it up.
     Finished(String),
 }
@@ -109,4 +111,168 @@ fn run_sync(dir: PathBuf, sender: &UnboundedSender<JobUpdate>) -> String {
         }
         Err(error) => format!("Sinkronizacija je prekinuta: {}", error_chain(&error)),
     }
+}
+
+/// One line of a restore plan, for showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRow {
+    pub source: String,
+    pub destination: String,
+    pub new_folder: bool,
+    pub to_restore: u64,
+    pub bytes: u64,
+    pub already_there: u64,
+}
+
+/// Plans a restore and, if `execute` is set, carries it out. The plan is sent
+/// as [`JobUpdate::Plan`] either way.
+pub fn spawn_restore(
+    dir: PathBuf,
+    request: restore::Request,
+    execute: bool,
+) -> UnboundedReceiver<JobUpdate> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let summary = run_restore(dir, request, execute, &sender);
+        let _ = sender.unbounded_send(JobUpdate::Finished(summary));
+    });
+    receiver
+}
+
+fn run_restore(
+    dir: PathBuf,
+    request: restore::Request,
+    execute: bool,
+    sender: &UnboundedSender<JobUpdate>,
+) -> String {
+    let send = |update| {
+        let _ = sender.unbounded_send(update);
+    };
+    // Planning only reads; the archive is locked just for the real thing.
+    let opened = if execute {
+        Archive::open(&dir)
+    } else {
+        Archive::open_read_only(&dir)
+    };
+    let mut archive = match opened {
+        Ok(archive) => archive,
+        Err(ArchiveError::Locked) => {
+            return "Arhivu trenutno koristi drugi ImapBro proces; pokušajte kasnije.".to_owned();
+        }
+        Err(error) => return format!("Arhivu nije moguće otvoriti: {}", error_chain(&error)),
+    };
+    let accounts = match archive.accounts() {
+        Ok(accounts) => accounts,
+        Err(error) => return format!("Arhivu nije moguće čitati: {}", error_chain(&error)),
+    };
+    let Some(destination) = accounts
+        .iter()
+        .find(|account| account.id == request.destination_account)
+    else {
+        return "Odredišni račun više ne postoji u arhivi.".to_owned();
+    };
+    let password = match credentials::load_password(
+        &destination.host,
+        destination.port,
+        &destination.username,
+    ) {
+        Ok(Some(password)) => password,
+        Ok(None) => return format!("{}: nema spremljene lozinke.", destination.name),
+        Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return format!("Vraćanje nije moguće pokrenuti: {error}"),
+    };
+
+    runtime.block_on(async {
+        send(JobUpdate::Status(format!(
+            "{}: spajanje…",
+            destination.name
+        )));
+        let server = imap::Server::for_account(destination);
+        let mut connection =
+            match imap::Connection::connect(&server, &destination.username, &password).await {
+                Ok(connection) => connection,
+                Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),
+            };
+        send(JobUpdate::Status(
+            "Uspoređujem arhivu s poslužiteljem…".to_owned(),
+        ));
+        let plan = match restore::plan(&archive, &mut connection, &request).await {
+            Ok(plan) => plan,
+            Err(error) => return format!("Plan nije moguće izraditi: {}", error_chain(&error)),
+        };
+        let rows: Vec<PlanRow> = plan
+            .folders
+            .iter()
+            .map(|folder| PlanRow {
+                source: imap::display_name(&folder.source.path),
+                destination: imap::display_name(&folder.destination),
+                new_folder: !folder.destination_exists,
+                to_restore: folder.messages.len() as u64,
+                bytes: folder.bytes(),
+                already_there: folder.already_there,
+            })
+            .collect();
+        let total: u64 = rows.iter().map(|row| row.to_restore).sum();
+        send(JobUpdate::Plan(rows));
+        if !execute {
+            let _ = connection.logout().await;
+            return format!("Plan je spreman: {total} poruka za vraćanje.");
+        }
+
+        let outcomes = restore::execute(
+            &mut archive,
+            &mut connection,
+            &plan,
+            &mut |folder, progress| {
+                send(JobUpdate::Status(format!(
+                    "{}: {} od {}",
+                    imap::display_name(&folder.destination),
+                    progress.restored,
+                    progress.to_restore
+                )));
+            },
+        )
+        .await;
+        let _ = connection.logout().await;
+
+        let (mut restored, mut refused, mut failed_folders) = (0, 0, 0);
+        for outcome in outcomes {
+            let name = imap::display_name(&plan.folders[outcome.folder].destination);
+            match outcome.result {
+                Ok(report) => {
+                    restored += report.restored;
+                    refused += report.failed.len();
+                    for failure in report.failed.iter().take(5) {
+                        send(JobUpdate::Problem(format!(
+                            "{name}: poslužitelj je odbio poruku: {}",
+                            failure.reason
+                        )));
+                    }
+                }
+                Err(error) => {
+                    failed_folders += 1;
+                    send(JobUpdate::Problem(format!(
+                        "{name}: {}",
+                        error_chain(&error)
+                    )));
+                }
+            }
+        }
+        let mut text = format!("Vraćeno poruka: {restored}");
+        if refused > 0 {
+            text.push_str(&format!(" · odbijeno: {refused}"));
+        }
+        if failed_folders > 0 {
+            text.push_str(&format!(
+                " · mapa s greškom: {failed_folders} (pokrenite ponovno za nastavak)"
+            ));
+        }
+        text
+    })
 }
