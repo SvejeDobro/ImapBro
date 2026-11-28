@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -720,6 +721,89 @@ impl Render for ArchiveView {
                 }),
             );
         }
+        // Syncing by the clock, for this archive.
+        let mut settings = crate::settings::Settings::load();
+        let chosen = settings.archive(&self.dir).clone();
+        let mut clock = div().flex().flex_wrap().items_center().gap_2();
+        for (minutes, label) in [
+            (None, t!("Off")),
+            (Some(15), t!("Every 15 minutes")),
+            (Some(30), t!("Every 30 minutes")),
+            (Some(60), t!("Every hour")),
+            (Some(180), t!("Every 3 hours")),
+        ] {
+            let button = Button::new(SharedString::from(format!(
+                "auto-sync-{}",
+                minutes.unwrap_or(0)
+            )))
+            .small()
+            .label(label);
+            let dir = self.dir.clone();
+            clock = clock.child(
+                if chosen.auto_sync_minutes == minutes {
+                    button.primary()
+                } else {
+                    button
+                }
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let mut settings = crate::settings::Settings::load();
+                    settings.archive(&dir).auto_sync_minutes = minutes;
+                    settings.save();
+                    cx.notify();
+                })),
+            );
+        }
+        let dir = self.dir.clone();
+        body = body
+            .child(section(t!("Automatic sync")))
+            .child(clock)
+            .child(
+                Checkbox::new("sync-on-start")
+                    .label(t!("Also sync when the app starts"))
+                    .checked(chosen.sync_on_start)
+                    .on_click(cx.listener(move |_, checked: &bool, _, cx| {
+                        let mut settings = crate::settings::Settings::load();
+                        settings.archive(&dir).sync_on_start = *checked;
+                        settings.save();
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_xs().text_color(muted).child(t!(
+                "The archive is synced by itself only while ImapBro is open. A sync that \
+                 starts by itself shows its progress in the bar at the bottom of the window."
+            )));
+
+        // Light or dark.
+        let mut looks = div().flex().items_center().gap_2();
+        for choice in crate::theme::Appearance::ALL {
+            let label = match choice {
+                crate::theme::Appearance::System => t!("As the system"),
+                crate::theme::Appearance::Light => t!("Light"),
+                crate::theme::Appearance::Dark => t!("Dark"),
+            };
+            let button = Button::new(SharedString::from(format!(
+                "appearance-{}",
+                choice.code().unwrap_or("system")
+            )))
+            .small()
+            .label(label);
+            looks = looks.child(
+                if crate::theme::appearance() == choice {
+                    button.primary()
+                } else {
+                    button
+                }
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    crate::theme::set(choice, Some(window), cx);
+                    let mut settings = crate::settings::Settings::load();
+                    settings.appearance = choice.code().map(str::to_owned);
+                    settings.save();
+                    cx.notify();
+                })),
+            );
+        }
+        body = body.child(section(t!("Appearance"))).child(looks);
+
         body = body.child(section(t!("Language"))).child(languages).child(
             div()
                 .text_xs()

@@ -1,39 +1,133 @@
-//! The app's own colours on top of gpui-kit's theme.
+//! The app's own colours on top of gpui-kit's theme, and the choice between
+//! its light and dark looks.
 //!
 //! Greys, borders and backgrounds are the theme's. What is ours is one accent
 //! colour, used for the main action, for what is selected and for what is
 //! unread, and a small palette that tells senders and accounts apart.
 
-use gpui_kit::component::Theme;
-use gpui_kit::{App, Hsla, rgb};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{App, Hsla, Window, rgb};
 
 /// The accent. Change it here and everything that uses it follows.
 pub const ACCENT: u32 = 0x2F5FD0;
 /// The accent under the pointer and while pressed.
 const ACCENT_HOVER: u32 = 0x2853B8;
 const ACCENT_ACTIVE: u32 = 0x2148A3;
+/// The accent on a dark background: lighter, so that an icon or a word in it
+/// can still be read, and still dark enough for white text on a button.
+const ACCENT_ON_DARK: u32 = 0x4F7BE6;
+const ACCENT_ON_DARK_HOVER: u32 = 0x628AEA;
+const ACCENT_ON_DARK_ACTIVE: u32 = 0x456FD6;
+
+/// Whether the app is drawn light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    /// As the system is.
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// What the choice is stored as in the settings; the system's is the
+    /// absence of a choice.
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Light => Some("light"),
+            Self::Dark => Some("dark"),
+        }
+    }
+
+    pub fn from_code(code: Option<&str>) -> Self {
+        match code {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
+
+/// The appearance the user chose.
+pub fn appearance() -> Appearance {
+    match CHOSEN.load(Ordering::Relaxed) {
+        1 => Appearance::Light,
+        2 => Appearance::Dark,
+        _ => Appearance::System,
+    }
+}
+
+/// Draws the app light, dark or as the system is, with our accent.
+pub fn set(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    let number = match appearance {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    };
+    CHOSEN.store(number, Ordering::Relaxed);
+    match appearance {
+        Appearance::System => Theme::sync_system_appearance(window, cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+    apply(cx);
+}
+
+/// The system went light or dark; follow it if that is the user's choice.
+pub fn system_changed(window: &mut Window, cx: &mut App) {
+    if appearance() == Appearance::System {
+        set(Appearance::System, Some(window), cx);
+    }
+}
 
 /// Puts the accent into the theme. Loading a theme or changing between light
-/// and dark replaces the theme's colours, so call this again after either.
-pub fn apply(cx: &mut App) {
+/// and dark replaces the theme's colours, so this runs again after either.
+fn apply(cx: &mut App) {
     Theme::update(cx, |theme| {
-        let accent: Hsla = rgb(ACCENT).into();
+        let (accent, hover, active) = if theme.mode.is_dark() {
+            (ACCENT_ON_DARK, ACCENT_ON_DARK_HOVER, ACCENT_ON_DARK_ACTIVE)
+        } else {
+            (ACCENT, ACCENT_HOVER, ACCENT_ACTIVE)
+        };
+        let accent: Hsla = rgb(accent).into();
+        let hover: Hsla = rgb(hover).into();
+        let active: Hsla = rgb(active).into();
         let white: Hsla = rgb(0xFFFFFF).into();
         theme.primary = accent;
-        theme.primary_hover = rgb(ACCENT_HOVER).into();
-        theme.primary_active = rgb(ACCENT_ACTIVE).into();
+        theme.primary_hover = hover;
+        theme.primary_active = active;
         theme.primary_foreground = white;
         theme.button_primary = accent;
-        theme.button_primary_hover = rgb(ACCENT_HOVER).into();
-        theme.button_primary_active = rgb(ACCENT_ACTIVE).into();
+        theme.button_primary_hover = hover;
+        theme.button_primary_active = active;
         theme.button_primary_foreground = white;
         theme.ring = accent;
         theme.link = accent;
         theme.progress_bar = accent;
         // What is selected is tinted, not filled: the text on it stays the
         // ordinary text colour, in light and dark alike.
-        theme.list_active = accent.opacity(0.12);
+        let tint = if theme.mode.is_dark() { 0.22 } else { 0.12 };
+        theme.list_active = accent.opacity(tint);
         theme.list_active_border = accent;
-        theme.sidebar_accent = accent.opacity(0.12);
+        theme.sidebar_accent = accent.opacity(tint);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Appearance;
+
+    #[test]
+    fn the_choice_of_appearance_survives_the_settings() {
+        for choice in Appearance::ALL {
+            assert_eq!(Appearance::from_code(choice.code()), choice);
+        }
+        assert_eq!(Appearance::from_code(Some("purple")), Appearance::System);
+    }
 }

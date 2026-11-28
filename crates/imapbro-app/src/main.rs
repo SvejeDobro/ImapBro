@@ -193,6 +193,24 @@ fn mark(
     }
 }
 
+/// Whether it is time for a sync by the clock. `since_attempt` is how long
+/// ago this window last started one, `since_logged` how long ago the last
+/// one in the archive's log ended. An attempt counts even if it failed, so
+/// that a server that is down is tried once per interval and not all the
+/// time; before the first attempt the log decides, so that opening the app
+/// does not sync an archive the command line synced a minute ago.
+fn sync_is_due(
+    since_attempt: Option<std::time::Duration>,
+    since_logged: Option<std::time::Duration>,
+    every: std::time::Duration,
+) -> bool {
+    match (since_attempt, since_logged) {
+        (Some(attempt), _) => attempt >= every,
+        (None, Some(logged)) => logged >= every,
+        (None, None) => true,
+    }
+}
+
 /// The message list: the rows of the current query, loaded a page at a time
 /// and shown under a header for each month.
 struct Messages {
@@ -886,6 +904,11 @@ struct MainView {
     sync_shown: bool,
     /// Stops the running sync when set.
     sync_cancel: Option<Arc<AtomicBool>>,
+    /// When the last sync of any account ended, for the toolbar.
+    last_sync: Option<i64>,
+    /// When a sync was last started in this window, by hand or by the clock.
+    last_sync_attempt: Option<std::time::Instant>,
+    _auto_sync: Task<()>,
     _job: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -976,11 +999,18 @@ impl MainView {
             sync_rows: Vec::new(),
             sync_shown: false,
             sync_cancel: None,
+            last_sync: None,
+            last_sync_attempt: None,
+            _auto_sync: Self::watch_the_clock(cx),
             _job: None,
             _subscriptions: subscriptions,
         };
+        view.last_sync = view.read_last_sync();
         if start.search.is_some() {
             view.refresh_list(cx);
+        }
+        if Settings::load().archive(&view.dir).sync_on_start {
+            view.start_sync(None, true, cx);
         }
         if let Some(row) = start.select {
             view.list.update(cx, |list, cx| {
@@ -992,11 +1022,62 @@ impl MainView {
         view
     }
 
-    /// Fetches new mail for every account, in the background.
-    fn start_sync(&mut self, cx: &mut Context<Self>) {
+    /// When the newest sync in the archive's log ended.
+    fn read_last_sync(&self) -> Option<i64> {
+        let newest = self.archive.borrow().sync_runs(1).unwrap_or_default();
+        newest.first().map(|run| run.finished_at)
+    }
+
+    /// Looks every half a minute whether it is time for a sync nobody has to
+    /// ask for.
+    fn watch_the_clock(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                let alive = this.update(cx, |this, cx| this.sync_if_due(cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Starts a sync if the user asked for one this often and the last one
+    /// is that long ago. Not while a screen is open over the window: the user
+    /// is in the middle of something that changes the archive too.
+    fn sync_if_due(&mut self, cx: &mut Context<Self>) {
+        let busy = self.working
+            || self.restore.is_some()
+            || self.account_form.is_some()
+            || self.archive_view.is_some()
+            || self.confirm_delete.is_some();
+        if busy {
+            return;
+        }
+        let Some(minutes) = Settings::load().archive(&self.dir).auto_sync_minutes else {
+            return;
+        };
+        let every = std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60);
+        // Counted from the last sync this window started, or failing that
+        // from the last one in the archive's log, whoever ran it.
+        let since_attempt = self.last_sync_attempt.map(|at| at.elapsed());
+        let since_logged = self.last_sync.map(|at| {
+            let ago = imapbro_core::archive::now().saturating_sub(at).max(0);
+            std::time::Duration::from_secs(ago as u64)
+        });
+        if sync_is_due(since_attempt, since_logged, every) {
+            self.start_sync(None, true, cx);
+        }
+    }
+
+    /// Fetches new mail for every account, or for one, in the background.
+    fn start_sync(&mut self, only: Option<i64>, automatic: bool, cx: &mut Context<Self>) {
         if self.working {
             return;
         }
+        self.last_sync_attempt = Some(std::time::Instant::now());
         self.working = true;
         self.job_status = Some(t!("Syncing…").into());
         self.job_problems.clear();
@@ -1006,6 +1087,7 @@ impl MainView {
             .accounts()
             .unwrap_or_default()
             .iter()
+            .filter(|account| only.is_none_or(|only| only == account.id))
             .map(|account| SyncRow {
                 account: account.id,
                 label: account_label(account).into(),
@@ -1016,8 +1098,9 @@ impl MainView {
                 new: 0,
             })
             .collect();
-        self.sync_shown = true;
-        let job = jobs::spawn_sync(self.dir.clone());
+        // A sync nobody asked for does its work without opening a panel.
+        self.sync_shown = !automatic;
+        let job = jobs::spawn_sync(self.dir.clone(), only);
         self.sync_cancel = Some(job.cancel);
         let mut updates = job.updates;
         self._job = Some(cx.spawn(async move |this, cx| {
@@ -1489,6 +1572,7 @@ impl MainView {
             )
         };
         self.pending = pending;
+        self.last_sync = self.read_last_sync();
         self.tree_rows = Rc::new(rows);
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
     }
@@ -2887,6 +2971,22 @@ impl Render for MainView {
                 })
                 // One line per item: a long name is cut short, not wrapped.
                 .child(name);
+            if let Some((account, _)) = row.and_then(|row| row.account) {
+                let syncer = view.clone();
+                line = line.child(
+                    Button::new(SharedString::from(format!("sync-account-{account}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(assets::IconName::RefreshCw).text_color(muted))
+                        .tooltip(t!("Sync this account only"))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            syncer
+                                .update(cx, |this, cx| this.start_sync(Some(account), false, cx))
+                                .ok();
+                        }),
+                );
+            }
             // An empty folder says so by having no number.
             if let Some(messages) = row.and_then(|row| row.messages).filter(|count| *count > 0) {
                 line = line.child(
@@ -3051,10 +3151,24 @@ impl Render for MainView {
                     )
                     // The actions stand apart from the search: they are about
                     // the archive, not about what is being looked for.
+                    // Pushed to the right with the buttons; empty until
+                    // the archive has been synced once.
                     .child(
                         div()
                             .flex_none()
                             .ml_auto()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .children(self.last_sync.map(|at| {
+                                t!(
+                                    "Last sync: {time}",
+                                    time = list_time(Some(at), Local::now())
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -3064,7 +3178,9 @@ impl Render for MainView {
                                     .icon(Icon::new(assets::IconName::RefreshCw))
                                     .label(t!("Sync"))
                                     .disabled(self.working || self.restore.is_some())
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_sync(None, false, cx)
+                                    })),
                             )
                             .child(
                                 Button::new("restore")
@@ -3391,12 +3507,16 @@ fn main() {
             .filter(|font| !font.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_FONT.to_owned());
         Theme::global_mut(cx).font_family = font.into();
-        theme::apply(cx);
+        let appearance = theme::Appearance::from_code(settings.appearance.as_deref());
         let options = WindowOptions {
             window_bounds: Some(window_bounds(&settings, cx)),
             ..TitleBar::window_options()
         };
         let opened_window = open_window(options, cx, |window, cx| {
+            theme::set(appearance, Some(window), cx);
+            window
+                .observe_window_appearance(theme::system_changed)
+                .detach();
             window.on_window_should_close(cx, |window, _| {
                 remember_window(window);
                 true
@@ -3420,7 +3540,22 @@ mod tests {
 
     use chrono::{Local, TimeZone};
 
-    use super::{mark, months};
+    use super::{mark, months, sync_is_due};
+
+    #[test]
+    fn a_sync_by_the_clock_waits_a_whole_interval_after_the_last_one() {
+        let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+        let every = minutes(30);
+        // Never synced at all: now.
+        assert!(sync_is_due(None, None, every));
+        // Synced by someone a while ago, not yet by this window.
+        assert!(!sync_is_due(None, Some(minutes(5)), every));
+        assert!(sync_is_due(None, Some(minutes(31)), every));
+        // Once this window has tried, its own attempt is what counts, even
+        // if nothing got into the log because the attempt failed.
+        assert!(!sync_is_due(Some(minutes(29)), Some(minutes(300)), every));
+        assert!(sync_is_due(Some(minutes(30)), Some(minutes(1)), every));
+    }
 
     #[test]
     fn rows_are_grouped_by_month_in_the_order_they_come() {

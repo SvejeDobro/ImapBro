@@ -183,11 +183,22 @@ backslash escapes inside a heredoc do not survive.
   destructive asks first in an overlay drawn by the app itself, which a script
   can click, unlike a system dialog.
 - Colours come from gpui-kit's theme; ours are one accent
-  (`theme::ACCENT`, put into the theme by `theme::apply`, which must run
-  again after anything that reloads the theme) and the palette of
+  (`theme::ACCENT`, lighter on dark) and light or dark by the user's choice
+  or the system's. Change the look only through `theme::set`: it reloads the
+  theme and puts the accent back, which a bare `Theme::change` would lose.
+  The other literal colours are the palette of
   `avatar.rs`, which marks a sender or an account with initials on a colour
   that is always the same for the same address. Nothing else is a literal
   colour.
+- The message list has a section per month (`months`), so a row is known to
+  the list by section and row and to everything else by its place in
+  `Messages::rows`; `Messages::flat` and `path` go between the two. Several
+  rows can be marked (`Messages::marked`); the list component itself only
+  knows one selected row, which is the one whose message is shown.
+- The app syncs by itself only while it is open (`MainView::sync_if_due`,
+  per-archive `auto_sync_minutes` and `sync_on_start` in the settings), and
+  never while a screen is open over the window. Syncing with the app closed
+  is the command line's job (`imapbro sync` from a scheduled task).
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are

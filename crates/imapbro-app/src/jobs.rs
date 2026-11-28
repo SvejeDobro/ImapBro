@@ -68,18 +68,23 @@ pub struct SyncJob {
 }
 
 /// Starts a sync of every account of the archive.
-pub fn spawn_sync(dir: PathBuf) -> SyncJob {
+pub fn spawn_sync(dir: PathBuf, only: Option<i64>) -> SyncJob {
     let (sender, updates) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     std::thread::spawn(move || {
-        let summary = run_sync(dir, stop, &sender);
+        let summary = run_sync(dir, only, stop, &sender);
         let _ = sender.unbounded_send(JobUpdate::Finished(summary));
     });
     SyncJob { updates, cancel }
 }
 
-fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobUpdate>) -> String {
+fn run_sync(
+    dir: PathBuf,
+    only: Option<i64>,
+    cancel: Arc<AtomicBool>,
+    sender: &UnboundedSender<JobUpdate>,
+) -> String {
     let send = |update| {
         let _ = sender.unbounded_send(update);
     };
@@ -116,7 +121,7 @@ fn run_sync(dir: PathBuf, cancel: Arc<AtomicBool>, sender: &UnboundedSender<JobU
     let mut account_id = 0;
     let result = runtime.block_on(sync::sync_archive(
         &mut archive,
-        None,
+        only,
         &password,
         &options,
         &mut |update| match update {

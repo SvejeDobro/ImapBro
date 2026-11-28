@@ -29,6 +29,12 @@ pub struct ArchiveSettings {
     /// The accounts whose folders are shown in the tree.
     #[serde(default)]
     pub expanded_accounts: BTreeSet<i64>,
+    /// Sync by itself this often while the app is open; `None` is never.
+    #[serde(default)]
+    pub auto_sync_minutes: Option<u32>,
+    /// Sync as soon as the app has opened the archive.
+    #[serde(default)]
+    pub sync_on_start: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -49,6 +55,9 @@ pub struct Settings {
     /// the system.
     #[serde(default)]
     pub language: Option<String>,
+    /// `light` or `dark`; `None` follows the system.
+    #[serde(default)]
+    pub appearance: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
