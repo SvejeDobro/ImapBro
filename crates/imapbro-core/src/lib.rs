@@ -5,6 +5,7 @@
 //! thin front ends over it.
 
 pub mod archive;
+pub mod credentials;
 mod hash;
 pub mod imap;
 pub mod pack;

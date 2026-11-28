@@ -6,11 +6,17 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+futures-util = "0.3.34"
+keyring = "4.2.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "time", "rt", "io-util", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 zstd = "0.14.5"
 
 [dev-dependencies]

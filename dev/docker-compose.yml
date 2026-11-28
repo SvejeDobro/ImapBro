@@ -1,0 +1,17 @@
+# IMAP server for the tests marked `#[ignore]`:
+#
+#   docker compose -f dev/docker-compose.yml up -d
+#   cargo test --workspace -- --ignored
+#
+# Any user name logs in with the password below and gets an empty mailbox.
+# STARTTLS is on 31143 and TLS on 31993, both with a self-signed certificate.
+# Mail is not kept between container restarts.
+services:
+  dovecot:
+    image: dovecot/dovecot:2.4.5
+    container_name: imapbro-dovecot
+    environment:
+      USER_PASSWORD: "{PLAIN}tajna123"
+    ports:
+      - "127.0.0.1:31143:31143"
+      - "127.0.0.1:31993:31993"

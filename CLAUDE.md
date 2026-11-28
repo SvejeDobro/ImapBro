@@ -22,6 +22,17 @@ cargo fmt --all
 cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
 ```
 
+Tests that need an IMAP server or the system credential store are `#[ignore]`d:
+
+```
+docker compose -f dev/docker-compose.yml up -d
+cargo test --workspace -- --ignored
+```
+
+The test Dovecot accepts any user name with the password `tajna123`, so a test
+gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
+`--accept-invalid-certs` to drive the CLI against it.
+
 ## Design decisions
 
 - An archive is one directory the user picks: `archive.db` (SQLite), `packs/`,
@@ -53,6 +64,12 @@ cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
   default restore is the state at the last sync.
 - Restore deduplicates through a local restore log (hash → target folder →
   APPENDUID), with Message-ID + size only as a fallback.
+- A folder is identified by its name exactly as the server sends it (modified
+  UTF-7); that is what `folders.path` holds. Decode only for display
+  (`imap::display_name`).
+- Certificate checking is strict by default. Accepting an unverifiable
+  certificate is a per-connection choice (`CertificateCheck::AcceptAny`) that is
+  not stored yet; remembering it per account needs certificate pinning.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 

@@ -323,6 +323,8 @@ pub struct Account {
 pub struct Folder {
     pub id: i64,
     pub account_id: i64,
+    /// The folder name exactly as the server sends it (modified UTF-7); see
+    /// [`crate::imap::display_name`].
     pub path: String,
     pub delimiter: Option<String>,
     pub special_use: Option<String>,
