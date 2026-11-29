@@ -1939,6 +1939,101 @@ impl MainView {
         self.refresh_list(cx);
     }
 
+    /// Keeps what is in the search box among the saved searches.
+    fn save_search(&mut self, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value().to_string();
+        if Query::parse(&text).is_err() {
+            return;
+        }
+        let mut settings = Settings::load();
+        if settings.keep_search(&text) {
+            settings.save();
+        }
+        cx.notify();
+    }
+
+    /// Puts a saved search into the search box and runs it.
+    fn use_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.search
+            .update(cx, |search, cx| search.set_value(text, window, cx));
+        self.refresh_list(cx);
+    }
+
+    /// The button beside the search box: keep this search, or take a kept
+    /// one.
+    fn render_saved_searches(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity().downgrade();
+        div()
+            .flex_none()
+            // The menu may reach over the message; the web view would cover
+            // it.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.page_covered = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                Button::new("saved-searches")
+                    .ghost()
+                    .icon(Icon::new(assets::IconName::Bookmark))
+                    .tooltip(t!("Saved searches"))
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let saved = Settings::load().saved_searches;
+                        let current = view
+                            .upgrade()
+                            .map(|view| view.read(cx).search.read(cx).value().trim().to_owned())
+                            .unwrap_or_default();
+                        if saved.contains(&current) {
+                            let forgotten = current.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("Remove this search from the saved ones"))
+                                    .icon(Icon::new(assets::IconName::BookmarkMinus))
+                                    .on_click(move |_, _, _| {
+                                        let mut settings = Settings::load();
+                                        settings.forget_search(&forgotten);
+                                        settings.save();
+                                    }),
+                            );
+                        } else {
+                            let saver = view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("Save this search"))
+                                    .icon(Icon::new(assets::IconName::BookmarkPlus))
+                                    .disabled(current.is_empty() || Query::parse(&current).is_err())
+                                    .on_click(move |_, _, cx| {
+                                        saver.update(cx, |this, cx| this.save_search(cx)).ok();
+                                    }),
+                            );
+                        }
+                        menu = menu.separator();
+                        if saved.is_empty() {
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("No saved searches yet")).disabled(true),
+                            );
+                        }
+                        for text in saved {
+                            let user = view.clone();
+                            let label = text.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .icon(Icon::new(assets::IconName::Search))
+                                    .checked(text == current)
+                                    .on_click(move |_, window, cx| {
+                                        user.update(cx, |this, cx| {
+                                            this.use_search(&text, window, cx)
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+    }
+
     /// Runs the query in the search box, within the place chosen in the tree.
     fn refresh_list(&mut self, cx: &mut Context<Self>) {
         let text = self.search.read(cx).value().to_string();
@@ -3421,13 +3516,22 @@ impl Render for MainView {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div().flex_1().max_w(px(560.)).child(
-                            Input::new(&self.search).prefix(
-                                Icon::new(assets::IconName::Search)
-                                    .small()
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                        ),
+                        div()
+                            .flex_1()
+                            .max_w(px(600.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search).prefix(
+                                        Icon::new(assets::IconName::Search)
+                                            .small()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                                ),
+                            )
+                            .child(self.render_saved_searches(cx)),
                     )
                     // The actions stand apart from the search: they are about
                     // the archive, not about what is being looked for.

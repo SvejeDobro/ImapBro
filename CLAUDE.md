@@ -252,6 +252,10 @@ backslash escapes inside a heredoc do not survive.
   own menu: the sync log, help, and "About". A control in the title bar must
   `occlude()`, or Windows takes its click for a drag of the window; a posted
   click from `drive.ps1` does not show that, an `rclick` does.
+- Saved searches are the text of the search box, kept in the app's settings
+  (`Settings::saved_searches`) and not in an archive: a query means the same
+  in any archive, and the folder chosen in the tree is not part of it. The
+  bookmark beside the search box saves, lists and removes them.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,

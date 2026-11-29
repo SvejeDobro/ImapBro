@@ -58,6 +58,11 @@ pub struct Settings {
     /// `light` or `dark`; `None` follows the system.
     #[serde(default)]
     pub appearance: Option<String>,
+    /// Searches the user kept, as they were typed, in the order they were
+    /// kept. They are the user's, not an archive's: a query means the same
+    /// in any archive.
+    #[serde(default)]
+    pub saved_searches: Vec<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -110,6 +115,22 @@ impl Settings {
         let _ = std::fs::write(path, json);
     }
 
+    /// Keeps a search, once. Returns whether it was new.
+    pub fn keep_search(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || self.saved_searches.iter().any(|kept| kept == text) {
+            return false;
+        }
+        self.saved_searches.push(text.to_owned());
+        true
+    }
+
+    /// Forgets a kept search.
+    pub fn forget_search(&mut self, text: &str) {
+        let text = text.trim();
+        self.saved_searches.retain(|kept| kept != text);
+    }
+
     /// The settings of one archive, by its directory.
     pub fn archive(&mut self, dir: &Path) -> &mut ArchiveSettings {
         self.archives
@@ -122,6 +143,21 @@ impl Settings {
 mod tests {
     use super::{Settings, WindowPlace};
     use std::path::Path;
+
+    #[test]
+    fn a_search_is_kept_once_and_can_be_forgotten() {
+        let mut settings = Settings::default();
+        assert!(settings.keep_search(" from:ana racun "));
+        assert!(!settings.keep_search("from:ana racun"));
+        assert!(!settings.keep_search("   "));
+        assert!(settings.keep_search("has:attachment"));
+        assert_eq!(
+            settings.saved_searches,
+            ["from:ana racun", "has:attachment"]
+        );
+        settings.forget_search("from:ana racun ");
+        assert_eq!(settings.saved_searches, ["has:attachment"]);
+    }
 
     #[test]
     fn settings_survive_a_round_trip_and_bad_files_count_as_empty() {
