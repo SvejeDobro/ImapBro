@@ -14,6 +14,7 @@ mod jobs;
 mod page;
 mod restore_view;
 mod settings;
+mod settings_view;
 mod theme;
 mod transfer_view;
 mod welcome;
@@ -54,6 +55,7 @@ use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transfer_view::{Selection, TransferEvent, TransferView};
 use crate::welcome::{Welcome, WelcomeEvent};
 
@@ -897,6 +899,9 @@ struct MainView {
     /// The archive screen, while it is open over the window.
     archive_view: Option<Entity<ArchiveView>>,
     _archive_subscription: Option<Subscription>,
+    /// The settings screen, while it is open over the window.
+    settings_view: Option<Entity<SettingsView>>,
+    _settings_subscription: Option<Subscription>,
     /// The import and export screen, while it is open over the window.
     transfer: Option<Entity<TransferView>>,
     _transfer_subscription: Option<Subscription>,
@@ -1002,6 +1007,8 @@ impl MainView {
             _account_subscription: None,
             archive_view: None,
             _archive_subscription: None,
+            settings_view: None,
+            _settings_subscription: None,
             transfer: None,
             _transfer_subscription: None,
             pending,
@@ -1064,6 +1071,7 @@ impl MainView {
             || self.restore.is_some()
             || self.account_form.is_some()
             || self.archive_view.is_some()
+            || self.settings_view.is_some()
             || self.transfer.is_some()
             || self.confirm_delete.is_some();
         if busy {
@@ -1367,6 +1375,24 @@ impl MainView {
                 cx.notify();
             }));
         self.restore = Some(view);
+        cx.notify();
+    }
+
+    /// Opens the settings screen. It only changes settings, so it may open
+    /// while a job runs.
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_view.is_some() {
+            return;
+        }
+        let view = cx.new(|_| SettingsView::new(self.dir.clone()));
+        self._settings_subscription =
+            Some(cx.subscribe(&view, |this, _, event: &SettingsEvent, cx| {
+                let SettingsEvent::Closed = event;
+                this.settings_view = None;
+                this._settings_subscription = None;
+                cx.notify();
+            }));
+        self.settings_view = Some(view);
         cx.notify();
     }
 
@@ -2011,6 +2037,7 @@ impl MainView {
             && self.restore.is_none()
             && self.account_form.is_none()
             && self.archive_view.is_none()
+            && self.settings_view.is_none()
             && self.transfer.is_none()
             && self.confirm_delete.is_none()
             && !self.page_covered
@@ -3012,7 +3039,7 @@ impl Render for MainView {
             let arrow = match row.and_then(|row| row.account) {
                 Some((account, open)) => {
                     // Heavier than the folders under it, so a size smaller.
-                    name = name.font_weight(FontWeight::SEMIBOLD).text_xs();
+                    name = name.font_weight(FontWeight::SEMIBOLD).text_size(px(13.));
                     let toggler = view.clone();
                     div()
                         .id(SharedString::from(format!("toggle-{account}")))
@@ -3219,14 +3246,29 @@ impl Render for MainView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                TitleBar::new().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(brand::mark(16., cx.theme().mode.is_dark()))
-                        .child(self.title.clone()),
-                ),
+                TitleBar::new()
+                    .h(px(brand::TITLE_BAR_HEIGHT))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(brand::mark(20., cx.theme().mode.is_dark()))
+                            .child(self.title.clone()),
+                    )
+                    // On the right, before the window's own buttons.
+                    .child(
+                        // Occluding takes it out of the area that drags the
+                        // window, where Windows would keep the click.
+                        div().flex_none().pr_1().occlude().child(
+                            Button::new("settings")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(assets::IconName::Settings))
+                                .tooltip(t!("Settings"))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -3376,6 +3418,7 @@ impl Render for MainView {
             .children(self.restore.clone())
             .children(self.account_form.clone())
             .children(self.archive_view.clone())
+            .children(self.settings_view.clone())
             .children(self.transfer.clone())
     }
 }

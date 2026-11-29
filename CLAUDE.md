@@ -245,6 +245,12 @@ backslash escapes inside a heredoc do not survive.
   and logs, and the messages no other account has. Those are listed in
   `unreferenced_messages` for compaction to erase and, unlike deleted
   messages, are archived again if a sync meets them again.
+- What the user sets about the app itself is on the settings screen
+  (`settings_view.rs`), opened by the cog in the title bar: appearance,
+  language, and syncing by the clock for the open archive. The "Archive"
+  screen is about the archive only. A control in the title bar must
+  `occlude()`, or Windows takes its click for a drag of the window; a posted
+  click from `drive.ps1` does not show that, an `rclick` does.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,
@@ -287,7 +293,7 @@ backslash escapes inside a heredoc do not survive.
   a new text means a new line in one of those files in the same change.
 - No plural forms: word counts as "Messages: 5", not "5 messages", where a
   singular would read wrong.
-- The language is `IMAPBRO_LANG`, else the settings (chosen on the "Archive"
+- The language is `IMAPBRO_LANG`, else the settings (chosen on the settings
   screen), else the system's if it is one of ours, else English. Tests and
   `drive.ps1` runs are in English unless `IMAPBRO_LANG=hr` is set.
 - Errors from the core (`error_chain`) are English and are passed into

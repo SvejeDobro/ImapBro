@@ -209,7 +209,11 @@ impl Render for Welcome {
             .flex_col()
             .bg(cx.theme().secondary.opacity(0.45))
             .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child("ImapBro"))
+            .child(
+                TitleBar::new()
+                    .h(px(crate::brand::TITLE_BAR_HEIGHT))
+                    .child("ImapBro"),
+            )
             .child(
                 div()
                     .flex_1()

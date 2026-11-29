@@ -7,6 +7,10 @@ use gpui_kit::{App, Image, ImageFormat, ImageSource, Img, Styled as _, img, px};
 /// Where the app's help lives.
 pub const HELP_URL: &str = "http://imapbro.com/help";
 
+/// How tall the window's title bar is: a fifth taller than the component's
+/// own, so the mark has room.
+pub const TITLE_BAR_HEIGHT: f32 = 41.;
+
 /// The drawings of the mark: a detailed one and one for small sizes, each
 /// for a light and for a dark window.
 const LARGE: &[u8] = include_bytes!("../assets/icon/imapbro.svg");
