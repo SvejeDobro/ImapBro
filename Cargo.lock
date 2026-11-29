@@ -4248,7 +4248,9 @@ dependencies = [
  "chrono",
  "clap",
  "imapbro-core",
+ "jiff",
  "rpassword",
+ "serde_json",
  "tokio",
  "winresource",
 ]

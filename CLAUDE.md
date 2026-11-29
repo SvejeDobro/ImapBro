@@ -265,7 +265,9 @@ backslash escapes inside a heredoc do not survive.
   the system's. Use `when::at`, `when::now` and `when::from_wall`, never
   `chrono::Local`, so that a chosen zone is honoured. The core reads a day in
   a query (`28.11.2026` or `2026-11-28`) as midnight UTC; the app moves it to
-  the user's midnight (`when::day_from_utc`), the command line does not. A
+  the user's midnight (`when::day_from_utc`). The command line follows the
+  same two choices: it reads them from the app's settings file
+  (`imapbro-cli/src/prefs.rs`) and never writes that file. A
   date with slashes can be read two ways, so query text never carries one.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.

@@ -1,8 +1,10 @@
+mod prefs;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{Args, Parser, Subcommand};
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Scope, Security, now};
 use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
@@ -781,8 +783,7 @@ fn index(dir: &Path, rebuild: bool) -> Result<ExitCode> {
 
 fn local_time(unix_seconds: Option<i64>) -> String {
     unix_seconds
-        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+        .and_then(prefs::written)
         .unwrap_or_else(|| "                ".to_owned())
 }
 
@@ -796,6 +797,9 @@ fn search(
 ) -> Result<ExitCode> {
     let archive = open(dir)?;
     let mut query = Query::parse(input)?;
+    // A day in a query is a day on the user's clock, not in UTC.
+    query.since = query.since.and_then(prefs::day_from_utc);
+    query.before = query.before.and_then(prefs::day_from_utc);
     query.account = account;
     if let (Some(account), Some(name)) = (account, folder) {
         let found = archive
@@ -867,7 +871,7 @@ fn show(dir: &Path, prefix: &str, eml: Option<&Path>) -> Result<ExitCode> {
 }
 
 /// Reads "2026-11-01 14:30" or "2026-11-01" (taken as the end of that day)
-/// as local time and returns Unix seconds.
+/// as the user's clock shows it and returns Unix seconds.
 fn parse_local_time(text: &str) -> Result<i64> {
     let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
         .or_else(|_| {
@@ -877,11 +881,7 @@ fn parse_local_time(text: &str) -> Result<i64> {
         .with_context(|| {
             format!("cannot read {text:?} as a time; use \"2026-11-01\" or \"2026-11-01 14:30\"")
         })?;
-    let local = naive
-        .and_local_timezone(Local)
-        .earliest()
-        .with_context(|| format!("{text} does not exist in the local time zone"))?;
-    Ok(local.timestamp())
+    prefs::from_wall(naive).with_context(|| format!("{text} does not exist in the local time zone"))
 }
 
 async fn restore_mail(
