@@ -184,6 +184,17 @@ backslash escapes inside a heredoc do not survive.
   a table; per-message actions hang off its right-click menu, and anything
   destructive asks first in an overlay drawn by the app itself, which a script
   can click, unlike a system dialog.
+- Every screen over the window is drawn by `dialog::frame`
+  (`imapbro-app/src/dialog.rs`): one of three widths, a header with the icon
+  of the button that opens it, a body as tall as its content that scrolls
+  once the window is too short, and a footer for the actions with the main
+  one last. Forms inside are made of that module's pieces (`section`,
+  `field`, `note`, `segmented`, `radio_card`, `group_row`, `helper`), and
+  anything that cannot be undone asks through `dialog::confirm`, with
+  `danger_button`. A new screen uses these and draws no frame of its own;
+  controls in it are the default size, `small` only for helpers, never
+  `xsmall`. A body's height is never a percentage: the card's own height
+  follows the content, so the scrolled element is a flex item that shrinks.
 - Colours come from gpui-kit's theme; ours are one accent
   (`theme::ACCENT`, lighter on dark) and light or dark by the user's choice
   or the system's. Change the look only through `theme::set`: it reloads the

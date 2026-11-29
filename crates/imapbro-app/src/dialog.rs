@@ -1,6 +1,3 @@
-// Pieces not yet used by every screen while the screens move over.
-#![allow(dead_code)]
-
 //! The one look of every screen drawn over the window: the frame with its
 //! header and footer, and the pieces forms inside it are made of.
 //!
@@ -209,7 +206,10 @@ impl RenderOnce for Frame {
             card = card.child(if self.padded {
                 // As tall as the content, until the window is; then the body
                 // scrolls and header and footer stay.
-                let holder = div().min_h_0();
+                // The scrolled element is a flex item that may shrink but
+                // not grow: a height in per cent would mean nothing in a
+                // card whose own height follows the content.
+                let holder = div().min_h_0().flex().flex_col();
                 let holder = if self.height.is_some() {
                     holder.flex_1()
                 } else {
@@ -219,7 +219,9 @@ impl RenderOnce for Frame {
                     .child(
                         div()
                             .id(SharedString::from(format!("{}-body", self.id)))
-                            .size_full()
+                            .w_full()
+                            .min_h_0()
+                            .flex_shrink(1.)
                             .p(px(PADDING))
                             .child(body)
                             .overflow_y_scrollbar(),
