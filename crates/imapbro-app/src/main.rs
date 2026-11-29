@@ -3115,7 +3115,12 @@ impl Render for MainView {
             let row = rows.get(&id);
             let muted = cx.theme().muted_foreground;
             let icon = row.map_or(assets::IconName::Folder, |row| row.icon);
-            let mut name = div().flex_1().truncate().child(entry.item().label.clone());
+            // A size under the list item's own 16 px.
+            let mut name = div()
+                .flex_1()
+                .truncate()
+                .text_size(px(15.))
+                .child(entry.item().label.clone());
             // The selected row is marked in the accent, and not by its
             // background alone.
             let mark = if selected { cx.theme().primary } else { muted };
