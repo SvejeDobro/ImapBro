@@ -8,15 +8,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Task,
-    Window, div, hsla, px,
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, Styled as _, Task, Window, div, px,
 };
 use imapbro_core::archive::Stats;
 
+use crate::dialog::{self, Width};
 use crate::i18n::t;
 use crate::jobs::{self, MoveStep, VerifyStep};
 use crate::{NO_OPEN_VARIABLE, SharedArchive, readable_size};
@@ -286,84 +285,78 @@ impl Render for ArchiveView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
-        let section =
-            |title: &'static str| div().pt_2().font_weight(FontWeight::SEMIBOLD).child(title);
-        let line = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .gap_3()
-                .text_sm()
-                .child(div().w(px(150.)).flex_none().text_color(muted).child(label))
-                .child(div().flex_1().min_w_0().child(value))
-        };
         let number = |value: Option<u64>| value.map_or("—".to_owned(), |value| value.to_string());
         let size = |value: Option<u64>| value.map_or("—".to_owned(), readable_size);
 
         let dir = self.dir.clone();
-        let mut body = div()
-            .id("archive-body")
-            .size_full()
-            .p_4()
+        let location = div()
+            .px_4()
+            .py_3()
             .flex()
-            .flex_col()
-            .gap_2()
+            .items_center()
+            .gap_3()
+            .rounded(px(8.))
+            .bg(cx.theme().secondary.opacity(0.6))
+            .child(Icon::new(IconName::Folder).text_color(muted))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_sm()
+                    .flex_col()
+                    .child(dialog::hint(t!("Location"), cx))
                     .child(
                         div()
-                            .w(px(150.))
-                            .flex_none()
-                            .text_color(muted)
-                            .child(t!("Location:")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .child(self.dir.display().to_string()),
-                    )
-                    .child(
-                        Button::new("archive-reveal")
-                            .xsmall()
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .label(t!("Open folder"))
-                            .on_click(move |_, _, cx| {
-                                if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
-                                    cx.open_with_system(&dir);
-                                }
-                            }),
                     ),
             )
-            .child(line(
-                t!("Messages:"),
+            .child(
+                Button::new("archive-reveal")
+                    .outline()
+                    .label(t!("Open folder"))
+                    .on_click(move |_, _, cx| {
+                        if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                            cx.open_with_system(&dir);
+                        }
+                    }),
+            );
+
+        let tiles = div()
+            .flex()
+            .gap_3()
+            .child(dialog::tile(
+                t!("Messages"),
                 number(self.stats.map(|stats| stats.messages)),
+                cx,
             ))
-            .child(line(
-                t!("Size of messages:"),
+            .child(dialog::tile(
+                t!("Size of messages"),
                 size(self.stats.map(|stats| stats.message_bytes)),
+                cx,
             ))
-            .child(line(t!("Size on disk:"), size(self.disk_bytes)))
-            .child(line(
-                t!("Accounts / folders:"),
+            .child(dialog::tile(t!("Size on disk"), size(self.disk_bytes), cx))
+            .child(dialog::tile(
+                t!("Accounts / folders"),
                 format!(
                     "{} / {}",
                     number(self.stats.map(|stats| stats.accounts)),
                     number(self.stats.map(|stats| stats.folders))
                 ),
+                cx,
             ));
 
-        body = body
-            .child(section(t!("Moving the archive")))
-            .child(div().text_xs().text_color(muted).child(t!(
-                "The archive is copied to a new, empty folder, the copy is read and checked, \
+        let mut moving = dialog::section(t!("Moving the archive"))
+            .child(dialog::hint(
+                t!(
+                    "The archive is copied to a new, empty folder, the copy is read and checked, \
                      and only then is the old folder deleted. Syncing is not possible meanwhile. \
                      The archive should be on a local disk; a network drive is a place for a \
                      backup."
-            )))
+                ),
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -376,7 +369,7 @@ impl Render for ArchiveView {
                     )
                     .child(
                         Button::new("move-pick")
-                            .icon(Icon::new(IconName::FolderOpen))
+                            .outline()
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -385,19 +378,20 @@ impl Render for ArchiveView {
                     )
                     .child(
                         Button::new("move-ask")
+                            .outline()
                             .label(t!("Move"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
                     ),
             );
         if let Some(destination) = &self.confirming {
-            body = body.child(
+            moving = moving.child(
                 div()
                     .p_3()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .rounded_md()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(cx.theme().yellow)
                     .text_sm()
@@ -409,7 +403,7 @@ impl Render for ArchiveView {
                     )))
                     .child(
                         Button::new("move-cancel")
-                            .small()
+                            .outline()
                             .label(t!("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirming = None;
@@ -418,7 +412,6 @@ impl Render for ArchiveView {
                     )
                     .child(
                         Button::new("move-go")
-                            .small()
                             .primary()
                             .label(t!("Yes, move"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_move(cx))),
@@ -432,20 +425,23 @@ impl Render for ArchiveView {
                 } else {
                     *copied as f32 * 100. / *total as f32
                 };
-                body = body
+                moving = moving
                     .child(
                         Progress::new("move-progress")
                             .color(cx.theme().green)
                             .value(percent),
                     )
-                    .child(div().text_xs().text_color(muted).child(t!(
-                        "Copying: {copied} of {total}",
-                        copied = readable_size(*copied),
-                        total = readable_size(*total)
-                    )));
+                    .child(dialog::hint(
+                        t!(
+                            "Copying: {copied} of {total}",
+                            copied = readable_size(*copied),
+                            total = readable_size(*total)
+                        ),
+                        cx,
+                    ));
             }
             Some(Busy::CheckingCopy) => {
-                body = body.child(
+                moving = moving.child(
                     div()
                         .text_sm()
                         .text_color(muted)
@@ -455,7 +451,7 @@ impl Render for ArchiveView {
             Some(Busy::Verifying { .. }) | None => {}
         }
         if let Some(problem) = &self.problem {
-            body = body.child(
+            moving = moving.child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().red)
@@ -463,7 +459,7 @@ impl Render for ArchiveView {
             );
         }
         if let Some(note) = &self.note {
-            body = body.child(
+            moving = moving.child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().green)
@@ -471,12 +467,14 @@ impl Render for ArchiveView {
             );
         }
 
-        body = body
-            .child(section(t!("Another archive")))
-            .child(div().text_xs().text_color(muted).child(t!(
-                "This window can show another archive: one that is already in a folder, or \
-                 a new, empty one. The archive that is open now stays where it is."
-            )))
+        let other = dialog::section(t!("Another archive"))
+            .child(dialog::hint(
+                t!(
+                    "This window can show another archive: one that is already in a folder, or \
+                     a new, empty one. The archive that is open now stays where it is."
+                ),
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -485,7 +483,7 @@ impl Render for ArchiveView {
                     .child(div().flex_1().child(Input::new(&self.other).disabled(busy)))
                     .child(
                         Button::new("other-pick")
-                            .icon(Icon::new(IconName::FolderOpen))
+                            .outline()
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -494,34 +492,40 @@ impl Render for ArchiveView {
                     )
                     .child(
                         Button::new("other-open")
+                            .outline()
                             .label(t!("Open"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(false, cx))),
                     )
                     .child(
                         Button::new("other-create")
+                            .outline()
                             .label(t!("Create new"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(true, cx))),
                     ),
-            )
-            .child(section(t!("Maintenance")))
+            );
+
+        let maintenance = dialog::section(t!("Maintenance"))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        Button::new("archive-verify")
-                            .icon(Icon::new(IconName::ShieldCheck))
-                            .label(t!("Check integrity"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.verify(cx))),
-                    )
-                    .child(div().flex_1().text_xs().text_color(muted).child(t!(
-                        "Reads every stored message and compares it with its fingerprint. \
-                         On a large archive this takes a few minutes."
-                    ))),
+                dialog::group(cx).child(dialog::group_row(
+                    t!("Integrity check"),
+                    Some(
+                        t!(
+                            "Reads every stored message and compares it with its fingerprint. \
+                             On a large archive this takes a few minutes."
+                        )
+                        .into(),
+                    ),
+                    Button::new("archive-verify")
+                        .outline()
+                        .icon(Icon::new(IconName::ShieldCheck))
+                        .label(t!("Check"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.verify(cx))),
+                    true,
+                    cx,
+                )),
             )
             .children(match (&self.busy, &self.verified) {
                 // Right under the button that started it.
@@ -541,11 +545,14 @@ impl Render for ArchiveView {
                                     .color(cx.theme().green)
                                     .value(percent),
                             )
-                            .child(div().text_xs().text_color(muted).child(t!(
-                                "Checking: {read} of {total}",
-                                read = readable_size(*read),
-                                total = readable_size(*total)
-                            )))
+                            .child(dialog::hint(
+                                t!(
+                                    "Checking: {read} of {total}",
+                                    read = readable_size(*read),
+                                    total = readable_size(*total)
+                                ),
+                                cx,
+                            ))
                             .into_any_element(),
                     )
                 }
@@ -563,56 +570,16 @@ impl Render for ArchiveView {
                 _ => None,
             });
 
-        let card = div()
-            .w(px(940.))
-            .h(px(680.))
-            .max_w_full()
-            .max_h_full()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Archive")),
-                    )
-                    .child(
-                        Button::new("archive-close")
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("Close"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ArchiveEvent::Closed))),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
+        let body = dialog::sections()
+            .child(location)
+            .child(tiles)
+            .child(moving)
+            .child(other)
+            .child(maintenance);
 
-        div()
-            .id("archive")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+        dialog::frame("archive", Width::M, IconName::HardDrive, t!("Archive"))
+            .on_close(cx.listener(|_, _, _, cx| cx.emit(ArchiveEvent::Closed)))
+            .close_disabled(busy)
+            .body(body)
     }
 }

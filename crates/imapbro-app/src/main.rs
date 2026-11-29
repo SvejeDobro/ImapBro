@@ -6,6 +6,7 @@ mod account_view;
 mod archive_view;
 mod avatar;
 mod brand;
+mod dialog;
 mod discover;
 mod folders;
 mod i18n;

@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::{
-    AnyElement, Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, hsla, px,
+    AnyElement, Context, EventEmitter, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Window, div, px,
 };
 use imapbro_core::archive::SyncRun;
 
+use crate::dialog::{self, Width};
 use crate::i18n::t;
 use crate::{SharedArchive, local_time};
 
@@ -107,7 +107,7 @@ impl LogView {
                     .child(cell(130.).child(t!("Started")))
                     .child(cell(190.).child(t!("Account")))
                     .child(cell(90.).child(t!("New messages")))
-                    .child(cell(80.).child(t!("Duration")))
+                    .child(cell(80.).flex().justify_end().child(t!("Duration")))
                     .child(div().flex_1().child(t!("Outcome"))),
             );
         for run in &self.runs {
@@ -131,6 +131,8 @@ impl LogView {
                     .child(cell(90.).child(run.fetched.to_string()))
                     .child(
                         cell(80.)
+                            .flex()
+                            .justify_end()
                             .text_color(muted)
                             .child(duration(run.finished_at - run.started_at)),
                     )
@@ -141,20 +143,31 @@ impl LogView {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(
-                                Icon::new(if good {
-                                    IconName::CircleCheck
-                                } else {
-                                    IconName::CircleAlert
-                                })
-                                .small()
-                                .text_color(if good {
-                                    cx.theme().green
-                                } else {
-                                    cx.theme().red
-                                }),
-                            )
-                            .child(div().flex_1().min_w_0().child(text)),
+                            .gap_2()
+                            .child({
+                                // The word that says how it went, then the
+                                // rest of what there is to say.
+                                let (word, rest) = match text.split_once(" · ") {
+                                    Some((word, rest)) => (word.to_owned(), rest.to_owned()),
+                                    None => (text, String::new()),
+                                };
+                                let tag = if good { Tag::success() } else { Tag::danger() };
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().min_w_0().child(tag.child(word)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(muted)
+                                            .child(rest),
+                                    )
+                            }),
                     ),
             );
         }
@@ -164,61 +177,9 @@ impl LogView {
 
 impl Render for LogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = div()
-            .id("log-body")
-            .size_full()
-            .p_4()
-            .child(self.render_runs(cx));
-        let card = div()
-            .w(px(940.))
-            .h(px(620.))
-            .max_w_full()
-            .max_h_full()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Sync log")),
-                    )
-                    .child(
-                        Button::new("log-close")
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("Close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LogEvent::Closed))),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
-
-        div()
-            .id("log")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+        dialog::frame("log", Width::L, IconName::ScrollText, t!("Sync log"))
+            .on_close(cx.listener(|_, _, _, cx| cx.emit(LogEvent::Closed)))
+            .body(self.render_runs(cx))
     }
 }
 

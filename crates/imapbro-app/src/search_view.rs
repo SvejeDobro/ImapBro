@@ -8,14 +8,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerState};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Window, div, hsla, px,
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    Styled as _, Window, div, px,
 };
 use imapbro_core::search::{Query, Term};
 use jiff::civil::Date;
 
+use crate::dialog::{self, Width};
 use crate::i18n::t;
 use crate::when;
 
@@ -255,30 +256,16 @@ impl SearchView {
 impl Render for SearchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let row = |label: &'static str| {
-            div().flex().items_center().gap_3().child(
-                div()
-                    .w(px(150.))
-                    .flex_none()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(label),
-            )
-        };
-        let wide = |field: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(field));
-
         let today = today();
         let quick = |id: &'static str, label: &'static str, first: Option<Date>| {
-            Button::new(id)
-                .xsmall()
-                .label(label)
+            dialog::helper(id, label)
                 .on_click(cx.listener(move |this, _, window, cx| this.period(first, window, cx)))
         };
         let periods = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_3()
             .child(quick(
                 "period-week",
                 t!("Last 7 days"),
@@ -294,30 +281,15 @@ impl Render for SearchView {
                 t!("This year"),
                 today.and_then(|day| Date::new(day.year(), 1, 1).ok()),
             ));
-
-        let body = div()
-            .p_4()
+        let dates = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(row(t!("Words:")).child(wide(&self.words)))
-            .child(row(t!("From:")).child(wide(&self.from)))
-            .child(row(t!("To or Cc:")).child(wide(&self.to)))
-            .child(row(t!("Subject:")).child(wide(&self.subject)))
-            .child(row(t!("Attachment name:")).child(wide(&self.file)))
+            .gap_1()
             .child(
-                row("").child(
-                    Checkbox::new("search-has-attachment")
-                        .label(t!("Only messages with an attachment"))
-                        .checked(self.has_attachment)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.has_attachment = *checked;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                row(t!("Date from:"))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div().w(px(170.)).child(
                             DatePicker::new(&self.since)
@@ -325,7 +297,7 @@ impl Render for SearchView {
                                 .placeholder(t!("any day")),
                         ),
                     )
-                    .child(div().text_sm().text_color(muted).child(t!("to:")))
+                    .child(div().text_sm().text_color(muted).child(t!("to")))
                     .child(
                         div().w(px(170.)).child(
                             DatePicker::new(&self.until)
@@ -334,89 +306,62 @@ impl Render for SearchView {
                         ),
                     ),
             )
-            .child(row("").child(periods))
-            .child(div().text_xs().text_color(muted).child(t!(
-                "A message must match everything that is filled in. A word matches words \
-                 that begin with it; put a phrase in quotes to find it as written."
-            )));
+            .child(periods);
 
-        let card = div()
-            .w(px(620.))
-            .max_w_full()
-            .max_h_full()
+        let body = div()
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Advanced search")),
-                    )
-                    .child(
-                        Button::new("search-close")
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("Close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Closed))),
-                    ),
-            )
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("search-clear")
-                            .label(t!("Clear the search"))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(SearchEvent::Apply(String::new()))
-                            })),
-                    )
-                    .child(
-                        Button::new("search-go")
-                            .primary()
-                            .icon(Icon::new(IconName::Search))
-                            .label(t!("Search"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let query = compose(&this.fields(cx));
-                                cx.emit(SearchEvent::Apply(query));
-                            })),
-                    ),
-            );
+            .gap_3()
+            .child(dialog::field(t!("Words"), Input::new(&self.words)))
+            .child(dialog::field(t!("From"), Input::new(&self.from)))
+            .child(dialog::field(t!("To or Cc"), Input::new(&self.to)))
+            .child(dialog::field(t!("Subject"), Input::new(&self.subject)))
+            .child(dialog::field(t!("Attachment name"), Input::new(&self.file)))
+            .child(dialog::field(
+                "",
+                div().h(px(32.)).flex().items_center().child(
+                    Checkbox::new("search-has-attachment")
+                        .label(t!("Only messages with an attachment"))
+                        .checked(self.has_attachment)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.has_attachment = *checked;
+                            cx.notify();
+                        })),
+                ),
+            ))
+            .child(dialog::field(t!("Date from"), dates))
+            .child(dialog::hint(
+                t!(
+                    "A message must match everything that is filled in. A word matches words \
+                     that begin with it; put a phrase in quotes to find it as written."
+                ),
+                cx,
+            ));
 
-        div()
-            .id("advanced-search")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+        dialog::frame(
+            "advanced-search",
+            Width::M,
+            IconName::SlidersHorizontal,
+            t!("Advanced search"),
+        )
+        .on_close(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Closed)))
+        .body(body)
+        .action(
+            Button::new("search-clear")
+                .outline()
+                .label(t!("Clear the search"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Apply(String::new())))),
+        )
+        .action(
+            Button::new("search-go")
+                .primary()
+                .icon(Icon::new(IconName::Search))
+                .label(t!("Search"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let query = compose(&this.fields(cx));
+                    cx.emit(SearchEvent::Apply(query));
+                })),
+        )
     }
 }
 
