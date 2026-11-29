@@ -4,6 +4,8 @@
 //! Imported mail has no server, so it goes into a local account, which this
 //! screen makes when the archive has none by the name that was typed.
 
+mod mailbox;
+
 use std::path::PathBuf;
 
 use futures::StreamExt as _;
@@ -15,8 +17,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, px,
+    PathPromptOptions, Render, SharedString, Styled as _, Task, Window, div, px,
 };
 use imapbro_core::ContentHash;
 use imapbro_core::transfer::ExportScope;
@@ -25,6 +26,7 @@ use crate::dialog::{self, Width};
 use crate::i18n::t;
 use crate::jobs::{self, TransferStep, TransferSummary};
 use crate::{NO_OPEN_VARIABLE, readable_size};
+use mailbox::MailboxForm;
 
 pub enum TransferEvent {
     Closed,
@@ -70,6 +72,23 @@ enum Busy {
         done: u64,
         total: u64,
     },
+    /// Anything about an export to a mailbox: looking for its server,
+    /// planning, sending. The counts are messages sent, once it sends.
+    Mailbox {
+        done: u64,
+        total: u64,
+    },
+}
+
+/// Where an export goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// A file per message.
+    Eml,
+    /// A file per folder.
+    Mbox,
+    /// A mailbox on a mail server.
+    Mailbox,
 }
 
 /// How an import or an export ended.
@@ -85,7 +104,9 @@ pub struct TransferView {
     /// The folder an mbox file is imported into.
     folder: Entity<InputState>,
     what: What,
-    mbox: bool,
+    format: Format,
+    /// The form for [`Format::Mailbox`].
+    mailbox: MailboxForm,
     /// The folder to export into.
     destination: Entity<InputState>,
     busy: Option<Busy>,
@@ -161,6 +182,7 @@ impl TransferView {
         });
         let destination =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. D:\\Exported mail")));
+        let mailbox = MailboxForm::new(window, cx);
         let what = if selection.export_marked && !selection.marked.is_empty() {
             What::Marked
         } else {
@@ -173,7 +195,8 @@ impl TransferView {
             account,
             folder,
             what,
-            mbox: false,
+            format: Format::Eml,
+            mailbox,
             destination,
             busy: None,
             imported: None,
@@ -320,7 +343,7 @@ impl TransferView {
             self.dir.clone(),
             self.scope(),
             destination.clone(),
-            self.mbox,
+            self.format == Format::Mbox,
         );
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(step) = steps.next().await {
@@ -525,42 +548,61 @@ impl Render for TransferView {
             },
             cx,
         );
-        let format = |id: &'static str, mbox: bool, title: &'static str, text: &'static str| {
-            dialog::radio_card(id, title, text, self.mbox == mbox, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
+        let formats = [
+            (Format::Eml, t!("EML files")),
+            (Format::Mbox, "MBOX"),
+            (Format::Mailbox, t!("IMAP mailbox")),
+        ];
+        let chosen_format = self.format;
+        let view = cx.entity().downgrade();
+        let format = dialog::segmented(
+            "export-format",
+            formats
+                .into_iter()
+                .map(|(value, label)| (label.into(), value == chosen_format)),
+            move |index, _, cx| {
+                let Some((value, _)) = formats.get(index).copied() else {
+                    return;
+                };
+                view.update(cx, |this, cx| {
                     if this.busy.is_none() {
-                        this.mbox = mbox;
+                        this.format = value;
                         cx.notify();
                     }
-                },
-            ))
-        };
-        let formats = div()
-            .flex()
-            .items_stretch()
-            .gap_3()
-            .child(format(
-                "export-eml",
-                false,
-                t!("EML files"),
-                t!("One file per message, in a folder per mail folder; opens in any mail program."),
-            ))
-            .child(format(
-                "export-mbox",
-                true,
-                "MBOX",
-                t!(
-                    "One file per folder, holding all its messages; for mail programs that \
-                     import MBOX."
-                ),
-            ));
+                })
+                .ok();
+            },
+            cx,
+        );
         let mut export = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(dialog::field(t!("What"), div().flex().child(what)))
-            .child(dialog::field(t!("Format"), formats))
             .child(dialog::field_with_hint(
+                t!("Export to"),
+                div().flex().child(format),
+                match self.format {
+                    Format::Eml => t!(
+                        "One file per message, in a folder per mail folder; opens in any mail \
+                         program."
+                    ),
+                    Format::Mbox => t!(
+                        "One file per folder, holding all its messages; for mail programs that \
+                         import MBOX."
+                    ),
+                    Format::Mailbox => t!(
+                        "Into a mailbox on a mail server, with folders, flags and dates as \
+                         they are in the archive. What the mailbox already has is not sent \
+                         again."
+                    ),
+                },
+                cx,
+            ));
+        if self.format == Format::Mailbox {
+            export = export.child(self.render_mailbox(cx));
+        } else {
+            export = export.child(dialog::field_with_hint(
                 t!("Destination folder"),
                 div()
                     .flex()
@@ -587,7 +629,10 @@ impl Render for TransferView {
                 ),
                 cx,
             ));
+        }
         match (self.busy, &self.exported) {
+            // The mailbox shows its own progress and outcome.
+            _ if self.format == Format::Mailbox => {}
             (Some(Busy::Exporting { done, total }), _) => {
                 let text = t!("Exporting: {done} of {total}", done = done, total = total);
                 export =
@@ -637,23 +682,29 @@ impl Render for TransferView {
                 }
             }));
 
-        // The footer belongs to the open tab.
-        let go = match self.pane {
-            Pane::Import => Button::new("import-go")
-                .primary()
-                .icon(Icon::new(IconName::Download))
-                .label(t!("Import"))
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
-            Pane::Export => Button::new("export-go")
-                .primary()
-                .icon(Icon::new(IconName::Upload))
-                .label(t!("Export"))
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, _, cx| this.start_export(cx))),
+        // The footer belongs to the open tab, and on the export tab to
+        // where the export goes.
+        let actions = match self.pane {
+            Pane::Import => vec![
+                Button::new("import-go")
+                    .primary()
+                    .icon(Icon::new(IconName::Download))
+                    .label(t!("Import"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
+            ],
+            Pane::Export if self.format == Format::Mailbox => self.mailbox_actions(cx),
+            Pane::Export => vec![
+                Button::new("export-go")
+                    .primary()
+                    .icon(Icon::new(IconName::Upload))
+                    .label(t!("Export"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_export(cx))),
+            ],
         };
 
-        dialog::frame(
+        let mut frame = dialog::frame(
             "transfer",
             Width::M,
             IconName::ArrowLeftRight,
@@ -672,8 +723,11 @@ impl Render for TransferView {
                 .label(t!("Cancel"))
                 .disabled(busy)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),
-        )
-        .action(go)
+        );
+        for action in actions {
+            frame = frame.action(action);
+        }
+        frame
     }
 }
 

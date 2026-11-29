@@ -37,6 +37,27 @@ pub struct ArchiveSettings {
     pub sync_on_start: bool,
 }
 
+/// A mailbox the user exports mail to and asked to have remembered. Its
+/// password is not here: it is in the system's credential store.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExportProfile {
+    /// What the user calls the destination; no two have the same name.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// STARTTLS instead of TLS from the first byte.
+    #[serde(default)]
+    pub starttls: bool,
+    pub username: String,
+    /// The folder to export below, if any.
+    #[serde(default)]
+    pub into: Option<String>,
+    /// The SHA-256, in hex, of a certificate the user chose to trust for
+    /// the server.
+    #[serde(default)]
+    pub certificate_pin: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -71,6 +92,10 @@ pub struct Settings {
     /// in any archive.
     #[serde(default)]
     pub saved_searches: Vec<String>,
+    /// Mailboxes to export to, in the order they were kept. Like the
+    /// searches they are the user's and not an archive's.
+    #[serde(default)]
+    pub export_profiles: Vec<ExportProfile>,
 }
 
 fn settings_path() -> PathBuf {
@@ -139,6 +164,25 @@ impl Settings {
         self.saved_searches.retain(|kept| kept != text);
     }
 
+    /// Keeps a destination, in place of the one with the same name if there
+    /// is one.
+    pub fn keep_profile(&mut self, profile: ExportProfile) {
+        match self
+            .export_profiles
+            .iter_mut()
+            .find(|kept| kept.name.eq_ignore_ascii_case(&profile.name))
+        {
+            Some(kept) => *kept = profile,
+            None => self.export_profiles.push(profile),
+        }
+    }
+
+    /// Forgets the destination with this name.
+    pub fn forget_profile(&mut self, name: &str) {
+        self.export_profiles
+            .retain(|kept| !kept.name.eq_ignore_ascii_case(name));
+    }
+
     /// The settings of one archive, by its directory.
     pub fn archive(&mut self, dir: &Path) -> &mut ArchiveSettings {
         self.archives
@@ -149,8 +193,27 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, WindowPlace};
+    use super::{ExportProfile, Settings, WindowPlace};
     use std::path::Path;
+
+    #[test]
+    fn a_destination_is_kept_under_its_name_and_replaced_by_it() {
+        let profile = |name: &str, host: &str| ExportProfile {
+            name: name.to_owned(),
+            host: host.to_owned(),
+            port: 993,
+            username: "ana@example.com".to_owned(),
+            ..ExportProfile::default()
+        };
+        let mut settings = Settings::default();
+        settings.keep_profile(profile("Privatno", "mail.example.com"));
+        settings.keep_profile(profile("Izvoz", "imap.example.org"));
+        settings.keep_profile(profile("privatno", "mail.example.net"));
+        assert_eq!(settings.export_profiles.len(), 2);
+        assert_eq!(settings.export_profiles[0].host, "mail.example.net");
+        settings.forget_profile("IZVOZ");
+        assert_eq!(settings.export_profiles.len(), 1);
+    }
 
     #[test]
     fn a_search_is_kept_once_and_can_be_forgotten() {

@@ -1197,6 +1197,265 @@ fn run_export(
     Ok(export_summary(&report))
 }
 
+/// A mailbox mail is exported to. It need not be an account of the archive.
+#[derive(Debug, Clone)]
+pub struct Mailbox {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+    pub username: String,
+    /// The password that was typed; `None` uses the one saved for the
+    /// mailbox.
+    pub password: Option<String>,
+    /// The certificate the user chose to trust for this server.
+    pub pin: Option<ContentHash>,
+    /// The folder to export below, if any.
+    pub into: Option<String>,
+}
+
+/// One destination folder of a plan for an export to a mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxRow {
+    /// Empty for hand-picked messages.
+    pub source: String,
+    pub destination: String,
+    pub new_folder: bool,
+    pub to_send: u64,
+    pub bytes: u64,
+    pub already_there: u64,
+    /// Messages that are sent although they may be there: nothing tells.
+    pub without_id: u64,
+}
+
+/// What an export to a mailbox has to say while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailboxStep {
+    Status(String),
+    /// The server's certificate cannot be verified; this is its fingerprint.
+    /// The job ends here; trying again with the fingerprint trusts it.
+    Untrusted(ContentHash),
+    /// The login worked and this is what would be sent.
+    Plan(Vec<MailboxRow>),
+    Progress {
+        done: u64,
+        total: u64,
+    },
+    Done(Result<TransferSummary, String>),
+}
+
+/// Plans an export of `scope` to `mailbox` and, if `execute` is set, carries
+/// it out. The archive is only read.
+pub fn spawn_export_mailbox(
+    dir: PathBuf,
+    scope: ExportScope,
+    mailbox: Mailbox,
+    execute: bool,
+) -> UnboundedReceiver<MailboxStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        if let Some(done) = run_export_mailbox(&dir, scope, &mailbox, execute, &sender) {
+            let _ = sender.unbounded_send(MailboxStep::Done(done));
+        }
+    });
+    receiver
+}
+
+/// `None` when the job ended by asking about the server's certificate.
+fn run_export_mailbox(
+    dir: &PathBuf,
+    scope: ExportScope,
+    mailbox: &Mailbox,
+    execute: bool,
+    sender: &UnboundedSender<MailboxStep>,
+) -> Option<Result<TransferSummary, String>> {
+    let send = |step| {
+        let _ = sender.unbounded_send(step);
+    };
+    let archive = match Archive::open_read_only(dir) {
+        Ok(archive) => archive,
+        Err(error) => {
+            return Some(Err(t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            )));
+        }
+    };
+    let password = match &mailbox.password {
+        Some(password) => password.clone(),
+        None => match credentials::load_password(&mailbox.host, mailbox.port, &mailbox.username) {
+            Ok(Some(password)) => password,
+            Ok(None) => {
+                return Some(Err(
+                    t!("No password is saved for this mailbox; enter it.").to_owned()
+                ));
+            }
+            Err(error) => return Some(Err(error_chain(&error))),
+        },
+    };
+    let runtime = match runtime() {
+        Ok(runtime) => runtime,
+        Err(problem) => return Some(Err(problem)),
+    };
+    let server = Server {
+        host: mailbox.host.clone(),
+        port: mailbox.port,
+        security: mailbox.security,
+        certificates: match mailbox.pin {
+            Some(pin) => CertificateCheck::Pinned(pin),
+            None => CertificateCheck::Verify,
+        },
+    };
+
+    runtime.block_on(async {
+        send(MailboxStep::Status(t!(
+            "{account}: connecting…",
+            account = mailbox.username
+        )));
+        let mut connection = match Connection::connect(&server, &mailbox.username, &password).await
+        {
+            Ok(connection) => connection,
+            // Most likely a certificate the system does not trust. Read it,
+            // and let the user decide about it.
+            Err(ImapError::Tls(_))
+                if mailbox.pin.is_none() && mailbox.security != Security::Plain =>
+            {
+                return match imap::probe_certificate(&server).await {
+                    Ok(fingerprint) => {
+                        send(MailboxStep::Untrusted(fingerprint));
+                        None
+                    }
+                    Err(_) => Some(Err(t!(
+                        "Cannot establish a secure connection to the server."
+                    )
+                    .to_owned())),
+                };
+            }
+            Err(error) => return Some(Err(login_problem(&error))),
+        };
+        send(MailboxStep::Status(
+            t!("Comparing the archive with the mailbox…").to_owned(),
+        ));
+        let request = restore::ExportRequest {
+            scope,
+            into: mailbox.into.clone(),
+        };
+        let plan = match restore::plan_export(&archive, &mut connection, &request).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Some(Err(t!(
+                    "Cannot work out the plan: {error}",
+                    error = error_chain(&error)
+                )));
+            }
+        };
+        let rows: Vec<MailboxRow> = plan
+            .folders
+            .iter()
+            .map(|folder| MailboxRow {
+                source: folder.source.clone(),
+                destination: imap::display_name(&folder.destination),
+                new_folder: !folder.destination_exists,
+                to_send: folder.messages.len() as u64,
+                bytes: folder.bytes(),
+                already_there: folder.already_there,
+                without_id: folder.without_id,
+            })
+            .collect();
+        let total: u64 = rows.iter().map(|row| row.to_send).sum();
+        send(MailboxStep::Plan(rows));
+        if !execute {
+            let _ = connection.logout().await;
+            return Some(Ok(TransferSummary {
+                text: t!(
+                    "The plan is ready: {total} messages to export.",
+                    total = total
+                ),
+                ..TransferSummary::default()
+            }));
+        }
+
+        // Folders are sent one after another; what the earlier ones sent is
+        // added to how far the current one has got.
+        let mut before = 0;
+        let mut current = (0, 0);
+        let outcomes =
+            restore::execute_export(&archive, &mut connection, &plan, &mut |folder, progress| {
+                if folder != current.0 {
+                    before += current.1;
+                    current = (folder, 0);
+                }
+                current.1 = progress.restored;
+                send(MailboxStep::Progress {
+                    done: before + progress.restored,
+                    total,
+                });
+            })
+            .await;
+        let _ = connection.logout().await;
+
+        let (mut sent, mut bytes) = (0, 0);
+        let mut problems = Vec::new();
+        for outcome in outcomes {
+            let name = imap::display_name(&plan.folders[outcome.folder].destination);
+            match outcome.result {
+                Ok(report) => {
+                    sent += report.restored;
+                    bytes += report.restored_bytes;
+                    for failure in report.failed.iter().take(5) {
+                        problems.push(t!(
+                            "{folder}: the server refused a message: {reason}",
+                            folder = name,
+                            reason = failure.reason
+                        ));
+                    }
+                }
+                Err(error) => problems.push(format!("{name}: {}", error_chain(&error))),
+            }
+        }
+        problems.truncate(10);
+        Some(Ok(TransferSummary {
+            text: t!(
+                "Exported to the mailbox: {sent} of {total} messages ({size}).",
+                sent = sent,
+                total = total,
+                size = crate::readable_size(bytes)
+            ),
+            problems,
+            account: None,
+        }))
+    })
+}
+
+/// Keeps the password of a mailbox mail is exported to, in the system's
+/// credential store, where an account for the same mailbox would look too.
+pub fn remember_mailbox_password(mailbox: &Mailbox) -> Result<(), String> {
+    match &mailbox.password {
+        Some(password) => {
+            credentials::store_password(&mailbox.host, mailbox.port, &mailbox.username, password)
+                .map_err(|error| error_chain(&error))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Forgets the password of a mailbox that is no longer a saved destination,
+/// unless the archive in `dir` has an account for that mailbox, whose
+/// password it then is as well.
+pub fn forget_mailbox_password(dir: &PathBuf, host: &str, port: u16, username: &str) {
+    let accounts = Archive::open_read_only(dir)
+        .and_then(|archive| archive.accounts())
+        .unwrap_or_default();
+    let in_use = accounts.iter().any(|account| {
+        !account.is_local()
+            && account.host.eq_ignore_ascii_case(host)
+            && account.port == port
+            && account.username == username
+    });
+    if !in_use {
+        let _ = credentials::delete_password(host, port, username);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

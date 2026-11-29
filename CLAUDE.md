@@ -287,6 +287,17 @@ backslash escapes inside a heredoc do not survive.
   same two choices: it reads them from the app's settings file
   (`imapbro-cli/src/prefs.rs`) and never writes that file. A
   date with slashes can be read two ways, so query text never carries one.
+- Mail is also exported to an IMAP mailbox that is not an account of the
+  archive (`restore::plan_export` / `execute_export`, job
+  `spawn_export_mailbox`, form in `transfer_view/mailbox.rs`). It is restore
+  without the archive's knowledge of the destination: what is there already
+  is told by Message-ID alone, nothing is written to the archive, and the
+  mailbox is never synced. Mail of several accounts goes below a folder per
+  account; hand-picked messages go into one folder. A destination the user
+  asks to keep is an `ExportProfile` in the app's settings, saved once a
+  login has worked; its password is in the credential store under the same
+  entry an account for that mailbox would use, so removing a profile leaves
+  the password alone if the open archive has such an account.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,

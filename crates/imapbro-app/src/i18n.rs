@@ -247,16 +247,22 @@ mod tests {
         names
     }
 
+    /// The texts of every source file in `directory` and below it.
+    fn texts_below(directory: &std::path::Path, used: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                texts_below(&path, used);
+            } else if path.file_name().is_some_and(|name| name != "i18n.rs") {
+                used.extend(texts(&std::fs::read_to_string(path).unwrap()));
+            }
+        }
+    }
+
     fn used_texts() -> BTreeSet<String> {
         let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut used = BTreeSet::new();
-        for entry in std::fs::read_dir(sources).unwrap() {
-            let path = entry.unwrap().path();
-            if path.file_name().is_some_and(|name| name == "i18n.rs") {
-                continue;
-            }
-            used.extend(texts(&std::fs::read_to_string(path).unwrap()));
-        }
+        texts_below(&sources, &mut used);
         used
     }
 
