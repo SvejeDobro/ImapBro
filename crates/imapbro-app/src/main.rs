@@ -2344,83 +2344,57 @@ impl MainView {
     }
 
     /// The question that sits over the window until it is answered.
-    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (hashes, subject) = self.confirm_delete.as_ref()?;
         let several = hashes.len() > 1;
-        let subject = if several {
+        let name = if several {
             SharedString::from(t!("Messages marked: {count}", count = hashes.len()))
         } else if subject.trim().is_empty() {
             SharedString::from(t!("(no subject)"))
         } else {
             subject.clone()
         };
-        Some(
-            div()
-                .id("confirm-delete")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(0., 0., 0., 0.35))
-                .child(
-                    div()
-                        .w(px(480.))
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                            if several {
-                                t!("Delete the marked messages from the archive?")
-                            } else {
-                                t!("Delete the message from the archive?")
-                            },
-                        ))
-                        .child(div().truncate().child(subject))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if several {
-                                    t!("The messages are permanently deleted from the archive \
-                                         and from the disk, and are not archived again. This \
-                                         cannot be undone. Nothing changes on the server.")
-                                } else {
-                                    t!("The message is permanently deleted from the archive \
-                                         and from the disk, and is not archived again. This \
-                                         cannot be undone. Nothing changes on the server.")
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(Button::new("delete-no").label(t!("Cancel")).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete = None;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    Button::new("delete-yes")
-                                        .danger()
-                                        .label(t!("Delete"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.delete_confirmed(cx)),
-                                        ),
-                                ),
-                        ),
-                ),
-        )
+        // Who sent the one message and when, if the list still shows it.
+        let detail = (!several)
+            .then(|| {
+                let list = self.list.read(cx).delegate();
+                let row = list
+                    .rows
+                    .iter()
+                    .find(|row| Some(&row.hash) == hashes.first())?;
+                let sender = row.from.name.clone().or_else(|| row.from.address.clone());
+                let parts: Vec<String> = sender
+                    .into_iter()
+                    .chain(row.date.map(|date| local_time(Some(date))))
+                    .collect();
+                (!parts.is_empty()).then(|| SharedString::from(parts.join(" · ")))
+            })
+            .flatten();
+        Some(dialog::confirm(
+            "confirm-delete",
+            if several {
+                t!("Delete the marked messages from the archive?")
+            } else {
+                t!("Delete the message from the archive?")
+            },
+            Some(dialog::Subject { name, detail }),
+            if several {
+                t!(
+                    "The messages are permanently deleted from the archive and from the disk, and are not archived again. This cannot be undone. Nothing changes on the server."
+                )
+            } else {
+                t!(
+                    "The message is permanently deleted from the archive and from the disk, and is not archived again. This cannot be undone. Nothing changes on the server."
+                )
+            },
+            t!("Delete"),
+            cx.listener(|this, _, _, cx| {
+                this.confirm_delete = None;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| this.delete_confirmed(cx)),
+            cx,
+        ))
     }
 
     /// Fetches the shown message's internet pictures, because the user asked.

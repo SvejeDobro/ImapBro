@@ -18,11 +18,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, hsla, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use imapbro_core::ContentHash;
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Security};
@@ -30,6 +31,8 @@ use imapbro_core::imap::{self, ServerFolder};
 use imapbro_core::search::Query;
 
 use crate::SharedArchive;
+use crate::avatar;
+use crate::dialog::{self, Width};
 use crate::discover::{self, Found};
 use crate::folders::{self, FolderInfo, FolderNode};
 use crate::i18n::t;
@@ -798,8 +801,8 @@ impl AccountsView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(26.))
-                .pl(px(8. + 18. * node.depth as f32))
+                .h(px(30.))
+                .pl(px(12. + 18. * node.depth as f32))
                 .pr_3();
             row = match node.id {
                 // The folders of a local account are only listed: there is
@@ -830,16 +833,11 @@ impl AccountsView {
                         .child(t!("new")),
                 );
             }
-            if node.messages > 0 {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t!("{count} archived", count = node.messages)),
-                );
-            }
-            row
+            row.child(div().flex_none().child(if node.messages > 0 {
+                div().child(node.messages.to_string())
+            } else {
+                div().text_color(muted).child("–")
+            }))
         });
         let list = div()
             .id("account-folders")
@@ -850,11 +848,28 @@ impl AccountsView {
         div()
             .flex_1()
             .min_h_0()
-            .rounded_md()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
             .overflow_hidden()
-            .child(if self.nodes.is_empty() {
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary.opacity(0.6))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_1().child(t!("Folder")))
+                    .child(t!("Messages archived")),
+            )
+            .child(div().flex_1().min_h_0().child(if self.nodes.is_empty() {
                 div()
                     .p_3()
                     .text_sm()
@@ -867,7 +882,7 @@ impl AccountsView {
                     .into_any_element()
             } else {
                 list.overflow_y_scrollbar().into_any_element()
-            })
+            }))
             .into_any_element()
     }
 
@@ -879,31 +894,32 @@ impl AccountsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(t!(
-                "Archived folders ({ticked} of {total})",
-                ticked = self.ticked.len(),
-                total = total
-            )))
+            .child(dialog::section_title(t!("Archived folders")))
             .child(
-                Button::new("tick-all")
-                    .xsmall()
-                    .label(t!("All"))
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!(
+                        "{ticked} of {total}",
+                        ticked = self.ticked.len(),
+                        total = total
+                    )),
+            )
+            .child(
+                dialog::helper("tick-all", t!("All"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.tick_all(true, cx))),
             )
             .child(
-                Button::new("tick-none")
-                    .xsmall()
-                    .label(t!("None"))
+                dialog::helper("tick-none", t!("None"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.tick_all(false, cx))),
             );
         if refresh {
             line = line.child(
-                Button::new("refresh-folders")
-                    .xsmall()
+                dialog::helper("refresh-folders", t!("Refresh from server"))
                     .icon(Icon::new(IconName::RefreshCw))
-                    .label(t!("Refresh from server"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
@@ -911,111 +927,137 @@ impl AccountsView {
         line.into_any_element()
     }
 
-    /// What is running, what went wrong or what was done, left of the buttons.
-    fn render_state(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What is running, what went wrong or what was done, in full, at the
+    /// foot of a pane; nothing while there is nothing to say.
+    fn render_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (text, colour) = match (self.busy, &self.problem, &self.note) {
             (Some(busy), ..) => (busy.into(), cx.theme().muted_foreground),
             (None, Some(problem), _) => (problem.clone(), cx.theme().red),
             (None, None, Some(note)) => (note.clone(), cx.theme().green),
-            (None, None, None) => (SharedString::default(), cx.theme().muted_foreground),
+            (None, None, None) => return None,
         };
-        div()
-            .flex_1()
-            .min_w_0()
-            .text_sm()
-            .text_color(colour)
-            .child(text)
-            .into_any_element()
-    }
-
-    /// The question before an account is removed.
-    fn render_removal(&self, account: &Account, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, messages) = self.removing.filter(|(id, _)| *id == account.id)?;
         Some(
             div()
-                .p_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().red)
+                .flex_none()
                 .text_sm()
-                .child(div().flex_1().min_w_0().child(t!(
-                    "Remove the account {name} from the archive? Messages that are only in this account ({count}) are erased from the archive and from the disk. Nothing changes on the server. This cannot be undone.",
-                    count = messages,
-                    name = account.name
-                )))
-                .child(
-                    Button::new("remove-cancel")
-                        .small()
-                        .label(t!("Cancel"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.removing = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("remove-go")
-                        .small()
-                        .danger()
-                        .label(t!("Remove the account"))
-                        .on_click(cx.listener(|this, _, _, cx| this.remove(cx))),
-                )
+                .text_color(colour)
+                .child(text)
                 .into_any_element(),
         )
+    }
+
+    /// The question before an account is removed, over the screen.
+    fn render_removal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, messages) = self.removing?;
+        let account = self.accounts.iter().find(|account| account.id == id)?;
+        let count = t!("messages only in this account: {count}", count = messages);
+        let detail = if account.is_local() {
+            count
+        } else {
+            format!("{} · {count}", account.username)
+        };
+        Some(dialog::confirm(
+            "remove-account",
+            t!("Remove the account from the archive?"),
+            Some(dialog::Subject {
+                name: account.name.clone().into(),
+                detail: Some(detail.into()),
+            }),
+            t!(
+                "Messages that are only in this account are erased from the archive and from \
+                 the disk. Nothing changes on the server. This cannot be undone."
+            ),
+            t!("Remove the account"),
+            cx.listener(|this, _, _, cx| {
+                this.removing = None;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| this.remove(cx)),
+            cx,
+        ))
+    }
+
+    /// The top of an account's pane: its letter, name and address, and what
+    /// can be done with it.
+    fn render_account_head(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy.is_some();
+        let id = account.id;
+        let red = cx.theme().red;
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(avatar::account(&account.name, &account.username, 40.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(account.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if account.is_local() {
+                                t!("Imported mail").to_owned()
+                            } else {
+                                account.username.clone()
+                            }),
+                    ),
+            );
+        if !account.is_local() {
+            head = head.child(
+                Button::new("account-edit")
+                    .outline()
+                    .icon(Icon::new(IconName::Pencil))
+                    .label(t!("Edit…"))
+                    .tooltip(t!("Name, server and password"))
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.edit_account(id, window, cx)),
+                    ),
+            );
+        }
+        head.child(
+            Button::new("account-remove")
+                .outline()
+                .icon(Icon::new(IconName::Trash).text_color(red))
+                .label(t!("Remove…"))
+                .text_color(red)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
+        )
+        .into_any_element()
     }
 
     /// A local account: what it is, removing it, and the folders it holds.
     /// There is no server, so nothing to edit, refresh or choose for syncing.
     fn render_local_account(&self, account: &Account, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let id = account.id;
         let folders = self.nodes.iter().filter(|node| node.id.is_some()).count();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(account.name.clone()),
-                    )
-                    .child(
-                        Button::new("account-remove")
-                            .small()
-                            .outline()
-                            .icon(Icon::new(IconName::Trash))
-                            .label(t!("Remove…"))
-                            .disabled(self.busy.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("Local account for imported mail; it is never synced.")),
-            )
-            .children(self.render_removal(account, cx))
-            .child(div().h(px(4.)))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("Folders ({total})", total = folders)),
-            )
+            .gap_3()
+            .child(self.render_account_head(account, cx))
+            .child(dialog::hint(
+                t!("Local account for imported mail; it is never synced."),
+                cx,
+            ))
+            .child(dialog::section_title(t!(
+                "Folders ({total})",
+                total = folders
+            )))
             .child(self.render_folders(false, cx))
-            .child(self.render_state(cx))
+            .children(self.render_state(cx))
             .into_any_element()
     }
 
@@ -1023,90 +1065,34 @@ impl AccountsView {
         if account.is_local() {
             return self.render_local_account(account, cx);
         }
-        let muted = cx.theme().muted_foreground;
-        let busy = self.busy.is_some();
-        let id = account.id;
-        let mut details = format!(
-            "{} · {}:{} · {}",
-            account.username,
-            account.host,
-            account.port,
-            security_name(account.security)
-        );
+        let mut tags = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Tag::secondary().child(format!("{}:{}", account.host, account.port)))
+            .child(Tag::secondary().child(security_name(account.security)));
         if account.certificate_pin.is_some() {
-            details.push_str(" · ");
-            details.push_str(t!("only the remembered certificate is accepted"));
+            tags = tags.child(
+                Tag::warning()
+                    .outline()
+                    .child(t!("Only the remembered certificate is accepted")),
+            );
         }
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(account.name.clone()),
-                    )
-                    .child(
-                        Button::new("account-edit")
-                            .small()
-                            .outline()
-                            .icon(Icon::new(IconName::Pencil))
-                            .label(t!("Edit…"))
-                            .tooltip(t!("Name, server and password"))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_account(id, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("account-remove")
-                            .small()
-                            .outline()
-                            .icon(Icon::new(IconName::Trash))
-                            .label(t!("Remove…"))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
-                    ),
-            )
-            .child(div().text_sm().text_color(muted).child(details))
-            .children(self.render_removal(account, cx))
-            .child(div().h(px(4.)))
+            .gap_3()
+            .child(self.render_account_head(account, cx))
+            .child(tags)
             .child(self.render_folders_title(true, cx))
             .child(self.render_folders(true, cx))
-            .child(div().text_xs().text_color(muted).child(t!(
-                "A folder without a tick is no longer downloaded; messages already archived from \
-                 it stay in the archive."
-            )))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_state(cx))
-                    .child(
-                        Button::new("save-folders")
-                            .primary()
-                            .label(t!("Save"))
-                            .disabled(self.busy.is_some() || !self.unsaved())
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    ),
-            )
+            .children(self.render_state(cx))
             .into_any_element()
     }
 
     fn render_new_folders(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let busy = self.busy.is_some();
         let who = self
             .checked
             .as_ref()
@@ -1116,94 +1102,70 @@ impl AccountsView {
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
-                    .text_lg()
+                    .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t!("Add account · step 2: folders")),
             )
-            .child(div().text_sm().text_color(muted).child(t!(
-                "The login for {who} worked. Tick the folders you want to archive; you can \
-                 change the choice later here, in Accounts.",
-                who = who
-            )))
-            .child(div().h(px(4.)))
+            .child(dialog::hint(
+                t!(
+                    "The login for {who} worked. Tick the folders you want to archive; you can \
+                     change the choice later here, in Accounts.",
+                    who = who
+                ),
+                cx,
+            ))
             .child(self.render_folders_title(false, cx))
             .child(self.render_folders(true, cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_state(cx))
-                    .child(
-                        Button::new("account-back")
-                            .label(t!("Back"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pane = Pane::Form;
-                                this.checked = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("account-add")
-                            .primary()
-                            .label(t!("Add account"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
-                    ),
-            )
+            .children(self.render_state(cx))
             .into_any_element()
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let editing = self.editing.is_some();
-        let row = |label: &'static str, field: AnyElement| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(130.))
-                        .flex_none()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(div().flex_1().child(field))
-        };
         let busy = self.busy.is_some();
-        let security = |id: &'static str, value: Security| {
-            let button = Button::new(id)
-                .small()
-                .label(security_name(value))
-                .disabled(busy);
-            if self.security == value {
-                button.primary()
-            } else {
-                button
-            }
-            .on_click(cx.listener(move |this, _, window, cx| this.set_security(value, window, cx)))
-        };
+        let view = cx.entity().downgrade();
+        let security = dialog::segmented(
+            "security",
+            [Security::Tls, Security::StartTls]
+                .into_iter()
+                .map(|value| (security_name(value).into(), self.security == value)),
+            move |index, window, cx| {
+                let value = if index == 0 {
+                    Security::Tls
+                } else {
+                    Security::StartTls
+                };
+                view.update(cx, |this, cx| {
+                    if this.busy.is_none() {
+                        this.set_security(value, window, cx);
+                    }
+                })
+                .ok();
+            },
+            cx,
+        );
 
         let mut form = div()
             .size_full()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                if self.editing.is_some() {
-                    t!("Edit account")
-                } else {
-                    t!("Add account · step 1: login")
-                },
-            ))
-            .child(row(
-                t!("E-mail address:"),
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if self.editing.is_some() {
+                        t!("Edit account")
+                    } else {
+                        t!("Add account · step 1: login")
+                    }),
+            )
+            .child(dialog::field(
+                t!("E-mail address"),
                 div()
                     .flex()
                     .items_center()
@@ -1211,13 +1173,14 @@ impl AccountsView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             // An account is its mailbox; another address is
                             // another account.
                             .child(Input::new(&self.username).disabled(busy || editing)),
                     )
                     .children((!editing).then(|| {
                         Button::new("discover")
-                            .small()
+                            .outline()
                             .icon(Icon::new(IconName::Search))
                             .label(t!("Find server"))
                             .tooltip(t!(
@@ -1227,52 +1190,49 @@ impl AccountsView {
                             ))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx)))
-                    }))
-                    .into_any_element(),
+                    })),
             ))
-            .child(row(
-                t!("Password:"),
-                Input::new(&self.password)
-                    .mask_toggle()
-                    .disabled(busy)
-                    .into_any_element(),
+            .child(dialog::field(
+                t!("Password"),
+                Input::new(&self.password).mask_toggle().disabled(busy),
             ))
-            .child(row(
-                t!("IMAP server:"),
-                Input::new(&self.host).disabled(busy).into_any_element(),
+            .child(dialog::field(
+                t!("IMAP server"),
+                Input::new(&self.host).disabled(busy),
             ))
-            .child(row(
-                t!("Connection security:"),
+            .child(dialog::field(
+                t!("Connection security"),
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(security("security-tls", Security::Tls))
-                    .child(security("security-starttls", Security::StartTls))
-                    .child(div().ml_2().text_sm().text_color(muted).child(t!("Port:")))
+                    .gap_3()
+                    .child(security)
+                    .child(div().text_sm().text_color(muted).child(t!("Port")))
                     .child(
                         div()
                             .w(px(80.))
                             .child(Input::new(&self.port).disabled(busy)),
+                    ),
+            ))
+            .child(dialog::field(
+                t!("Account name"),
+                Input::new(&self.name).disabled(busy),
+            ))
+            .child(dialog::hint(
+                if editing {
+                    t!(
+                        "Leave the password empty to keep the saved one. The changes are saved \
+                         only after a login with them has worked."
                     )
-                    .into_any_element(),
-            ))
-            .child(row(
-                t!("Account name:"),
-                Input::new(&self.name).disabled(busy).into_any_element(),
-            ))
-            .child(div().text_xs().text_color(muted).child(if editing {
-                t!(
-                    "Leave the password empty to keep the saved one. The changes are saved \
-                     only after a login with them has worked."
-                )
-            } else {
-                t!(
-                    "The password is stored in the system's credential store, not in the \
-                     archive. After a successful login you choose the folders to archive; the \
-                     account is added only then."
-                )
-            }));
+                } else {
+                    t!(
+                        "The password is stored in the system's credential store, not in the \
+                         archive. After a successful login you choose the folders to archive; \
+                         the account is added only then."
+                    )
+                },
+                cx,
+            ));
 
         if let Some(fingerprint) = self.untrusted {
             form = form.child(
@@ -1281,7 +1241,7 @@ impl AccountsView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .rounded_md()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(cx.theme().yellow)
                     .text_sm()
@@ -1295,42 +1255,16 @@ impl AccountsView {
                          server and you trust it, ImapBro will accept only this certificate for \
                          this account."
                     ))
-                    .child(div().text_xs().text_color(muted).child(t!(
-                        "SHA-256 fingerprint: {fingerprint}",
-                        fingerprint = fingerprint
-                    ))),
+                    .child(dialog::hint(
+                        t!(
+                            "SHA-256 fingerprint: {fingerprint}",
+                            fingerprint = fingerprint
+                        ),
+                        cx,
+                    )),
             );
         }
-        let go = match (self.untrusted.is_some(), editing) {
-            (true, false) => t!("Trust the certificate and continue"),
-            (false, false) => t!("Check the login and continue"),
-            (true, true) => t!("Trust the certificate and save"),
-            (false, true) => t!("Check the login and save"),
-        };
-        form.child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_state(cx))
-                    .children(self.editing.map(|id| {
-                        Button::new("edit-cancel")
-                            .label(t!("Cancel"))
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.select_account(id, cx)),
-                            )
-                    }))
-                    .child(
-                        Button::new("account-check")
-                            .primary()
-                            .label(go)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
-                    ),
-            )
-            .into_any_element()
+        form.children(self.render_state(cx)).into_any_element()
     }
 }
 
@@ -1339,39 +1273,39 @@ impl Render for AccountsView {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
 
-        let mut accounts = div().flex_1().min_h_0().flex().flex_col().gap_0p5();
+        let mut accounts = div().flex_1().min_h_0().flex().flex_col().gap_1();
         for account in &self.accounts {
             let id = account.id;
             let mut row = div()
                 .id(SharedString::from(format!("account-{id}")))
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .p_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(8.))
                 .cursor_pointer()
+                .child(avatar::account(&account.name, &account.username, 28.))
                 .child(
                     div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(account.name.clone()),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(account.name.clone()),
+                        )
+                        .child(div().truncate().text_xs().text_color(muted).child(
+                            if account.is_local() {
+                                t!("Imported mail").to_owned()
+                            } else {
+                                account.username.clone()
+                            },
+                        )),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.select_account(id, cx)));
-            if account.is_local() {
-                row = row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t!("Imported mail")),
-                );
-            } else if account.username != account.name {
-                row = row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(account.username.clone()),
-                );
-            }
             row = if self.pane == Pane::Account(id) {
                 row.bg(cx.theme().list_active)
             } else {
@@ -1382,16 +1316,19 @@ impl Render for AccountsView {
         if self.accounts.is_empty() {
             accounts = accounts.child(
                 div()
-                    .px_2()
-                    .py_1()
+                    .p_2()
                     .text_sm()
                     .text_color(muted)
                     .child(t!("The archive has no accounts yet.")),
             );
         }
 
+        let shown = match self.pane {
+            Pane::Account(id) => self.accounts.iter().find(|account| account.id == id),
+            _ => None,
+        };
         let pane = match self.pane {
-            Pane::Account(id) => match self.accounts.iter().find(|account| account.id == id) {
+            Pane::Account(_) => match shown {
                 Some(account) => self.render_account(account, cx),
                 None => div().into_any_element(),
             },
@@ -1400,87 +1337,115 @@ impl Render for AccountsView {
         };
         let adding = matches!(self.pane, Pane::Form | Pane::NewFolders) && self.editing.is_none();
 
-        let card = div()
-            .w(px(880.))
-            .h(px(600.))
-            .max_w_full()
-            .max_h_full()
+        let panes = div()
+            .size_full()
             .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
             .child(
                 div()
+                    .w(px(260.))
+                    .flex_none()
+                    .p_2()
                     .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .border_r_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
+                    .bg(cx.theme().secondary.opacity(0.45))
+                    .child(accounts)
                     .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Accounts")),
-                    )
-                    .child(
-                        Button::new("accounts-close")
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("Close"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Closed))),
+                        Button::new("account-new")
+                            .outline()
+                            .icon(Icon::new(IconName::Plus))
+                            .label(t!("Add account"))
+                            .disabled(busy || adding)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_form(window, cx)),
+                            ),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(240.))
-                            .flex_none()
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_sm()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().secondary.opacity(0.45))
-                            .child(accounts)
-                            .child({
-                                let button = Button::new("account-new")
-                                    .icon(Icon::new(IconName::Plus))
-                                    .label(t!("Add account"))
-                                    .disabled(busy || adding)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_form(window, cx)
-                                    }));
-                                if adding { button } else { button.primary() }
-                            }),
-                    )
-                    .child(div().flex_1().min_w_0().p_4().child(pane)),
-            );
+            .child(div().flex_1().min_w_0().p(px(dialog::PADDING)).child(pane));
 
+        let mut frame = dialog::frame("accounts", Width::L, IconName::Users, t!("Accounts"))
+            .on_close(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Closed)))
+            .close_disabled(busy)
+            .height(600.)
+            .panes(panes);
+        // The footer belongs to what the right pane shows.
+        match self.pane {
+            Pane::Account(_) if shown.is_some_and(|account| !account.is_local()) => {
+                frame = frame
+                    .note(t!(
+                        "A folder without a tick is no longer downloaded; messages already \
+                         archived from it stay in the archive."
+                    ))
+                    .action(
+                        Button::new("save-folders")
+                            .primary()
+                            .label(t!("Save"))
+                            .disabled(busy || !self.unsaved())
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    );
+            }
+            Pane::Account(_) => {}
+            Pane::Form => {
+                let editing = self.editing.is_some();
+                let go = match (self.untrusted.is_some(), editing) {
+                    (true, false) => t!("Trust the certificate and continue"),
+                    (false, false) => t!("Check the login and continue"),
+                    (true, true) => t!("Trust the certificate and save"),
+                    (false, true) => t!("Check the login and save"),
+                };
+                if let Some(id) = self.editing {
+                    frame = frame.action(
+                        Button::new("edit-cancel")
+                            .outline()
+                            .label(t!("Cancel"))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.select_account(id, cx)),
+                            ),
+                    );
+                }
+                frame = frame.action(
+                    Button::new("account-check")
+                        .primary()
+                        .label(go)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
+                );
+            }
+            Pane::NewFolders => {
+                frame = frame
+                    .action(
+                        Button::new("account-back")
+                            .outline()
+                            .label(t!("Back"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pane = Pane::Form;
+                                this.checked = None;
+                                cx.notify();
+                            })),
+                    )
+                    .action(
+                        Button::new("account-add")
+                            .primary()
+                            .label(t!("Add account"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+                    );
+            }
+        }
+
+        // The question about removing an account stands over the screen.
         div()
-            .id("accounts")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+            .child(frame)
+            .children(self.render_removal(cx))
     }
 }
 

@@ -585,7 +585,7 @@ pub fn confirm(
     on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let red = cx.theme().red;
     let border = cx.theme().border;
     let mut text = div().flex_1().min_w_0().flex().flex_col().gap_3().child(
@@ -689,4 +689,5 @@ pub fn confirm(
         .justify_center()
         .bg(hsla(0., 0., 0., 0.35))
         .child(card)
+        .into_any_element()
 }
