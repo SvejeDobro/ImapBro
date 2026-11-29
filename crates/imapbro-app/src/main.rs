@@ -11,6 +11,7 @@ mod folders;
 mod i18n;
 mod images;
 mod jobs;
+mod log_view;
 mod page;
 mod restore_view;
 mod settings;
@@ -31,7 +32,7 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -53,6 +54,7 @@ use crate::archive_view::{ArchiveEvent, ArchiveView};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
+use crate::log_view::{LogEvent, LogView};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::settings::{Settings, WindowPlace};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -902,6 +904,11 @@ struct MainView {
     /// The settings screen, while it is open over the window.
     settings_view: Option<Entity<SettingsView>>,
     _settings_subscription: Option<Subscription>,
+    /// The sync log, while it is open over the window.
+    log_view: Option<Entity<LogView>>,
+    _log_subscription: Option<Subscription>,
+    /// The "About" card is open over the window.
+    about: bool,
     /// The import and export screen, while it is open over the window.
     transfer: Option<Entity<TransferView>>,
     _transfer_subscription: Option<Subscription>,
@@ -1009,6 +1016,9 @@ impl MainView {
             _archive_subscription: None,
             settings_view: None,
             _settings_subscription: None,
+            log_view: None,
+            _log_subscription: None,
+            about: false,
             transfer: None,
             _transfer_subscription: None,
             pending,
@@ -1072,6 +1082,8 @@ impl MainView {
             || self.account_form.is_some()
             || self.archive_view.is_some()
             || self.settings_view.is_some()
+            || self.log_view.is_some()
+            || self.about
             || self.transfer.is_some()
             || self.confirm_delete.is_some();
         if busy {
@@ -1376,6 +1388,81 @@ impl MainView {
             }));
         self.restore = Some(view);
         cx.notify();
+    }
+
+    /// Opens the log of syncs, as it is now.
+    fn open_log(&mut self, cx: &mut Context<Self>) {
+        if self.log_view.is_some() {
+            return;
+        }
+        let view = cx.new(|_| LogView::new(&self.archive));
+        self._log_subscription = Some(cx.subscribe(&view, |this, _, event: &LogEvent, cx| {
+            let LogEvent::Closed = event;
+            this.log_view = None;
+            this._log_subscription = None;
+            cx.notify();
+        }));
+        self.log_view = Some(view);
+        cx.notify();
+    }
+
+    /// What the app is, over the window.
+    fn render_about(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.about {
+            return None;
+        }
+        Some(
+            div()
+                .id("about")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+                .child(
+                    div()
+                        .w(px(380.))
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(brand::mark(64., cx.theme().mode.is_dark()))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("ImapBro"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!(
+                                    "Version {version}",
+                                    version = env!("CARGO_PKG_VERSION")
+                                )),
+                        )
+                        .child(
+                            div().pt_3().child(
+                                Button::new("about-close").label(t!("Close")).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.about = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                        ),
+                ),
+        )
     }
 
     /// Opens the settings screen. It only changes settings, so it may open
@@ -2038,6 +2125,8 @@ impl MainView {
             && self.account_form.is_none()
             && self.archive_view.is_none()
             && self.settings_view.is_none()
+            && self.log_view.is_none()
+            && !self.about
             && self.transfer.is_none()
             && self.confirm_delete.is_none()
             && !self.page_covered
@@ -3248,13 +3337,61 @@ impl Render for MainView {
             .child(
                 TitleBar::new()
                     .h(px(brand::TITLE_BAR_HEIGHT))
+                    // The mark is the app's own menu. Like the cog, it
+                    // occludes so that Windows leaves it its clicks.
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(brand::mark(20., cx.theme().mode.is_dark()))
-                            .child(self.title.clone()),
+                        div().flex_none().occlude().child(
+                            Button::new("app-menu")
+                                .ghost()
+                                .small()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(brand::mark(20., cx.theme().mode.is_dark()))
+                                        .child("ImapBro")
+                                        .child(
+                                            Icon::new(assets::IconName::ChevronDown)
+                                                .xsmall()
+                                                .text_color(cx.theme().muted_foreground),
+                                        ),
+                                )
+                                .dropdown_menu({
+                                    let view = cx.entity().downgrade();
+                                    move |menu, _, _| {
+                                        let log = view.clone();
+                                        let about = view.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(t!("Sync log"))
+                                                .icon(Icon::new(assets::IconName::ScrollText))
+                                                .on_click(move |_, _, cx| {
+                                                    log.update(cx, |this, cx| this.open_log(cx))
+                                                        .ok();
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(t!("Help"))
+                                                .icon(Icon::new(
+                                                    assets::IconName::CircleQuestionMark,
+                                                ))
+                                                .on_click(|_, _, cx| brand::open_help(cx)),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(t!("About ImapBro"))
+                                                .icon(Icon::new(assets::IconName::Info))
+                                                .on_click(move |_, _, cx| {
+                                                    about
+                                                        .update(cx, |this, cx| {
+                                                            this.about = true;
+                                                            cx.notify();
+                                                        })
+                                                        .ok();
+                                                }),
+                                        )
+                                    }
+                                }),
+                        ),
                     )
                     // On the right, before the window's own buttons.
                     .child(
@@ -3337,13 +3474,6 @@ impl Render for MainView {
                                     })),
                             )
                             .child(
-                                Button::new("help")
-                                    .ghost()
-                                    .icon(Icon::new(assets::IconName::CircleQuestionMark))
-                                    .tooltip(t!("Help"))
-                                    .on_click(|_, _, cx| brand::open_help(cx)),
-                            )
-                            .child(
                                 Button::new("archive")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::HardDrive))
@@ -3419,6 +3549,8 @@ impl Render for MainView {
             .children(self.account_form.clone())
             .children(self.archive_view.clone())
             .children(self.settings_view.clone())
+            .children(self.log_view.clone())
+            .children(self.render_about(cx))
             .children(self.transfer.clone())
     }
 }

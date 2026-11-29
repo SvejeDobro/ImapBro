@@ -1,7 +1,6 @@
 //! The archive screen, drawn over the window: where the archive is and how
-//! big, moving it somewhere else, checking it, and how recent syncs went.
+//! big, moving it somewhere else, and checking it.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use futures::StreamExt as _;
@@ -12,18 +11,15 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Task, Window, div, hsla, px,
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Task,
+    Window, div, hsla, px,
 };
-use imapbro_core::archive::{Stats, SyncRun};
+use imapbro_core::archive::Stats;
 
 use crate::i18n::t;
 use crate::jobs::{self, MoveStep, VerifyStep};
-use crate::{NO_OPEN_VARIABLE, SharedArchive, local_time, readable_size};
-
-/// How many syncs the log shows.
-const RUNS_SHOWN: u32 = 60;
+use crate::{NO_OPEN_VARIABLE, SharedArchive, readable_size};
 
 pub enum ArchiveEvent {
     Closed,
@@ -51,8 +47,6 @@ pub struct ArchiveView {
     archive: SharedArchive,
     stats: Option<Stats>,
     disk_bytes: Option<u64>,
-    runs: Vec<SyncRun>,
-    account_names: HashMap<i64, SharedString>,
     destination: Entity<InputState>,
     /// The folder of another archive to open or make.
     other: Entity<InputState>,
@@ -67,41 +61,6 @@ pub struct ArchiveView {
 }
 
 impl EventEmitter<ArchiveEvent> for ArchiveView {}
-
-/// How long something took, in a few characters.
-fn duration(seconds: i64) -> String {
-    match seconds.max(0) {
-        seconds if seconds < 60 => format!("{seconds} s"),
-        seconds if seconds < 3600 => format!("{} min {} s", seconds / 60, seconds % 60),
-        seconds => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
-    }
-}
-
-/// How a sync ended, in the user's words, and whether that is good news.
-fn outcome(run: &SyncRun) -> (String, bool) {
-    if let Some(error) = &run.error {
-        return (t!("Failed: {error}", error = error), false);
-    }
-    let mut parts = Vec::new();
-    if run.cancelled {
-        parts.push(t!("Cancelled").to_owned());
-    } else if run.failed_folders == 0 {
-        parts.push(t!("Succeeded").to_owned());
-    }
-    if run.failed_folders > 0 {
-        parts.push(t!(
-            "Folders with errors: {count}",
-            count = run.failed_folders
-        ));
-    }
-    if run.flags_changed > 0 {
-        parts.push(t!("flag changes: {count}", count = run.flags_changed));
-    }
-    if run.gone > 0 {
-        parts.push(t!("deleted on the server: {count}", count = run.gone));
-    }
-    (parts.join(" · "), !run.cancelled && run.failed_folders == 0)
-}
 
 impl ArchiveView {
     pub fn new(
@@ -119,8 +78,6 @@ impl ArchiveView {
             archive,
             stats: None,
             disk_bytes: None,
-            runs: Vec::new(),
-            account_names: HashMap::new(),
             destination,
             other,
             confirming: None,
@@ -138,13 +95,6 @@ impl ArchiveView {
         let archive = self.archive.borrow();
         self.stats = archive.stats().ok();
         self.disk_bytes = archive.disk_bytes().ok();
-        self.runs = archive.sync_runs(RUNS_SHOWN).unwrap_or_default();
-        self.account_names = archive
-            .accounts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|account| (account.id, account.name.into()))
-            .collect();
     }
 
     /// Asks the window to show the archive in the folder that was typed, or
@@ -329,89 +279,6 @@ impl ArchiveView {
             }
         }));
         cx.notify();
-    }
-
-    fn render_runs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        if self.runs.is_empty() {
-            return div()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("No syncs have been recorded yet."))
-                .into_any_element();
-        }
-        let cell = |width: f32| div().w(px(width)).flex_none();
-        let mut table = div()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .px_3()
-                    .py_1()
-                    .bg(cx.theme().secondary)
-                    .text_xs()
-                    .text_color(muted)
-                    .child(cell(130.).child(t!("Started")))
-                    .child(cell(190.).child(t!("Account")))
-                    .child(cell(90.).child(t!("New messages")))
-                    .child(cell(80.).child(t!("Duration")))
-                    .child(div().flex_1().child(t!("Outcome"))),
-            );
-        for run in &self.runs {
-            let (text, good) = outcome(run);
-            let name = self
-                .account_names
-                .get(&run.account_id)
-                .cloned()
-                .unwrap_or_else(|| t!("account {id}", id = run.account_id).into());
-            table = table.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(cell(130.).child(local_time(Some(run.started_at))))
-                    .child(cell(190.).truncate().child(name))
-                    .child(cell(90.).child(run.fetched.to_string()))
-                    .child(
-                        cell(80.)
-                            .text_color(muted)
-                            .child(duration(run.finished_at - run.started_at)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Icon::new(if good {
-                                    IconName::CircleCheck
-                                } else {
-                                    IconName::CircleAlert
-                                })
-                                .small()
-                                .text_color(if good {
-                                    cx.theme().green
-                                } else {
-                                    cx.theme().red
-                                }),
-                            )
-                            .child(div().flex_1().min_w_0().child(text)),
-                    ),
-            );
-        }
-        table.into_any_element()
     }
 }
 
@@ -694,9 +561,7 @@ impl Render for ArchiveView {
                         .into_any_element(),
                 ),
                 _ => None,
-            })
-            .child(section(t!("Recent syncs")))
-            .child(self.render_runs(cx));
+            });
 
         let card = div()
             .w(px(940.))
@@ -749,55 +614,5 @@ impl Render for ArchiveView {
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
             .child(card)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SyncRun, duration, outcome};
-
-    #[test]
-    fn durations_are_short_to_read() {
-        assert_eq!(duration(0), "0 s");
-        assert_eq!(duration(59), "59 s");
-        assert_eq!(duration(135), "2 min 15 s");
-        assert_eq!(duration(3 * 3600 + 120), "3 h 2 min");
-        assert_eq!(duration(-5), "0 s");
-    }
-
-    #[test]
-    fn a_sync_is_good_news_only_if_all_of_it_went_through() {
-        let run = SyncRun {
-            fetched: 5,
-            ..SyncRun::default()
-        };
-        assert_eq!(outcome(&run), ("Succeeded".to_owned(), true));
-        let changed = SyncRun {
-            flags_changed: 2,
-            gone: 1,
-            ..run.clone()
-        };
-        assert_eq!(
-            outcome(&changed).0,
-            "Succeeded · flag changes: 2 · deleted on the server: 1"
-        );
-        let cancelled = SyncRun {
-            cancelled: true,
-            ..run.clone()
-        };
-        assert_eq!(outcome(&cancelled), ("Cancelled".to_owned(), false));
-        let partly = SyncRun {
-            failed_folders: 2,
-            ..run.clone()
-        };
-        assert_eq!(
-            outcome(&partly),
-            ("Folders with errors: 2".to_owned(), false)
-        );
-        let refused = SyncRun {
-            error: Some("odbijeno".to_owned()),
-            ..run
-        };
-        assert_eq!(outcome(&refused), ("Failed: odbijeno".to_owned(), false));
     }
 }

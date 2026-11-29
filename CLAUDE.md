@@ -220,7 +220,7 @@ backslash escapes inside a heredoc do not survive.
   sends only the address's domain: to the domain's own autoconfig, to
   Mozilla's provider list, and as connection attempts to `imap.`/`mail.`.
 - Every sync of an account ends with `Event::SyncFinished`, well or badly;
-  the `sync_runs` table is the log the app's "Arhiva" screen shows. It is a
+  the `sync_runs` table is the log the app shows (`log_view.rs`). It is a
   record for the user only: nothing reads it to decide anything.
 - Moving an archive (`jobs::spawn_move_archive`) never works on the original:
   `Archive::copy_to` copies the packs and writes the database with `VACUUM
@@ -248,7 +248,8 @@ backslash escapes inside a heredoc do not survive.
 - What the user sets about the app itself is on the settings screen
   (`settings_view.rs`), opened by the cog in the title bar: appearance,
   language, and syncing by the clock for the open archive. The "Archive"
-  screen is about the archive only. A control in the title bar must
+  screen is about the archive only. The mark in the title bar is the app's
+  own menu: the sync log, help, and "About". A control in the title bar must
   `occlude()`, or Windows takes its click for a drag of the window; a posted
   click from `drive.ps1` does not show that, an `rclick` does.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
