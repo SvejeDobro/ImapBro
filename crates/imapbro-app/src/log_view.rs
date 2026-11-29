@@ -93,7 +93,7 @@ impl LogView {
             .flex_col()
             .rounded_md()
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(dialog::edge(cx))
             .text_sm()
             .child(
                 div()
@@ -125,7 +125,7 @@ impl LogView {
                     .px_3()
                     .py_1()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(dialog::edge(cx))
                     .child(cell(130.).child(local_time(Some(run.started_at))))
                     .child(cell(190.).truncate().child(name))
                     .child(cell(90.).child(run.fetched.to_string()))

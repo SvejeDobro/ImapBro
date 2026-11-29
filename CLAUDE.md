@@ -195,6 +195,13 @@ backslash escapes inside a heredoc do not survive.
   controls in it are the default size, `small` only for helpers, never
   `xsmall`. A body's height is never a percentage: the card's own height
   follows the content, so the scrolled element is a flex item that shrinks.
+  On a dark theme a card is a step lighter than the window
+  (`dialog::surface`) and its lines lighter with it (`dialog::edge`): use
+  those two inside a screen, not the theme's `background` and `border`.
+- A sync the user starts shows its progress as such a screen; its cross only
+  puts the screen away, and the sync goes on with the bar at the bottom of
+  the window saying how far it is. A sync that starts by itself shows only
+  that bar.
 - Colours come from gpui-kit's theme; ours are one accent
   (`theme::ACCENT`, lighter on dark) and light or dark by the user's choice
   or the system's. Change the look only through `theme::set`: it reloads the

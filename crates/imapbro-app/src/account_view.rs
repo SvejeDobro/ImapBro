@@ -852,7 +852,7 @@ impl AccountsView {
             .flex_col()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(dialog::edge(cx))
             .overflow_hidden()
             .child(
                 div()
@@ -862,7 +862,7 @@ impl AccountsView {
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(dialog::edge(cx))
                     .bg(cx.theme().secondary.opacity(0.6))
                     .text_xs()
                     .text_color(muted)
@@ -1350,7 +1350,7 @@ impl Render for AccountsView {
                     .gap_2()
                     .text_sm()
                     .border_r_1()
-                    .border_color(cx.theme().border)
+                    .border_color(dialog::edge(cx))
                     .bg(cx.theme().secondary.opacity(0.45))
                     .child(accounts)
                     .child(

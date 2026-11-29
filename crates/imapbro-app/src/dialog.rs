@@ -10,9 +10,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, hsla, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
 use crate::i18n::t;
@@ -36,6 +36,35 @@ impl Width {
             Self::L => 920.,
         }
     }
+}
+
+/// What dims the window behind a screen.
+pub fn scrim() -> Hsla {
+    hsla(0., 0., 0., 0.6)
+}
+
+/// How much lighter than the window a screen is on a dark theme, where a
+/// shadow does not show and the scrim alone leaves the two alike.
+const LIFT: f32 = 0.07;
+
+/// The colour of a screen's card. On a light theme it is the window's own;
+/// on a dark one it is a step lighter, so the card stands off the window.
+pub fn surface(cx: &App) -> Hsla {
+    let mut colour = cx.theme().background;
+    if cx.theme().mode.is_dark() {
+        colour.l = (colour.l + LIFT).min(1.);
+    }
+    colour
+}
+
+/// The line around a card and between its parts; on a dark theme lighter
+/// than the theme's, for the same reason.
+pub fn edge(cx: &App) -> Hsla {
+    let mut colour = cx.theme().border;
+    if cx.theme().mode.is_dark() {
+        colour.l = (colour.l + LIFT).min(1.);
+    }
+    colour
 }
 
 /// The room around what a body holds.
@@ -143,7 +172,7 @@ impl Frame {
 
 impl RenderOnce for Frame {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let border = cx.theme().border;
+        let border = edge(cx);
         let mut header = div()
             .flex_none()
             .h(px(56.))
@@ -194,7 +223,7 @@ impl RenderOnce for Frame {
             .rounded(px(12.))
             .border_1()
             .border_color(border)
-            .bg(cx.theme().background)
+            .bg(surface(cx))
             .shadow_2xl()
             .overflow_hidden()
             .child(header)
@@ -267,7 +296,7 @@ impl RenderOnce for Frame {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
+            .bg(scrim())
             .child(card)
     }
 }
@@ -461,7 +490,7 @@ pub fn radio_card(
     if chosen {
         card.border_color(accent).bg(cx.theme().list_active)
     } else {
-        card.border_color(cx.theme().border)
+        card.border_color(edge(cx))
     }
 }
 
@@ -504,7 +533,7 @@ pub fn group(cx: &App) -> Div {
         .flex_col()
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(edge(cx))
 }
 
 /// A row of a [`group`]: what is set, with an optional description, at the
@@ -541,7 +570,7 @@ pub fn group_row(
     if first {
         row
     } else {
-        row.border_t_1().border_color(cx.theme().border)
+        row.border_t_1().border_color(edge(cx))
     }
 }
 
@@ -557,7 +586,7 @@ pub fn tile(label: impl Into<SharedString>, value: impl Into<SharedString>, cx: 
         .gap_1()
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(edge(cx))
         .child(hint(label, cx))
         .child(
             div()
@@ -589,7 +618,7 @@ pub fn confirm(
     cx: &App,
 ) -> AnyElement {
     let red = cx.theme().red;
-    let border = cx.theme().border;
+    let border = edge(cx);
     let mut text = div().flex_1().min_w_0().flex().flex_col().gap_3().child(
         div()
             .min_h(px(36.))
@@ -633,7 +662,7 @@ pub fn confirm(
         .rounded(px(12.))
         .border_1()
         .border_color(border)
-        .bg(cx.theme().background)
+        .bg(surface(cx))
         .shadow_2xl()
         .overflow_hidden()
         .child(
@@ -689,7 +718,7 @@ pub fn confirm(
         .flex()
         .items_center()
         .justify_center()
-        .bg(hsla(0., 0., 0., 0.35))
+        .bg(scrim())
         .child(card)
         .into_any_element()
 }

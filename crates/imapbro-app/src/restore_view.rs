@@ -8,16 +8,16 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::*;
 use imapbro_core::archive::{Account, Scope};
 use imapbro_core::restore::Request;
 
+use crate::dialog::{self, Width};
 use crate::folders::FolderNode;
 use crate::i18n::t;
 use crate::jobs::{self, JobUpdate, PlanRow};
-use crate::{account_label, readable_size};
+use crate::{account_label, avatar, readable_size};
 
 pub enum RestoreEvent {
     /// The user is done with the screen.
@@ -381,32 +381,6 @@ impl RestoreView {
         cx.notify();
     }
 
-    /// A row of buttons of which one is chosen.
-    fn choice<T: Copy + PartialEq + 'static>(
-        &self,
-        prefix: &'static str,
-        options: Vec<(T, SharedString)>,
-        chosen: T,
-        set: fn(&mut Self, T),
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut row = div().flex().flex_wrap().gap_2();
-        for (index, (value, label)) in options.into_iter().enumerate() {
-            let mut button = Button::new(SharedString::from(format!("{prefix}-{index}")))
-                .label(label)
-                .disabled(self.working)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    set(this, value);
-                    this.changed(cx);
-                }));
-            if value == chosen {
-                button = button.primary();
-            }
-            row = row.child(button);
-        }
-        row
-    }
-
     /// A row of a tree: something to click, indented by its depth.
     fn tree_row(
         &self,
@@ -419,10 +393,10 @@ impl RestoreView {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(28.))
-            .pl(px(8. + 20. * depth as f32))
-            .pr_2()
-            .rounded_sm()
+            .h(px(30.))
+            .pl(px(10. + 20. * depth as f32))
+            .pr_3()
+            .rounded(px(6.))
             .hover(|style| style.bg(cx.theme().secondary))
     }
 
@@ -439,36 +413,43 @@ impl RestoreView {
         cx: &mut Context<Self>,
     ) -> Div {
         let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().primary;
         let mut list = div()
             .flex()
             .flex_col()
             .p_1()
             .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md();
+            .border_color(dialog::edge(cx))
+            .rounded(px(8.))
+            .text_sm();
         for account in &self.accounts {
             if !with_folders && account.is_local() {
                 continue;
             }
             let id = account.id;
             let is_chosen = Some(id) == chosen;
-            let mark = if is_chosen {
-                gpui_kit::assets::IconName::CircleDot
-            } else {
-                gpui_kit::assets::IconName::Circle
-            };
+            let mark = div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(if is_chosen {
+                    accent
+                } else {
+                    muted.opacity(0.6)
+                })
+                .children(is_chosen.then(|| div().size(px(8.)).rounded_full().bg(accent)));
             let mut name = div().flex_1().truncate().child(account_label(account));
             if is_chosen {
-                name = name.font_weight(FontWeight::SEMIBOLD);
+                name = name.font_weight(FontWeight::MEDIUM);
             }
             let mut row = self
                 .tree_row(SharedString::from(format!("{prefix}-{id}")), 0, cx)
-                .child(Icon::new(mark).small().text_color(if is_chosen {
-                    cx.theme().foreground
-                } else {
-                    muted
-                }))
-                .child(Icon::new(gpui_kit::assets::IconName::Mailbox).small())
+                .child(mark)
+                .child(avatar::account(&account.name, &account.username, 20.))
                 .child(name);
             if !self.working {
                 row = row
@@ -532,22 +513,15 @@ impl RestoreView {
                     .child(Icon::new(folder.role.icon()).small())
                     .child(div().flex_1().truncate().child(folder.name.clone()));
                 if folder.id.is_some() {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(t!("{count} messages", count = folder.messages)),
-                    );
+                    row = row.child(div().flex_none().child(folder.messages.to_string()));
                 }
                 row.into_any_element()
             })
             .collect()
     }
 
-    /// All-or-nothing buttons and a count for the folder tree.
+    /// The title of the folder tree: how many are chosen, and all or none.
     fn render_folder_tools(&self, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
         let folders = self.source_folders();
         let all: BTreeSet<String> = folders
             .iter()
@@ -559,11 +533,20 @@ impl RestoreView {
             .flex()
             .items_center()
             .gap_2()
+            .child(dialog::section_title(t!("What is restored")))
             .child(
-                Button::new("folders-all")
-                    .small()
-                    .ghost()
-                    .label(t!("Select all"))
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!(
+                        "folders: {chosen} of {total}",
+                        chosen = self.chosen.len(),
+                        total = total
+                    )),
+            )
+            .child(
+                dialog::helper("folders-all", t!("Select all"))
                     .disabled(self.working)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.chosen = all.clone();
@@ -571,33 +554,34 @@ impl RestoreView {
                     })),
             )
             .child(
-                Button::new("folders-none")
-                    .small()
-                    .ghost()
-                    .label(t!("Clear all"))
+                dialog::helper("folders-none", t!("Clear all"))
                     .disabled(self.working)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chosen.clear();
                         this.changed(cx);
                     })),
             )
-            .child(div().text_sm().text_color(muted).child(t!(
-                "Folders selected: {chosen} of {total}. Junk and trash are not selected until you tick them yourself.",
-                chosen = self.chosen.len(),
-                total = total
-            )))
+    }
+
+    /// How many messages a fresh plan would restore, and their size; `None`
+    /// while there is no plan to run.
+    fn runnable(&self) -> Option<(u64, u64)> {
+        let rows = self.plan.as_ref()?;
+        let total: u64 = rows.iter().map(|row| row.to_restore).sum();
+        let bytes: u64 = rows.iter().map(|row| row.bytes).sum();
+        (!self.plan_is_stale() && total > 0).then_some((total, bytes))
     }
 
     fn render_plan(&self, rows: &[PlanRow], cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let total: u64 = rows.iter().map(|row| row.to_restore).sum();
-        let bytes: u64 = rows.iter().map(|row| row.bytes).sum();
         let mut table = div()
             .flex()
             .flex_col()
             .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md();
+            .border_color(dialog::edge(cx))
+            .rounded(px(8.))
+            .text_sm();
         if rows.is_empty() {
             table = table.child(
                 div()
@@ -613,7 +597,7 @@ impl RestoreView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&field.input).small().disabled(self.working)),
+                        .child(Input::new(&field.input).disabled(self.working)),
                 ),
                 None => destination.child(row.destination.clone()),
             };
@@ -621,67 +605,61 @@ impl RestoreView {
                 destination = destination.child(
                     div()
                         .flex_none()
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted)
                         .child(t!("new folder")),
                 );
             }
-            table = table.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().w(px(220.)).flex_none().child(row.source.clone()))
-                    .child(div().flex_none().text_color(muted).child("→"))
-                    .child(destination)
-                    .child(div().w(px(230.)).flex_none().child(t!(
-                        "to restore: {count} ({size})",
-                        count = row.to_restore,
-                        size = readable_size(row.bytes)
-                    )))
-                    .child(
-                        div()
-                            .w(px(150.))
-                            .flex_none()
-                            .text_color(muted)
-                            .child(t!("already there: {count}", count = row.already_there)),
-                    ),
-            );
+            let line = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .child(
+                    div()
+                        .w(px(190.))
+                        .flex_none()
+                        .truncate()
+                        .child(row.source.clone()),
+                )
+                .child(div().flex_none().text_color(muted).child("→"))
+                .child(destination)
+                .child(div().w(px(210.)).flex_none().child(t!(
+                    "to restore: {count} ({size})",
+                    count = row.to_restore,
+                    size = readable_size(row.bytes)
+                )))
+                .child(
+                    div()
+                        .w(px(140.))
+                        .flex_none()
+                        .text_color(muted)
+                        .child(t!("already there: {count}", count = row.already_there)),
+                );
+            table = table.child(if index == 0 {
+                line
+            } else {
+                line.border_t_1().border_color(dialog::edge(cx))
+            });
         }
-        // The button comes before the table so that it is in view however
-        // many folders the plan has.
-        let mut block = div().flex().flex_col().gap_2();
+        let mut block = dialog::section(t!("Plan"));
         if self.plan_is_stale() {
-            block = block.child(div().text_color(cx.theme().red).child(t!(
+            block = block.child(div().text_sm().text_color(cx.theme().red).child(t!(
                 "A destination folder was changed. Prepare the plan again to see and run the restore."
             )));
-        } else if total > 0 {
-            block = block.child(
-                div().flex().child(
-                    Button::new("run")
-                        .primary()
-                        .label(t!(
-                            "Restore {total} messages ({size})",
-                            total = total,
-                            size = readable_size(bytes)
-                        ))
-                        .disabled(self.working)
-                        .on_click(cx.listener(|this, _, window, cx| this.start(true, window, cx))),
-                ),
-            );
-        } else if !rows.is_empty() {
-            block = block.child(div().text_color(muted).child(t!(
+        } else if total == 0 && !rows.is_empty() {
+            block = block.child(div().text_sm().text_color(muted).child(t!(
                 "Everything is already at the destination; there is nothing to restore."
             )));
         }
         if !rows.is_empty() {
-            block = block.child(div().text_sm().text_color(muted).child(t!(
-                "A destination folder can be changed: type its full name as the server writes it, e.g. Archive/2026. Then prepare the plan again. An empty field brings back the proposed folder."
-            )));
+            block = block.child(dialog::hint(
+                t!(
+                    "A destination folder can be changed: type its full name as the server writes it, e.g. Archive/2026. Then prepare the plan again. An empty field brings back the proposed folder."
+                ),
+                cx,
+            ));
         }
         block.child(table)
     }
@@ -690,146 +668,154 @@ impl RestoreView {
 impl Render for RestoreView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let section = |title: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(title);
 
-        let mut form = div()
-            .id("restore")
-            .size_full()
+        let what = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .child(section(t!("What is restored")))
-            .child(div().max_w(px(620.)).child(self.render_accounts(
-                "source",
-                Some(self.source),
-                Self::set_source,
-                true,
-                cx,
-            )))
+            .gap_2()
             .child(self.render_folder_tools(cx))
-            .child(section(t!("To account")))
-            .child(if self.accounts.iter().any(|account| !account.is_local()) {
-                div().max_w(px(620.)).child(self.render_accounts(
-                    "destination",
-                    self.destination,
-                    Self::set_destination,
-                    false,
-                    cx,
-                ))
-            } else {
-                div().text_sm().text_color(cx.theme().red).child(t!(
-                    "The archive has no account on a mail server to restore to. Add one on the \
-                     accounts screen."
-                ))
-            })
-            .child(div().text_sm().text_color(muted).child(t!(
-                "Messages already at the destination are skipped, so a restore can be repeated."
-            )))
-            .child(section(t!("What to restore")))
-            .child(self.choice(
-                "scope",
-                vec![
-                    (ScopeChoice::Current, t!("State at the last sync").into()),
-                    (
-                        ScopeChoice::Everything,
-                        t!("Everything, including mail deleted on the server").into(),
-                    ),
-                    (ScopeChoice::At, t!("State on a date…").into()),
-                ],
-                self.scope,
-                |this, scope| this.scope = scope,
+            .child(self.render_accounts("source", Some(self.source), Self::set_source, true, cx))
+            .child(dialog::hint(
+                t!("Junk and trash are not selected until you tick them yourself."),
                 cx,
             ));
-        if self.scope == ScopeChoice::At {
-            form = form.child(div().w(px(360.)).child(Input::new(&self.at)));
-        }
-        form = form
-            .child(section(t!("Restore into a subfolder (optional)")))
-            .child(div().w(px(360.)).child(Input::new(&self.into)))
-            .child(div().text_sm().text_color(muted).child(
-                t!("Leave empty to restore into the original folders. A folder entered here receives all restored folders as subfolders."),
+
+        let scope =
+            |id: &'static str, value: ScopeChoice, title: &'static str, text: &'static str| {
+                dialog::radio_card(id, title, text, self.scope == value, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if !this.working {
+                            this.scope = value;
+                            this.changed(cx);
+                        }
+                    },
+                ))
+            };
+        let mut scopes = dialog::section(t!("What to restore"))
+            .child(scope(
+                "scope-current",
+                ScopeChoice::Current,
+                t!("State at the last sync"),
+                t!("Only the messages that were on the server at the last sync."),
             ))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("plan")
-                            .label(t!("Prepare plan"))
-                            .disabled(self.working)
-                            .on_click(cx.listener(|this, _, window, cx| this.start(false, window, cx))),
-                    )
-                    .child(
-                        Button::new("close")
-                            .ghost()
-                            .label(if self.restored { t!("Close") } else { t!("Cancel") })
-                            .disabled(self.working)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
-                    ),
-            );
-        if let Some(status) = &self.status {
-            form = form.child(div().text_color(muted).child(status.clone()));
-        }
-        for problem in &self.problems {
-            form = form.child(div().text_color(cx.theme().red).child(problem.clone()));
-        }
-        if let Some(rows) = self.plan.clone() {
-            form = form.child(self.render_plan(&rows, cx));
+            .child(scope(
+                "scope-everything",
+                ScopeChoice::Everything,
+                t!("Everything, including mail deleted on the server"),
+                t!("Also the messages that have since been deleted on the server."),
+            ))
+            .child(scope(
+                "scope-at",
+                ScopeChoice::At,
+                t!("State on a date…"),
+                t!("The messages that were on the server at the end of the chosen day."),
+            ));
+        if self.scope == ScopeChoice::At {
+            scopes = scopes.child(Input::new(&self.at));
         }
 
-        let card = div()
-            .w(px(940.))
-            .h(px(720.))
-            .max_w_full()
-            .max_h_full()
+        let wher = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Restore mail to the server")),
+            .gap(px(20.))
+            .child(dialog::section(t!("To account")).child(
+                if self.accounts.iter().any(|account| !account.is_local()) {
+                    self.render_accounts(
+                        "destination",
+                        self.destination,
+                        Self::set_destination,
+                        false,
+                        cx,
                     )
-                    .child(
-                        Button::new("restore-close")
-                            .xsmall()
-                            .icon(Icon::new(assets::IconName::X))
-                            .label(t!("Close"))
-                            .disabled(self.working)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(form.overflow_y_scrollbar()));
-        // Over the window, like the other screens that are about the archive
-        // rather than about a message.
-        div()
-            .id("restore-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+                } else {
+                    div().text_sm().text_color(cx.theme().red).child(t!(
+                        "The archive has no account on a mail server to restore to. Add one on the \
+                         accounts screen."
+                    ))
+                },
+            ))
+            .child(scopes)
+            .child(
+                dialog::section(t!("Restore into a subfolder (optional)"))
+                    .child(Input::new(&self.into))
+                    .child(dialog::hint(
+                        t!(
+                            "Leave empty to restore into the original folders. A folder entered here receives all restored folders as subfolders."
+                        ),
+                        cx,
+                    )),
+            );
+
+        let mut body = dialog::sections().child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(24.))
+                .child(what)
+                .child(wher),
+        );
+        if self.status.is_some() || !self.problems.is_empty() {
+            let mut state = div().flex().flex_col().gap_1().text_sm();
+            if let Some(status) = &self.status {
+                state = state.child(div().text_color(muted).child(status.clone()));
+            }
+            for problem in &self.problems {
+                state = state.child(div().text_color(cx.theme().red).child(problem.clone()));
+            }
+            body = body.child(state);
+        }
+        if let Some(rows) = self.plan.clone() {
+            body = body.child(self.render_plan(&rows, cx));
+        }
+
+        let runnable = self.runnable();
+        let plan = Button::new("plan")
+            .label(t!("Prepare plan"))
+            .disabled(self.working)
+            .on_click(cx.listener(|this, _, window, cx| this.start(false, window, cx)));
+        let mut frame = dialog::frame(
+            "restore-overlay",
+            Width::L,
+            assets::IconName::Undo2,
+            t!("Restore mail to the server"),
+        )
+        .on_close(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed)))
+        .close_disabled(self.working)
+        .body(body)
+        .note(t!(
+            "Messages already at the destination are skipped, so a restore can be repeated."
+        ))
+        .action(
+            Button::new("close")
+                .outline()
+                .label(if self.restored {
+                    t!("Close")
+                } else {
+                    t!("Cancel")
+                })
+                .disabled(self.working)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
+        );
+        // Once there is a plan to run, running it is the main thing to do.
+        frame = match runnable {
+            Some((total, bytes)) => frame.action(plan.outline()).action(
+                Button::new("run")
+                    .primary()
+                    .label(t!(
+                        "Restore {total} messages ({size})",
+                        total = total,
+                        size = readable_size(bytes)
+                    ))
+                    .disabled(self.working)
+                    .on_click(cx.listener(|this, _, window, cx| this.start(true, window, cx))),
+            ),
+            None => frame.action(plan.primary()),
+        };
+        frame
     }
 }
 

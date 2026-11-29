@@ -1199,7 +1199,7 @@ impl MainView {
     }
 
     /// The panel that shows how each account's sync is going.
-    fn render_sync_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn render_sync_panel(&self, cx: &mut Context<Self>) -> Option<dialog::Frame> {
         if !self.sync_shown || self.sync_rows.is_empty() {
             return None;
         }
@@ -1213,68 +1213,7 @@ impl MainView {
             .iter()
             .filter(|row| row.state == SyncState::Done)
             .count();
-        let mut head = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .bg(cx.theme().secondary)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Icon::new(assets::IconName::RefreshCw)
-                    .small()
-                    .text_color(cx.theme().green),
-            )
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("Synchronization")),
-            )
-            .child(div().flex_1().text_xs().text_color(muted).child(t!(
-                "accounts done: {done} of {total}",
-                done = done,
-                total = self.sync_rows.len()
-            )));
-        if self.working {
-            head = head.child(
-                Button::new("sync-cancel")
-                    .xsmall()
-                    .label(if stopping {
-                        t!("Stopping…")
-                    } else {
-                        t!("Stop")
-                    })
-                    .disabled(stopping)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(cancel) = &this.sync_cancel {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        cx.notify();
-                    })),
-            );
-        } else {
-            head = head.child(
-                Button::new("sync-hide")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(assets::IconName::X))
-                    .label(t!("Close"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync_shown = false;
-                        cx.notify();
-                    })),
-            );
-        }
-        let mut rows = div()
-            .id("sync-rows")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .max_h(px(240.))
-            .overflow_y_scroll();
+        let mut rows = div().flex().flex_col().gap_2().text_sm();
         for row in &self.sync_rows {
             let (state, colour, percent) = match &row.state {
                 SyncState::Waiting => (t!("waiting").to_owned(), muted, 0.),
@@ -1308,10 +1247,9 @@ impl MainView {
                     .gap_1()
                     .px_3()
                     .py_2()
-                    .rounded_md()
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .border_color(dialog::edge(cx))
                     .child(
                         div()
                             .flex()
@@ -1337,20 +1275,61 @@ impl MainView {
                             .color(cx.theme().green)
                             .value(percent),
                     )
-                    .child(div().text_xs().text_color(colour).truncate().child(state)),
+                    // An error is read whole; the rest fits a line.
+                    .child(if matches!(row.state, SyncState::Failed(_)) {
+                        div().text_xs().text_color(colour).child(state)
+                    } else {
+                        div().text_xs().text_color(colour).truncate().child(state)
+                    }),
             );
         }
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .border_t_2()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary.opacity(0.45))
-                .text_sm()
-                .child(head)
-                .child(rows),
+        // The cross only puts the screen away: a sync that is running goes
+        // on, and the bar at the bottom of the window says how far it is.
+        let hide = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.sync_shown = false;
+            cx.notify();
+        });
+        let frame = dialog::frame(
+            "sync",
+            dialog::Width::M,
+            assets::IconName::RefreshCw,
+            t!("Synchronization"),
         )
+        .on_close(hide)
+        .body(rows)
+        .note(t!(
+            "accounts done: {done} of {total}",
+            done = done,
+            total = self.sync_rows.len()
+        ));
+        Some(if self.working {
+            frame.action(
+                Button::new("sync-cancel")
+                    .outline()
+                    .label(if stopping {
+                        t!("Stopping…")
+                    } else {
+                        t!("Stop")
+                    })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(cancel) = &this.sync_cancel {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        cx.notify();
+                    })),
+            )
+        } else {
+            frame.action(
+                Button::new("sync-hide")
+                    .primary()
+                    .label(t!("Close"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_shown = false;
+                        cx.notify();
+                    })),
+            )
+        })
     }
 
     /// Opens the restore screen, starting from what is selected in the tree.
@@ -1431,7 +1410,7 @@ impl MainView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0., 0., 0., 0.35))
+                .bg(dialog::scrim())
                 .child(
                     div()
                         .w(px(380.))
@@ -1443,7 +1422,7 @@ impl MainView {
                         .rounded_lg()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
+                        .bg(dialog::surface(cx))
                         .child(brand::mark(64., cx.theme().mode.is_dark()))
                         .child(
                             div()
@@ -2263,6 +2242,7 @@ impl MainView {
             && self.settings_view.is_none()
             && self.log_view.is_none()
             && self.search_view.is_none()
+            && !(self.sync_shown && !self.sync_rows.is_empty())
             && !self.about
             && self.transfer.is_none()
             && self.confirm_delete.is_none()
@@ -3678,8 +3658,8 @@ impl Render for MainView {
                         ),
                 ),
             )
-            .children(self.render_sync_panel(cx))
             .children(self.render_job_bar(cx))
+            .children(self.render_sync_panel(cx))
             .children(self.render_confirm(cx))
             .children(self.restore.clone())
             .children(self.account_form.clone())
