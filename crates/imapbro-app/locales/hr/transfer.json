@@ -24,6 +24,7 @@
   "One file per folder, holding all its messages; for mail programs that import MBOX.": "Jedna datoteka po mapi, sa svim njezinim porukama; za programe koji uvoze MBOX.",
   "One file per message, in a folder per mail folder; opens in any mail program.": "Jedna datoteka po poruci, u mapi za svaku mapu pošte; otvara se u svakom programu za poštu.",
   "Reading: {done} of {total}": "Čitanje: {done} od {total}",
+  "The chosen message": "Odabrana poruka",
   "The file's name, if left empty": "Naziv datoteke, ako ostane prazno",
   "The folder need not be empty: existing files are never overwritten, a new file gets a number added to its name instead.": "Mapa ne mora biti prazna: postojeće datoteke nikad se ne prepisuju, nego nova datoteka dobiva broj uz naziv.",
   "Used for an MBOX file only.": "Vrijedi samo za MBOX datoteku.",

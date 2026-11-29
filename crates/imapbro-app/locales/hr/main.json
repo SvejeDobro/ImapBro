@@ -40,6 +40,8 @@
   "Don't archive": "Ne arhiviraj",
   "Enter or choose a folder.": "Upišite ili odaberite mapu.",
   "Enter the whole path of the folder, e.g. E:\\Mail archive.": "Upišite cijelu putanju mape, npr. E:\\Arhiva pošte.",
+  "Export {count} messages…": "Izvezi {count} poruka…",
+  "Export…": "Izvezi…",
   "February": "Veljača",
   "Folders approved: {count}. They will be archived at the next sync.": "Odobreno mapa: {count}. Arhivirat će se pri sljedećoj sinkronizaciji.",
   "Folders awaiting approval: {count}. They are not archived until you approve them.": "Mape koje čekaju odobrenje: {count}. Dok ih ne odobrite, ne arhiviraju se.",

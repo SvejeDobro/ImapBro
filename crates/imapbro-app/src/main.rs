@@ -1530,16 +1530,25 @@ impl MainView {
 
     /// Opens the import and export screen. An export can be narrowed to what
     /// is selected in the folder column or marked in the list.
-    fn open_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// With `only`, it opens ready to export just those messages: what the
+    /// list's right-click menu asks for.
+    fn open_transfer(
+        &mut self,
+        only: Option<Vec<ContentHash>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.working || self.transfer.is_some() {
             return;
         }
+        let export_marked = only.is_some();
         let scope = match (self.place.account, self.place.folder) {
             (_, Some(folder)) => Some(ExportScope::Folder(folder)),
             (Some(account), None) => Some(ExportScope::Account(account)),
             (None, None) => None,
         };
-        let marked = {
+        let marked = only.unwrap_or_else(|| {
             let messages = self.list.read(cx).delegate();
             messages
                 .marked
@@ -1547,7 +1556,7 @@ impl MainView {
                 .filter_map(|row| messages.rows.get(*row))
                 .map(|hit| hit.hash)
                 .collect()
-        };
+        });
         let local_account = {
             let accounts = self.archive.borrow().accounts().unwrap_or_default();
             accounts
@@ -1558,6 +1567,7 @@ impl MainView {
         let selection = Selection {
             place: scope.map(|scope| (scope, self.place_name())),
             marked,
+            export_marked,
             local_account,
         };
         let dir = self.dir.clone();
@@ -3404,7 +3414,27 @@ impl Render for MainView {
                     t!("Delete from the archive…").to_owned()
                 };
                 let asker = asker.clone();
+                let exporter = asker.clone();
+                let exported: Vec<ContentHash> = clicked.iter().map(|(hash, _)| *hash).collect();
+                let export = if clicked.len() > 1 {
+                    t!("Export {count} messages…", count = clicked.len())
+                } else {
+                    t!("Export…").to_owned()
+                };
                 menu.item(
+                    PopupMenuItem::new(export)
+                        .icon(Icon::new(assets::IconName::Upload))
+                        .on_click(move |_, window, cx| {
+                            let exported = exported.clone();
+                            exporter
+                                .update(cx, |this, cx| {
+                                    this.open_transfer(Some(exported), window, cx)
+                                })
+                                .ok();
+                        }),
+                )
+                .separator()
+                .item(
                     PopupMenuItem::new(label)
                         .icon(Icon::new(assets::IconName::Trash))
                         .on_click(move |_, _, cx| {
@@ -3576,7 +3606,7 @@ impl Render for MainView {
                                     .label(t!("Import / export…"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_transfer(window, cx)
+                                        this.open_transfer(None, window, cx)
                                     })),
                             )
                             .child(

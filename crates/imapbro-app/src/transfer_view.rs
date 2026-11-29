@@ -38,8 +38,11 @@ pub enum TransferEvent {
 pub struct Selection {
     /// The account or folder chosen in the folder column, and its name.
     pub place: Option<(ExportScope, SharedString)>,
-    /// The messages marked in the list.
+    /// The messages marked in the list, or the ones the screen was opened
+    /// for.
     pub marked: Vec<ContentHash>,
+    /// The screen was opened to export `marked`, however few they are.
+    pub export_marked: bool,
     /// The name of the archive's local account, if it has one: an import
     /// goes there unless the user names another.
     pub local_account: Option<String>,
@@ -158,7 +161,11 @@ impl TransferView {
         });
         let destination =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("e.g. D:\\Exported mail")));
-        let what = default_what(selection.place.is_some(), selection.marked.len());
+        let what = if selection.export_marked && !selection.marked.is_empty() {
+            What::Marked
+        } else {
+            default_what(selection.place.is_some(), selection.marked.len())
+        };
         Self {
             dir,
             selection,
@@ -486,15 +493,16 @@ impl Render for TransferView {
         if let Some((_, name)) = &self.selection.place {
             what.push((What::Place, name.clone()));
         }
-        if self.selection.marked.len() > 1 {
-            what.push((
+        // One message is on offer only if the screen was opened for it.
+        match self.selection.marked.len() {
+            1 if self.selection.export_marked => {
+                what.push((What::Marked, t!("The chosen message").into()));
+            }
+            0 | 1 => {}
+            count => what.push((
                 What::Marked,
-                t!(
-                    "Marked messages ({count})",
-                    count = self.selection.marked.len()
-                )
-                .into(),
-            ));
+                t!("Marked messages ({count})", count = count).into(),
+            )),
         }
         let chosen = self.what;
         let values: Vec<What> = what.iter().map(|(value, _)| *value).collect();
