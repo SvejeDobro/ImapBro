@@ -193,15 +193,76 @@ pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> Stream for T {}
 pub(crate) type BoxedStream = Box<dyn Stream>;
 
+/// What a mailbox is logged in to with.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Login {
+    Password(String),
+    /// An OAuth 2.0 access token (`crate::oauth`), presented with XOAUTH2.
+    Token(String),
+}
+
+// A secret must not reach a log through `{:?}`.
+impl Debug for Login {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Password(_) => "Login::Password",
+            Self::Token(_) => "Login::Token",
+        })
+    }
+}
+
+impl From<&str> for Login {
+    fn from(password: &str) -> Self {
+        Self::Password(password.to_owned())
+    }
+}
+
+impl From<&String> for Login {
+    fn from(password: &String) -> Self {
+        Self::Password(password.clone())
+    }
+}
+
+impl From<&Login> for Login {
+    fn from(login: &Login) -> Self {
+        login.clone()
+    }
+}
+
+/// The XOAUTH2 conversation: the user and the token in one message. A
+/// server that refuses answers with one more challenge, which says why, and
+/// waits for an empty line before it says no.
+struct XOAuth2 {
+    message: Option<String>,
+}
+
+impl XOAuth2 {
+    fn new(username: &str, token: &str) -> Self {
+        Self {
+            message: Some(format!("user={username}\x01auth=Bearer {token}\x01\x01")),
+        }
+    }
+}
+
+impl async_imap::Authenticator for XOAuth2 {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.message.take().unwrap_or_default()
+    }
+}
+
 /// A logged-in IMAP session.
 pub struct Connection {
     pub(crate) session: Session<BoxedStream>,
 }
 
 impl Connection {
-    /// Connects to the server and logs in.
-    pub async fn connect(server: &Server, username: &str, password: &str) -> Result<Self> {
-        let attempt = Self::connect_inner(server, username, password);
+    /// Connects to the server and logs in, with a password (a `&str` is
+    /// one) or a [`Login`].
+    pub async fn connect(server: &Server, username: &str, login: impl Into<Login>) -> Result<Self> {
+        let login = login.into();
+        let attempt = Self::connect_inner(server, username, &login);
         match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
             Ok(result) => result,
             Err(_) => Err(ImapError::Timeout {
@@ -211,17 +272,32 @@ impl Connection {
         }
     }
 
-    async fn connect_inner(server: &Server, username: &str, password: &str) -> Result<Self> {
+    async fn connect_inner(server: &Server, username: &str, login: &Login) -> Result<Self> {
+        // A user name and a token travel inside one message as they are; a
+        // line break or the separator in either would let it pose as more.
+        const FORGING: [char; 3] = ['\x01', '\r', '\n'];
+        if let Login::Token(token) = login
+            && (username.contains(FORGING) || token.contains(FORGING))
+        {
+            return Err(ImapError::LoginRefused(
+                "the user name or the token cannot be sent".to_owned(),
+            ));
+        }
         let client = establish(server, &SeenCertificate::default()).await?;
-        let session = client
-            .login(username, password)
-            .await
-            .map_err(|(error, _)| match error {
-                async_imap::error::Error::No(reason) => {
-                    ImapError::LoginRefused(server_text(&reason).to_owned())
-                }
-                other => ImapError::Command(other),
-            })?;
+        let logged_in = match login {
+            Login::Password(password) => client.login(username, password).await,
+            Login::Token(token) => {
+                client
+                    .authenticate("XOAUTH2", XOAuth2::new(username, token))
+                    .await
+            }
+        };
+        let session = logged_in.map_err(|(error, _)| match error {
+            async_imap::error::Error::No(reason) => {
+                ImapError::LoginRefused(server_text(&reason).to_owned())
+            }
+            other => ImapError::Command(other),
+        })?;
         Ok(Self { session })
     }
 
@@ -982,5 +1058,103 @@ mod dovecot_tests {
         find("Računi");
 
         connection.logout().await.unwrap();
+    }
+}
+
+/// Logging in with a token, against a server made up for the test: the test
+/// Dovecot knows only passwords.
+#[cfg(test)]
+mod token_tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Speaks as much IMAP as a login takes and accepts one token.
+    async fn serve(listener: TcpListener, accepted: &'static str) -> String {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+
+        let command = lines.next_line().await.unwrap().unwrap();
+        let (tag, rest) = command.split_once(' ').unwrap();
+        assert_eq!(rest, "AUTHENTICATE XOAUTH2");
+        write.write_all(b"+ \r\n").await.unwrap();
+
+        let message = lines.next_line().await.unwrap().unwrap();
+        let message = String::from_utf8(STANDARD.decode(message).unwrap()).unwrap();
+        if message.ends_with(&format!("auth=Bearer {accepted}\x01\x01")) {
+            let done = format!("{tag} OK welcome\r\n");
+            write.write_all(done.as_bytes()).await.unwrap();
+        } else {
+            // The reason, as JSON, and then the wait for an empty line.
+            let reason = STANDARD.encode(r#"{"status":"400","schemes":"Bearer"}"#);
+            write
+                .write_all(format!("+ {reason}\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "");
+            let done = format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n");
+            write.write_all(done.as_bytes()).await.unwrap();
+        }
+        message
+    }
+
+    async fn listen() -> (TcpListener, Server) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let server = Server {
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr().unwrap().port(),
+            security: Security::Plain,
+            certificates: CertificateCheck::Verify,
+        };
+        (listener, server)
+    }
+
+    #[tokio::test]
+    async fn a_token_logs_in_with_xoauth2() {
+        let (listener, server) = listen().await;
+        let served = tokio::spawn(serve(listener, "good-token"));
+        let login = Login::Token("good-token".to_owned());
+        Connection::connect(&server, "ana@example.com", &login)
+            .await
+            .unwrap();
+        assert_eq!(
+            served.await.unwrap(),
+            "user=ana@example.com\x01auth=Bearer good-token\x01\x01"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_a_refused_login() {
+        let (listener, server) = listen().await;
+        let served = tokio::spawn(serve(listener, "good-token"));
+        let login = Login::Token("stale-token".to_owned());
+        let Err(error) = Connection::connect(&server, "ana@example.com", login).await else {
+            panic!("a stale token was accepted");
+        };
+        assert!(
+            matches!(&error, ImapError::LoginRefused(reason) if reason.contains("Invalid credentials")),
+            "{error:?}"
+        );
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_that_would_forge_the_message_is_not_sent() {
+        let (_listener, server) = listen().await;
+        // The listener never answers; the refusal comes before anything
+        // is sent.
+        let login = Login::Token("a\x01auth=Bearer b".to_owned());
+        let attempt = Connection::connect(&server, "ana@example.com", login);
+        let result = tokio::time::timeout(Duration::from_secs(5), attempt).await;
+        assert!(matches!(result, Ok(Err(ImapError::LoginRefused(_)))));
+        assert_eq!(
+            format!("{:?}", Login::Token("secret".to_owned())),
+            "Login::Token"
+        );
     }
 }

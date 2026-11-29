@@ -9,6 +9,7 @@ pub mod credentials;
 mod hash;
 pub mod imap;
 pub mod message;
+pub mod oauth;
 pub mod pack;
 pub mod restore;
 pub mod search;

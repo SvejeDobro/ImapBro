@@ -7,13 +7,13 @@ use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{Args, Parser, Subcommand};
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Scope, Security, now};
-use imapbro_core::imap::{self, CertificateCheck, Connection, Server};
+use imapbro_core::imap::{self, CertificateCheck, Connection, Login, Server};
 use imapbro_core::pack::{PackStore, TailAction};
 use imapbro_core::restore;
 use imapbro_core::search::Query;
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{self, ExportScope, ImportProgress, ImportReport, ImportStage};
-use imapbro_core::{Archive, PACKS_DIR, credentials, message};
+use imapbro_core::{Archive, PACKS_DIR, credentials, message, oauth};
 
 /// Environment variable that supplies the account password, for scripts.
 const PASSWORD_VARIABLE: &str = "IMAPBRO_PASSWORD";
@@ -764,12 +764,7 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
         bail!("there is no account to sync");
     }
 
-    let password = |account: &Account| match std::env::var(PASSWORD_VARIABLE) {
-        Ok(password) => Ok(password),
-        Err(_) => credentials::load_password(&account.host, account.port, &account.username)
-            .map_err(|error| imapbro_core::error_chain(&error))?
-            .ok_or_else(|| format!("no stored password; set {PASSWORD_VARIABLE}")),
-    };
+    let password = |account: &Account| login_of(account).map_err(|error| format!("{error:#}"));
     let summary = sync::sync_archive(
         &mut archive,
         only,
@@ -1054,18 +1049,32 @@ async fn restore_mail(
     Ok(exit_code(clean && failed == 0))
 }
 
+/// What an account logs in with: the password from the environment or the
+/// one stored, or, for an account signed in to through its provider's page,
+/// an access token made from the stored sign-in.
+fn login_of(account: &Account) -> Result<Login> {
+    if account.auth == AuthKind::OAuth2 {
+        return oauth::login_for(account)?.with_context(|| {
+            format!(
+                "{} is not signed in; sign in again in the app",
+                account.username
+            )
+        });
+    }
+    if let Ok(password) = std::env::var(PASSWORD_VARIABLE) {
+        return Ok(Login::Password(password));
+    }
+    oauth::login_for(account)?.with_context(|| {
+        format!(
+            "no stored password for {}; set {PASSWORD_VARIABLE}",
+            account.username
+        )
+    })
+}
+
 async fn connect(account: &Account, certificates: CertificateCheck) -> Result<Connection> {
     require_server(account)?;
-    let password = match std::env::var(PASSWORD_VARIABLE) {
-        Ok(password) => password,
-        Err(_) => credentials::load_password(&account.host, account.port, &account.username)?
-            .with_context(|| {
-                format!(
-                    "no stored password for {}; set {PASSWORD_VARIABLE}",
-                    account.username
-                )
-            })?,
-    };
+    let password = login_of(account)?;
     let mut server = Server::for_account(account);
     if account.certificate_pin.is_none() {
         server.certificates = certificates;

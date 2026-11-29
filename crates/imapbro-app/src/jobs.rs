@@ -17,7 +17,7 @@ use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{
     self, ExportProgress, ExportReport, ExportScope, ImportProgress, ImportReport, ImportStage,
 };
-use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, restore};
+use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, oauth, restore};
 
 use crate::i18n::t;
 
@@ -116,7 +116,7 @@ fn run_sync(
     };
 
     let password = |account: &Account| {
-        credentials::load_password(&account.host, account.port, &account.username)
+        oauth::login_for(account)
             .map_err(|error| error_chain(&error))?
             .ok_or_else(|| t!("no saved password").to_owned())
     };
@@ -317,9 +317,9 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 async fn list_folders(
     server: &Server,
     username: &str,
-    password: &str,
+    login: impl Into<imap::Login>,
 ) -> Result<Vec<ServerFolder>, ImapError> {
-    let mut connection = Connection::connect(server, username, password).await?;
+    let mut connection = Connection::connect(server, username, login).await?;
     let listed = connection.list_folders().await;
     let _ = connection.logout().await;
     Ok(listed?
@@ -544,6 +544,7 @@ fn run_remove_account(dir: PathBuf, id: i64) -> Result<String, String> {
     })?;
     if !account.is_local() {
         let _ = credentials::delete_password(&account.host, account.port, &account.username);
+        let _ = credentials::delete_token(&account.host, account.port, &account.username);
     }
     // Removing takes the mail out of the archive; this takes it off the disk.
     match archive.compact() {
@@ -578,7 +579,7 @@ fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
     if account.is_local() {
         return Err(t!("A local account has no server to read folders from.").to_owned());
     }
-    let password = credentials::load_password(&account.host, account.port, &account.username)
+    let password = oauth::login_for(account)
         .map_err(|error| error_chain(&error))?
         .ok_or_else(|| t!("The account has no saved password.").to_owned())?;
     let server = Server::for_account(account);
@@ -869,11 +870,7 @@ fn run_restore(
             account = name
         );
     }
-    let password = match credentials::load_password(
-        &destination.host,
-        destination.port,
-        &destination.username,
-    ) {
+    let password = match oauth::login_for(destination) {
         Ok(Some(password)) => password,
         Ok(None) => return t!("{account}: no saved password.", account = destination.name),
         Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),

@@ -302,8 +302,24 @@ backslash escapes inside a heredoc do not survive.
   also remembers when mail was last exported there and how it went, and the
   form starts from the profile used last. An export that is sending can be
   stopped; what was sent stays and the next plan finds it there.
-- Authentication is modelled as `Password | OAuth2`; only `Password` is
-  implemented. Passwords live in the OS keyring, never in the database or logs.
+- Authentication is `Password | OAuth2`. Passwords live in the OS keyring,
+  never in the database or logs. `OAuth2` (`core::oauth`) is for Gmail and
+  Google Workspace, which take no password over IMAP: the user signs in in
+  the system browser, the browser comes back to a port on this machine with
+  a code (`oauth::Flow`, with PKCE), and the code is exchanged for a refresh
+  token, kept in the keyring under an entry of its own
+  (`credentials::store_token`). Every connection makes a fresh access token
+  from it and logs in with XOAUTH2 (`imap::Login::Token`); code that
+  connects an account asks `oauth::login_for`, never the keyring directly.
+  No server of ours takes part, and none may: that is what keeps the app
+  out of Google's yearly security assessment. Adding such an account in the
+  app and the command line is not written yet.
+- The app's registration with Google (client id and "secret") is not in the
+  repository. `oauth::Client::google` reads it from
+  `IMAPBRO_GOOGLE_CLIENT_ID` / `IMAPBRO_GOOGLE_CLIENT_SECRET`, or from
+  `google-oauth.json` beside the app's settings (the file Google's console
+  offers for download works as it is). Whether a release carries one built
+  in is the owner's decision, to be made before Google's verification.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,
   `Account::is_local`) holds imported mail and has no server: host and user
   name are empty and nothing is in the keyring. It is an account like any
@@ -354,7 +370,7 @@ backslash escapes inside a heredoc do not survive.
 
 ## Out of scope for v1
 
-OAuth2 (M365, Gmail), SMTP journaling, PST, compliance features, archive
+OAuth2 for Microsoft 365, SMTP journaling, PST, compliance features, archive
 encryption (the pack format has a codec byte reserved for it), IMAP IDLE,
 system tray.
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::archive::{Account, ArchiveError, Batch, Event, Folder, SyncRun, now};
-use crate::imap::{Connection, ImapError, RemoteMessage, Server};
+use crate::imap::{Connection, ImapError, Login, RemoteMessage, Server};
 use crate::search::IndexProgress;
 
 #[derive(Debug, thiserror::Error)]
@@ -137,13 +137,13 @@ fn log_run(archive: &mut Archive, mut run: SyncRun) -> Result<(), SyncError> {
 }
 
 /// Syncs every account of the archive (or only one), then indexes what was
-/// fetched. `password` supplies each account's password, or says why there is
+/// fetched. `login` supplies what each account logs in with, or says why there is
 /// none. Failures of single accounts and folders are reported through `update`
 /// and counted; only a failure of the archive itself is returned as an error.
 pub async fn sync_archive(
     archive: &mut Archive,
     only: Option<i64>,
-    password: &dyn Fn(&Account) -> Result<String, String>,
+    login: &dyn Fn(&Account) -> Result<Login, String>,
     options: &SyncOptions,
     update: &mut dyn FnMut(Update<'_>),
 ) -> Result<Summary, SyncError> {
@@ -167,9 +167,9 @@ pub async fn sync_archive(
             started_at: now(),
             ..SyncRun::default()
         };
-        let connected = match password(&account) {
-            Ok(password) => {
-                Connection::connect(&Server::for_account(&account), &account.username, &password)
+        let connected = match login(&account) {
+            Ok(login) => {
+                Connection::connect(&Server::for_account(&account), &account.username, &login)
                     .await
                     .map_err(|error| crate::error_chain(&error))
             }

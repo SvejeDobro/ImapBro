@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 ammonia = "4.2.5"
+base64 = "0.22.1"
+form_urlencoded = "1.2.3"
+getrandom = "0.3.4"
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
 futures-util = "0.3.34"
 keyring = "4.2.0"
@@ -17,6 +20,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 thiserror = "2.0.21"
+ureq = "3.5.2"
 tokio = { version = "1.54.1", features = ["net", "time", "rt", "io-util", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 zstd = "0.14.5"
