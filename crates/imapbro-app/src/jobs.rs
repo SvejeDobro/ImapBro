@@ -1244,16 +1244,18 @@ pub enum MailboxStep {
 }
 
 /// Plans an export of `scope` to `mailbox` and, if `execute` is set, carries
-/// it out. The archive is only read.
+/// it out. The archive is only read. Setting `cancel` stops the sending
+/// after the message that is on its way.
 pub fn spawn_export_mailbox(
     dir: PathBuf,
     scope: ExportScope,
     mailbox: Mailbox,
     execute: bool,
+    cancel: Arc<AtomicBool>,
 ) -> UnboundedReceiver<MailboxStep> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
-        if let Some(done) = run_export_mailbox(&dir, scope, &mailbox, execute, &sender) {
+        if let Some(done) = run_export_mailbox(&dir, scope, &mailbox, execute, &cancel, &sender) {
             let _ = sender.unbounded_send(MailboxStep::Done(done));
         }
     });
@@ -1266,6 +1268,7 @@ fn run_export_mailbox(
     scope: ExportScope,
     mailbox: &Mailbox,
     execute: bool,
+    cancel: &AtomicBool,
     sender: &UnboundedSender<MailboxStep>,
 ) -> Option<Result<TransferSummary, String>> {
     let send = |step| {
@@ -1378,8 +1381,11 @@ fn run_export_mailbox(
         // added to how far the current one has got.
         let mut before = 0;
         let mut current = (0, 0);
-        let outcomes =
-            restore::execute_export(&archive, &mut connection, &plan, &mut |folder, progress| {
+        let outcomes = restore::execute_export(
+            &archive,
+            &mut connection,
+            &plan,
+            &mut |folder, progress| {
                 if folder != current.0 {
                     before += current.1;
                     current = (folder, 0);
@@ -1389,8 +1395,10 @@ fn run_export_mailbox(
                     done: before + progress.restored,
                     total,
                 });
-            })
-            .await;
+            },
+            &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .await;
         let _ = connection.logout().await;
 
         let (mut sent, mut bytes) = (0, 0);
@@ -1413,13 +1421,24 @@ fn run_export_mailbox(
             }
         }
         problems.truncate(10);
+        let stopped = cancel.load(std::sync::atomic::Ordering::Relaxed);
         Some(Ok(TransferSummary {
-            text: t!(
-                "Exported to the mailbox: {sent} of {total} messages ({size}).",
-                sent = sent,
-                total = total,
-                size = crate::readable_size(bytes)
-            ),
+            text: if stopped {
+                t!(
+                    "Stopped. Exported to the mailbox: {sent} of {total} messages ({size}); \
+                     the rest can be exported another time.",
+                    sent = sent,
+                    total = total,
+                    size = crate::readable_size(bytes)
+                )
+            } else {
+                t!(
+                    "Exported to the mailbox: {sent} of {total} messages ({size}).",
+                    sent = sent,
+                    total = total,
+                    size = crate::readable_size(bytes)
+                )
+            },
             problems,
             account: None,
         }))

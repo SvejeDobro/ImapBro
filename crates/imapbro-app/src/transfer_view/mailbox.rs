@@ -5,6 +5,9 @@
 //! one. A destination the user asks to keep is a profile in the app's
 //! settings; its password goes to the system's credential store.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -53,6 +56,11 @@ pub(super) struct MailboxForm {
     status: Option<SharedString>,
     note: Option<SharedString>,
     outcome: Option<Result<TransferSummary, SharedString>>,
+    /// Set to stop the export that is running.
+    cancel: Arc<AtomicBool>,
+    /// The job that is running sends mail, and so can be stopped; a job
+    /// that only plans cannot.
+    sending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,20 +94,48 @@ fn names(profiles: &[ExportProfile]) -> Names {
 
 impl MailboxForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<TransferView>) -> Self {
-        let profiles = Settings::load().export_profiles;
-        let field = |hint: &'static str, window: &mut Window, cx: &mut Context<TransferView>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+        let settings = Settings::load();
+        let profiles = settings.export_profiles;
+        // The form starts from the destination that was used last.
+        let chosen = settings.last_export_profile.and_then(|last| {
+            profiles
+                .iter()
+                .position(|profile| profile.name.eq_ignore_ascii_case(&last))
+        });
+        let start = chosen
+            .and_then(|index| profiles.get(index).cloned())
+            .unwrap_or_default();
+        let field = |hint: &'static str,
+                     value: String,
+                     window: &mut Window,
+                     cx: &mut Context<TransferView>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(hint)
+                    .default_value(value)
+            })
         };
-        let username = field(t!("name@example.com"), window, cx);
+        let username = field(t!("name@example.com"), start.username.clone(), window, cx);
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let host = field(t!("mail.example.com"), window, cx);
-        let port = cx.new(|cx| InputState::new(window, cx).default_value("993"));
-        let into = field(t!("e.g. Archive"), window, cx);
-        let name = field(t!("e.g. Private mailbox"), window, cx);
+        let host = field(t!("mail.example.com"), start.host.clone(), window, cx);
+        let port = cx.new(|cx| {
+            InputState::new(window, cx).default_value(if start.port == 0 {
+                "993".to_owned()
+            } else {
+                start.port.to_string()
+            })
+        });
+        let into = field(
+            t!("e.g. Archive"),
+            start.into.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        let name = field(t!("e.g. Private mailbox"), start.name.clone(), window, cx);
         let picker = cx.new(|cx| {
             SelectState::new(
                 names(&profiles),
-                Some(IndexPath::default().row(0)),
+                Some(IndexPath::default().row(chosen.map_or(0, |index| index + 1))),
                 window,
                 cx,
             )
@@ -132,7 +168,7 @@ impl MailboxForm {
         }
         Self {
             profiles,
-            chosen: None,
+            chosen,
             picker,
             username,
             password,
@@ -140,14 +176,20 @@ impl MailboxForm {
             port,
             into,
             name,
-            security: Security::Tls,
-            remember: false,
+            security: if start.starttls {
+                Security::StartTls
+            } else {
+                Security::Tls
+            },
+            remember: chosen.is_some(),
             untrusted: None,
-            pin: None,
+            pin: start.certificate_pin.as_deref().and_then(fingerprint),
             plan: None,
             status: None,
             note: None,
             outcome: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            sending: false,
             _subscriptions,
         }
     }
@@ -239,6 +281,10 @@ impl TransferView {
             return;
         }
         let typed = self.mailbox.name.read(cx).value().trim().to_owned();
+        let old = self
+            .mailbox
+            .chosen
+            .and_then(|index| self.mailbox.profiles.get(index).cloned());
         let profile = ExportProfile {
             name: if typed.is_empty() {
                 mailbox.username.clone()
@@ -251,6 +297,9 @@ impl TransferView {
             username: mailbox.username.clone(),
             into: mailbox.into.clone(),
             certificate_pin: mailbox.pin.map(|pin| pin.to_string()),
+            // What is known of earlier exports stays with the destination.
+            last_run_at: old.as_ref().and_then(|old| old.last_run_at),
+            last_result: old.as_ref().and_then(|old| old.last_result.clone()),
         };
         if let Err(problem) = jobs::remember_mailbox_password(mailbox) {
             self.mailbox.note =
@@ -267,6 +316,7 @@ impl TransferView {
             settings.forget_profile(&old.name);
         }
         settings.keep_profile(profile.clone());
+        settings.last_export_profile = Some(profile.name.clone());
         settings.save();
         self.mailbox.profiles = settings.export_profiles;
         self.mailbox.pin = mailbox.pin;
@@ -388,8 +438,15 @@ impl TransferView {
         self.mailbox.plan = None;
         self.mailbox.status = None;
         self.busy = Some(Busy::Mailbox { done: 0, total: 0 });
-        let mut steps =
-            jobs::spawn_export_mailbox(self.dir.clone(), self.scope(), mailbox.clone(), execute);
+        self.mailbox.cancel = Arc::new(AtomicBool::new(false));
+        self.mailbox.sending = execute;
+        let mut steps = jobs::spawn_export_mailbox(
+            self.dir.clone(),
+            self.scope(),
+            mailbox.clone(),
+            execute,
+            self.mailbox.cancel.clone(),
+        );
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(step) = steps.next().await {
                 let updated = this.update_in(cx, |this, window, cx| {
@@ -413,10 +470,11 @@ impl TransferView {
                         MailboxStep::Done(done) => {
                             this.busy = None;
                             this.mailbox.status = None;
-                            if execute && done.is_ok() {
+                            if execute && let Ok(summary) = &done {
                                 // What was sent is there now; the plan that
                                 // listed it is history.
                                 this.mailbox.plan = None;
+                                this.note_export(&summary.text);
                             }
                             this.mailbox.outcome = Some(done.map_err(SharedString::from));
                         }
@@ -441,6 +499,24 @@ impl TransferView {
         cx.notify();
     }
 
+    /// Writes down, with the kept destination the form is filled from, that
+    /// mail has just been exported there and how it went.
+    fn note_export(&mut self, result: &str) {
+        let Some(name) = self
+            .mailbox
+            .chosen
+            .and_then(|index| self.mailbox.profiles.get(index))
+            .map(|profile| profile.name.clone())
+        else {
+            return;
+        };
+        let mut settings = Settings::load();
+        settings.note_export(&name, imapbro_core::archive::now(), result);
+        settings.last_export_profile = Some(name);
+        settings.save();
+        self.mailbox.profiles = settings.export_profiles;
+    }
+
     /// How many messages a plan that is shown would send, and their size;
     /// `None` while there is nothing to run.
     pub(super) fn mailbox_runnable(&self) -> Option<(u64, u64)> {
@@ -453,6 +529,24 @@ impl TransferView {
     /// The buttons of the footer while the mailbox is the destination.
     pub(super) fn mailbox_actions(&self, cx: &mut Context<Self>) -> Vec<Button> {
         let busy = self.busy.is_some();
+        // While messages are being sent, the one thing to do is to stop.
+        if matches!(self.busy, Some(Busy::Mailbox { .. })) && self.mailbox.sending {
+            let stopping = self.mailbox.cancel.load(Ordering::Relaxed);
+            return vec![
+                Button::new("mailbox-stop")
+                    .outline()
+                    .label(if stopping {
+                        t!("Stopping…")
+                    } else {
+                        t!("Stop")
+                    })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mailbox.cancel.store(true, Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            ];
+        }
         let plan = Button::new("mailbox-plan")
             .label(t!("Prepare plan"))
             .disabled(busy)
@@ -612,7 +706,23 @@ impl TransferView {
                         ),
                 );
             }
-            rows = rows.child(dialog::field(t!("Saved destination"), picker));
+            let last = form
+                .chosen
+                .and_then(|index| form.profiles.get(index))
+                .and_then(|profile| Some((profile.last_run_at?, profile.last_result.clone()?)));
+            rows = rows.child(match last {
+                Some((at, result)) => dialog::field_with_hint(
+                    t!("Saved destination"),
+                    picker,
+                    t!(
+                        "Last export: {time}. {result}",
+                        time = crate::local_time(Some(at)),
+                        result = result
+                    ),
+                    cx,
+                ),
+                None => dialog::field(t!("Saved destination"), picker),
+            });
         }
         rows = rows
             .child(dialog::field(

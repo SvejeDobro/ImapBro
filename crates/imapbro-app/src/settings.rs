@@ -56,6 +56,12 @@ pub struct ExportProfile {
     /// the server.
     #[serde(default)]
     pub certificate_pin: Option<String>,
+    /// When mail was last exported there (Unix seconds), and how that went,
+    /// in the words the screen showed then.
+    #[serde(default)]
+    pub last_run_at: Option<i64>,
+    #[serde(default)]
+    pub last_result: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -96,6 +102,10 @@ pub struct Settings {
     /// searches they are the user's and not an archive's.
     #[serde(default)]
     pub export_profiles: Vec<ExportProfile>,
+    /// The name of the destination that was used last; the export form
+    /// starts from it.
+    #[serde(default)]
+    pub last_export_profile: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -177,6 +187,19 @@ impl Settings {
         }
     }
 
+    /// Notes that mail was exported to the destination with this name, and
+    /// how it went.
+    pub fn note_export(&mut self, name: &str, at: i64, result: &str) {
+        if let Some(kept) = self
+            .export_profiles
+            .iter_mut()
+            .find(|kept| kept.name.eq_ignore_ascii_case(name))
+        {
+            kept.last_run_at = Some(at);
+            kept.last_result = Some(result.to_owned());
+        }
+    }
+
     /// Forgets the destination with this name.
     pub fn forget_profile(&mut self, name: &str) {
         self.export_profiles
@@ -211,6 +234,8 @@ mod tests {
         settings.keep_profile(profile("privatno", "mail.example.net"));
         assert_eq!(settings.export_profiles.len(), 2);
         assert_eq!(settings.export_profiles[0].host, "mail.example.net");
+        settings.note_export("PRIVATNO", 1_800_000_000, "Exported: 3");
+        assert_eq!(settings.export_profiles[0].last_run_at, Some(1_800_000_000));
         settings.forget_profile("IZVOZ");
         assert_eq!(settings.export_profiles.len(), 1);
     }

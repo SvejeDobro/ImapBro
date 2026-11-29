@@ -66,6 +66,7 @@ imapbro sync <archive>             fetch new mail
 imapbro search <archive> <query>   find messages
 imapbro restore <archive> ...      put mail back on a server
 imapbro import | export            read and write .eml and MBOX files
+imapbro export-imap <archive> ...  send archived mail to any IMAP mailbox
 imapbro verify <archive>           check every stored message
 ```
 

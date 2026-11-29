@@ -197,6 +197,48 @@ enum Command {
         #[arg(long)]
         mbox: bool,
     },
+    /// Send archived mail to an IMAP mailbox that need not be in the archive
+    ///
+    /// Folders keep their names; mail of several accounts goes below a folder
+    /// per account. Everything archived is sent, including mail that has
+    /// since been deleted on the server it came from. What the mailbox
+    /// already holds, by Message-ID, is not sent again, so the command can be
+    /// repeated. The mailbox does not become an account and nothing is
+    /// written to the archive.
+    ///
+    /// The password is taken from IMAPBRO_PASSWORD, or else the one stored
+    /// for that mailbox, or else asked for.
+    ExportImap {
+        /// Archive directory
+        archive: PathBuf,
+        /// IMAP server host name
+        #[arg(long)]
+        host: String,
+        /// Login name, usually the e-mail address
+        #[arg(long)]
+        username: String,
+        /// Port; defaults to 993, or 143 with --starttls
+        #[arg(long)]
+        port: Option<u16>,
+        /// Connect unencrypted and upgrade with STARTTLS
+        #[arg(long)]
+        starttls: bool,
+        /// Only this account
+        #[arg(long, value_name = "ID")]
+        account: Option<i64>,
+        /// Only this folder: its name together with --account, or its id as
+        /// shown by `info`
+        #[arg(long, value_name = "NAME|ID")]
+        folder: Option<String>,
+        /// Put everything below this folder of the mailbox
+        #[arg(long, value_name = "FOLDER")]
+        into: Option<String>,
+        /// Show what would be sent and send nothing
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        connection: ConnectionOptions,
+    },
     /// Read every stored record and check it against its hash
     Verify {
         /// Archive directory
@@ -419,6 +461,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
             folder,
             mbox,
         } => export(&archive, &dir, account, folder.as_deref(), mbox),
+        Command::ExportImap {
+            archive,
+            host,
+            username,
+            port,
+            starttls,
+            account,
+            folder,
+            into,
+            dry_run,
+            connection,
+        } => {
+            let security = if starttls {
+                Security::StartTls
+            } else {
+                Security::Tls
+            };
+            let server = Server {
+                port: port.unwrap_or(if starttls { 143 } else { 993 }),
+                host,
+                security,
+                certificates: connection.certificates(),
+            };
+            export_imap(
+                &archive,
+                &server,
+                &username,
+                account,
+                folder.as_deref(),
+                into,
+                dry_run,
+            )
+        }
         Command::Verify { archive } => verify(&archive),
         Command::Compact { archive } => compact(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
@@ -1103,6 +1178,112 @@ fn export(
         eprintln!("  ... and {unlisted} more");
     }
     Ok(exit_code(clean && report.failed_count == 0))
+}
+
+fn export_imap(
+    dir: &Path,
+    server: &Server,
+    username: &str,
+    account: Option<i64>,
+    folder: Option<&str>,
+    into: Option<String>,
+    dry_run: bool,
+) -> Result<ExitCode> {
+    // Nothing is written to the archive, so a window may have it open.
+    let archive = Archive::open_read_only(dir)
+        .with_context(|| format!("cannot open archive at {}", dir.display()))?;
+    let scope = match (account, folder) {
+        (None, None) => ExportScope::All,
+        (Some(account), None) => ExportScope::Account(account),
+        (account, Some(folder)) => ExportScope::Folder(find_folder(&archive, account, folder)?),
+    };
+    let password = match std::env::var(PASSWORD_VARIABLE) {
+        Ok(password) => password,
+        Err(_) => match credentials::load_password(&server.host, server.port, username) {
+            Ok(Some(password)) => password,
+            _ => rpassword::prompt_password(format!("Password for {username}: "))
+                .context("cannot read the password")?,
+        },
+    };
+    let request = restore::ExportRequest { scope, into };
+
+    block_on(async {
+        let mut connection = Connection::connect(server, username, &password)
+            .await
+            .with_context(|| format!("cannot log in to {}", server.host))?;
+        let plan = restore::plan_export(&archive, &mut connection, &request).await?;
+        if plan.folders.is_empty() {
+            println!("The archive has no messages for this selection.");
+        }
+        for folder in &plan.folders {
+            let unsure = if folder.without_id > 0 {
+                format!(
+                    ", {} without a Message-ID that may be there twice",
+                    folder.without_id
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "{} -> {}{}: {} to send ({} bytes), {} already there{unsure}",
+                folder.source,
+                imap::display_name(&folder.destination),
+                if folder.destination_exists {
+                    ""
+                } else {
+                    " (new)"
+                },
+                folder.messages.len(),
+                folder.bytes(),
+                folder.already_there,
+            );
+        }
+        if dry_run {
+            let _ = connection.logout().await;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let outcomes = restore::execute_export(
+            &archive,
+            &mut connection,
+            &plan,
+            &mut |folder, progress| {
+                eprintln!(
+                    "  {}: {}/{}",
+                    imap::display_name(&plan.folders[folder].destination),
+                    progress.restored,
+                    progress.to_restore
+                );
+            },
+            &|| false,
+        )
+        .await;
+        let _ = connection.logout().await;
+
+        let mut clean = true;
+        let mut sent = 0;
+        for outcome in outcomes {
+            let name = imap::display_name(&plan.folders[outcome.folder].destination);
+            match outcome.result {
+                Ok(report) => {
+                    sent += report.restored;
+                    clean &= report.failed.is_empty();
+                    for failure in &report.failed {
+                        eprintln!(
+                            "  {name}: message {} was refused: {}",
+                            failure.hash, failure.reason
+                        );
+                    }
+                }
+                Err(error) => {
+                    clean = false;
+                    eprintln!("  {name}: {}", imapbro_core::error_chain(&error));
+                }
+            }
+        }
+        println!("Exported {sent} messages to {username} on {}", server.host);
+        Ok(exit_code(clean))
+    })
 }
 
 /// The id of the folder `--folder` means: a name within the account, or else

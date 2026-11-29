@@ -25,6 +25,7 @@ cargo fmt --all
 cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
 cargo run -p imapbro-cli -- import <archive-dir> <eml-dir|mbox-file> [--account NAME] [--folder NAME]
 cargo run -p imapbro-cli -- export <archive-dir> <dir> [--account ID] [--folder NAME|ID] [--mbox]
+cargo run -p imapbro-cli -- export-imap <archive-dir> --host H --username U [--port N] [--into FOLDER] [--dry-run]
 ```
 
 Tests that need an IMAP server or the system credential store are `#[ignore]`d:
@@ -297,7 +298,10 @@ backslash escapes inside a heredoc do not survive.
   asks to keep is an `ExportProfile` in the app's settings, saved once a
   login has worked; its password is in the credential store under the same
   entry an account for that mailbox would use, so removing a profile leaves
-  the password alone if the open archive has such an account.
+  the password alone if the open archive has such an account. A profile
+  also remembers when mail was last exported there and how it went, and the
+  form starts from the profile used last. An export that is sending can be
+  stopped; what was sent stays and the next plan finds it there.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,

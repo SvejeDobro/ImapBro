@@ -723,15 +723,23 @@ pub async fn plan_export(
 /// A message the server refuses is reported and skipped. A folder that fails
 /// altogether does not stop the others. `progress` is told the index of the
 /// folder in [`ExportPlan::folders`] and how far it has got.
+///
+/// `cancelled` is asked before every message; once it says yes nothing more
+/// is sent, and the folders not reached have no outcome. What was sent
+/// stays, and the next plan finds it there.
 pub async fn execute_export(
     archive: &Archive,
     connection: &mut Connection,
     plan: &ExportPlan,
     progress: &mut dyn FnMut(usize, Progress),
+    cancelled: &dyn Fn() -> bool,
 ) -> Vec<FolderOutcome> {
     let mut created: HashSet<String> = HashSet::new();
     let mut outcomes = Vec::new();
     for (index, folder) in plan.folders.iter().enumerate() {
+        if cancelled() {
+            break;
+        }
         let result = export_folder(
             archive,
             connection,
@@ -739,6 +747,7 @@ pub async fn execute_export(
             folder,
             &mut created,
             &mut |update| progress(index, update),
+            cancelled,
         )
         .await;
         outcomes.push(FolderOutcome {
@@ -756,6 +765,7 @@ async fn export_folder(
     folder: &ExportFolder,
     created: &mut HashSet<String>,
     progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<FolderReport, RestoreError> {
     let mut report = FolderReport::default();
     let name = &folder.destination;
@@ -773,6 +783,9 @@ async fn export_folder(
 
     let to_restore = folder.messages.len() as u64;
     for (index, item) in folder.messages.iter().enumerate() {
+        if cancelled() {
+            break;
+        }
         let raw = match archive.read_message(&item.hash) {
             Ok(raw) => raw,
             Err(error) => {
@@ -1452,6 +1465,7 @@ mod dovecot_tests {
             &mut fixture.destination,
             &plan,
             &mut |_, _| {},
+            &|| false,
         )
         .await;
         let sent_there: u64 = outcomes
@@ -1498,6 +1512,7 @@ mod dovecot_tests {
             &mut fixture.destination,
             &plan,
             &mut |_, _| {},
+            &|| false,
         )
         .await;
         assert_eq!(fixture.contents("Izvoz").await.len(), 2);
