@@ -11,17 +11,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Task, Window, div, hsla, px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, px,
 };
 use imapbro_core::ContentHash;
 use imapbro_core::transfer::ExportScope;
 
+use crate::dialog::{self, Width};
 use crate::i18n::t;
 use crate::jobs::{self, TransferStep, TransferSummary};
 use crate::{NO_OPEN_VARIABLE, readable_size};
@@ -394,70 +394,41 @@ impl TransferView {
                 .into_any_element(),
         }
     }
-
-    /// A row of buttons of which one is chosen.
-    fn choice<T: Copy + PartialEq + 'static>(
-        &self,
-        prefix: &'static str,
-        options: Vec<(T, SharedString)>,
-        chosen: T,
-        set: fn(&mut Self, T),
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = div().flex_1().min_w_0().flex().flex_wrap().gap_2();
-        for (index, (value, label)) in options.into_iter().enumerate() {
-            let mut button = Button::new(SharedString::from(format!("{prefix}-{index}")))
-                .small()
-                .label(label)
-                .disabled(self.busy.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    set(this, value);
-                    cx.notify();
-                }));
-            if value == chosen {
-                button = button.primary();
-            }
-            row = row.child(button);
-        }
-        row.into_any_element()
-    }
 }
 
 impl Render for TransferView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
-        let note = |text: &'static str| div().text_xs().text_color(muted).child(text);
-        let labelled = |label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .child(div().w(px(150.)).flex_none().text_color(muted).child(label))
-        };
 
         let mut import = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(note(t!(
-                "A folder is read as a tree of .eml files, each subfolder becoming a folder; \
-                 a file is read as an MBOX file. Imported mail goes into a local account: it \
-                 is never synced, and it can be restored to a mail server like any other \
-                 mail. Importing the same files again adds nothing."
-            )))
-            .child(
-                labelled(t!("Folder or file:"))
+            .gap_3()
+            .child(dialog::note(
+                t!(
+                    "A folder is read as a tree of .eml files, each subfolder becoming a folder; \
+                     a file is read as an MBOX file. Imported mail goes into a local account: it \
+                     is never synced, and it can be restored to a mail server like any other \
+                     mail. Importing the same files again adds nothing."
+                ),
+                cx,
+            ))
+            .child(dialog::field(
+                t!("Folder or file"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .child(Input::new(&self.source).disabled(busy)),
                     )
                     .child(
                         Button::new("import-pick-folder")
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .label(t!("Choose folder…"))
+                            .outline()
+                            .label(t!("Folder…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.source.clone(), false, window, cx)
@@ -465,47 +436,24 @@ impl Render for TransferView {
                     )
                     .child(
                         Button::new("import-pick-file")
-                            .icon(Icon::new(IconName::File))
-                            .label(t!("Choose file…"))
+                            .outline()
+                            .label(t!("File…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.source.clone(), true, window, cx)
                             })),
                     ),
-            )
-            .child(
-                labelled(t!("Into account:")).child(
-                    div()
-                        .w(px(360.))
-                        .child(Input::new(&self.account).disabled(busy)),
-                ),
-            )
-            .child(
-                labelled(t!("Folder name:"))
-                    .child(
-                        div()
-                            .w(px(360.))
-                            .child(Input::new(&self.folder).disabled(busy)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("Used for an MBOX file only.")),
-                    ),
-            )
-            .child(
-                div().flex().child(
-                    Button::new("import-go")
-                        .primary()
-                        .icon(Icon::new(IconName::Download))
-                        .label(t!("Import"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
-                ),
-            );
+            ))
+            .child(dialog::field(
+                t!("Into account"),
+                Input::new(&self.account).disabled(busy),
+            ))
+            .child(dialog::field_with_hint(
+                t!("Folder name"),
+                Input::new(&self.folder).disabled(busy),
+                t!("Used for an MBOX file only."),
+                cx,
+            ));
         match (self.busy, &self.imported) {
             (
                 Some(Busy::Importing {
@@ -548,66 +496,89 @@ impl Render for TransferView {
                 .into(),
             ));
         }
+        let chosen = self.what;
+        let values: Vec<What> = what.iter().map(|(value, _)| *value).collect();
+        let view = cx.entity().downgrade();
+        let what = dialog::segmented(
+            "export-what",
+            what.into_iter()
+                .map(|(value, label)| (label, value == chosen)),
+            move |index, _, cx| {
+                let Some(value) = values.get(index).copied() else {
+                    return;
+                };
+                view.update(cx, |this, cx| {
+                    if this.busy.is_none() {
+                        this.what = value;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            },
+            cx,
+        );
+        let format = |id: &'static str, mbox: bool, title: &'static str, text: &'static str| {
+            dialog::radio_card(id, title, text, self.mbox == mbox, cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if this.busy.is_none() {
+                        this.mbox = mbox;
+                        cx.notify();
+                    }
+                },
+            ))
+        };
+        let formats = div()
+            .flex()
+            .items_stretch()
+            .gap_3()
+            .child(format(
+                "export-eml",
+                false,
+                t!("EML files"),
+                t!("One file per message, in a folder per mail folder; opens in any mail program."),
+            ))
+            .child(format(
+                "export-mbox",
+                true,
+                "MBOX",
+                t!(
+                    "One file per folder, holding all its messages; for mail programs that \
+                     import MBOX."
+                ),
+            ));
         let mut export = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(labelled(t!("What:")).child(self.choice(
-                "export-what",
-                what,
-                self.what,
-                |this, what| this.what = what,
-                cx,
-            )))
-            .child(labelled(t!("Format:")).child(self.choice(
-                "export-format",
-                vec![(false, t!("EML files").into()), (true, "MBOX".into())],
-                self.mbox,
-                |this, mbox| this.mbox = mbox,
-                cx,
-            )))
-            .child(note(if self.mbox {
-                t!(
-                    "MBOX: one file per folder, holding all its messages; for mail programs \
-                     that import MBOX."
-                )
-            } else {
-                t!(
-                    "EML: one file per message, in a folder per mail folder; opens in any \
-                     mail program."
-                )
-            }))
-            .child(
-                labelled(t!("Destination folder:"))
+            .gap_3()
+            .child(dialog::field(t!("What"), div().flex().child(what)))
+            .child(dialog::field(t!("Format"), formats))
+            .child(dialog::field_with_hint(
+                t!("Destination folder"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .child(Input::new(&self.destination).disabled(busy)),
                     )
                     .child(
                         Button::new("export-pick")
-                            .icon(Icon::new(IconName::FolderOpen))
+                            .outline()
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.destination.clone(), false, window, cx)
                             })),
                     ),
-            )
-            .child(note(t!(
-                "The folder need not be empty: existing files are never overwritten, a new \
-                 file gets a number added to its name instead."
-            )))
-            .child(
-                div().flex().child(
-                    Button::new("export-go")
-                        .primary()
-                        .icon(Icon::new(IconName::Upload))
-                        .label(t!("Export"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_export(cx))),
+                t!(
+                    "The folder need not be empty: existing files are never overwritten, a new \
+                     file gets a number added to its name instead."
                 ),
-            );
+                cx,
+            ));
         match (self.busy, &self.exported) {
             (Some(Busy::Exporting { done, total }), _) => {
                 let text = t!("Exporting: {done} of {total}", done = done, total = total);
@@ -622,17 +593,13 @@ impl Render for TransferView {
                         .child(self.render_outcome(outcome, cx)),
                 );
                 if let Some(folder) = self.exported_to.clone() {
-                    line = line.child(
-                        Button::new("export-reveal")
-                            .xsmall()
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .label(t!("Open folder"))
-                            .on_click(move |_, _, cx| {
-                                if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
-                                    cx.open_with_system(&folder);
-                                }
-                            }),
-                    );
+                    line = line.child(dialog::helper("export-reveal", t!("Open folder")).on_click(
+                        move |_, _, cx| {
+                            if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                                cx.open_with_system(&folder);
+                            }
+                        },
+                    ));
                 }
                 export = export.child(line);
             }
@@ -661,67 +628,44 @@ impl Render for TransferView {
                     cx.notify();
                 }
             }));
-        let body = div()
-            .id("transfer-body")
-            .size_full()
-            .p_4()
-            .child(match self.pane {
-                Pane::Import => import,
-                Pane::Export => export,
-            });
 
-        let card = div()
-            .w(px(940.))
-            .h(px(680.))
-            .max_w_full()
-            .max_h_full()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("Import / export")),
-                    )
-                    .child(
-                        Button::new("transfer-close")
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("Close"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),
-                    ),
-            )
-            .child(div().px_4().pt_1().child(tab_bar))
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
+        // The footer belongs to the open tab.
+        let go = match self.pane {
+            Pane::Import => Button::new("import-go")
+                .primary()
+                .icon(Icon::new(IconName::Download))
+                .label(t!("Import"))
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
+            Pane::Export => Button::new("export-go")
+                .primary()
+                .icon(Icon::new(IconName::Upload))
+                .label(t!("Export"))
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.start_export(cx))),
+        };
 
-        div()
-            .id("transfer")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p_4()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .child(card)
+        dialog::frame(
+            "transfer",
+            Width::M,
+            IconName::ArrowLeftRight,
+            t!("Import / export"),
+        )
+        .on_close(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed)))
+        .close_disabled(busy)
+        .under_header(div().px(px(dialog::PADDING)).child(tab_bar))
+        .body(match self.pane {
+            Pane::Import => import,
+            Pane::Export => export,
+        })
+        .action(
+            Button::new("transfer-cancel")
+                .outline()
+                .label(t!("Cancel"))
+                .disabled(busy)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),
+        )
+        .action(go)
     }
 }
 

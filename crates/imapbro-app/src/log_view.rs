@@ -151,7 +151,11 @@ impl LogView {
                                     Some((word, rest)) => (word.to_owned(), rest.to_owned()),
                                     None => (text, String::new()),
                                 };
-                                let tag = if good { Tag::success() } else { Tag::danger() };
+                                let tag = if good {
+                                    Tag::success().outline()
+                                } else {
+                                    Tag::danger().outline()
+                                };
                                 div()
                                     .flex_1()
                                     .min_w_0()
