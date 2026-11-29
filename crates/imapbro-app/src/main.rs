@@ -3524,7 +3524,7 @@ impl Render for MainView {
                             .gap_1()
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.search).prefix(
+                                    Input::new(&self.search).cleanable(true).prefix(
                                         Icon::new(assets::IconName::Search)
                                             .small()
                                             .text_color(cx.theme().muted_foreground),
