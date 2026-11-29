@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 futures = "0.3.34"
+# Time zones by name, and the dates of the date picker.
+jiff = "1.0.3"
 gpui-kit = "0.11.0"
 gpui-webview = "0.11.0"
 # The web view library gpui-webview is built on, under the name it uses.

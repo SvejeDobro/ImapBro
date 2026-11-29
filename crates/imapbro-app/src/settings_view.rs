@@ -1,5 +1,6 @@
 //! The settings screen, drawn over the window: how the app looks, which
-//! language it speaks, and whether the open archive syncs by itself.
+//! language it speaks, how it writes dates, and whether the open archive
+//! syncs by itself.
 
 use std::path::PathBuf;
 
@@ -7,15 +8,21 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
-    Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Window, div, hsla, px,
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    hsla, px,
 };
 
 use crate::i18n::{self, Language, t};
 use crate::settings::Settings;
 use crate::theme::{self, Appearance};
+use crate::when::{self, DateStyle};
+
+type Zones = SearchableVec<SharedString>;
 
 pub enum SettingsEvent {
     Closed,
@@ -24,13 +31,47 @@ pub enum SettingsEvent {
 pub struct SettingsView {
     /// The open archive: syncing by the clock is set for each archive.
     dir: PathBuf,
+    /// The time zones to choose from; the first stands for the system's.
+    zones: Entity<SelectState<Zones>>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let system: SharedString = t!("As the system").into();
+        let mut names = vec![system.clone()];
+        names.extend(when::zone_names().into_iter().map(SharedString::from));
+        let chosen = when::zone_name()
+            .and_then(|name| names.iter().position(|known| known.as_ref() == name))
+            .unwrap_or(0);
+        let zones = cx.new(|cx| {
+            SelectState::new(
+                Zones::new(names),
+                Some(gpui_kit::component::IndexPath::default().row(chosen)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let _subscription = cx.subscribe(&zones, move |_, _, event: &SelectEvent<Zones>, cx| {
+            let SelectEvent::Confirm(choice) = event;
+            let name = choice
+                .as_ref()
+                .filter(|choice| **choice != system)
+                .map(|choice| choice.to_string());
+            when::set_zone(name.as_deref());
+            let mut settings = Settings::load();
+            settings.time_zone = name;
+            settings.save();
+            cx.refresh_windows();
+        });
+        Self {
+            dir,
+            zones,
+            _subscription,
+        }
     }
 }
 
@@ -92,6 +133,31 @@ impl Render for SettingsView {
             );
         }
 
+        let mut dates = div().flex().flex_wrap().items_center().gap_2();
+        for choice in DateStyle::ALL {
+            let label = choice.example().unwrap_or(t!("As the language"));
+            let button = Button::new(SharedString::from(format!(
+                "date-style-{}",
+                choice.code().unwrap_or("language")
+            )))
+            .small()
+            .label(label);
+            dates = dates.child(
+                if when::style() == choice {
+                    button.primary()
+                } else {
+                    button
+                }
+                .on_click(move |_, _, cx| {
+                    when::set_style(choice);
+                    let mut settings = Settings::load();
+                    settings.date_format = choice.code().map(str::to_owned);
+                    settings.save();
+                    cx.refresh_windows();
+                }),
+            );
+        }
+
         // Syncing by the clock, for this archive.
         let mut settings = Settings::load();
         let chosen = settings.archive(&self.dir).clone();
@@ -143,6 +209,31 @@ impl Render for SettingsView {
                     .text_color(muted)
                     .child(t!("Some texts change only after the app is restarted.")),
             )
+            .child(section(t!("Dates")))
+            .child(dates)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(t!("Time zone:")),
+                    )
+                    .child(
+                        div().w(px(300.)).child(
+                            Select::new(&self.zones)
+                                .search_placeholder(t!("Find a time zone"))
+                                .menu_max_h(px(260.)),
+                        ),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(t!(
+                "Dates are shown, and read where you type them, in this form and in this time zone."
+            )))
             .child(section(t!("Automatic sync")))
             .child(clock)
             .child(
@@ -164,7 +255,7 @@ impl Render for SettingsView {
 
         let card = div()
             .w(px(620.))
-            .h(px(430.))
+            .h(px(600.))
             .max_w_full()
             .max_h_full()
             .flex()

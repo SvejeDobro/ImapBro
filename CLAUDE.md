@@ -256,6 +256,17 @@ backslash escapes inside a heredoc do not survive.
   (`Settings::saved_searches`) and not in an archive: a query means the same
   in any archive, and the folder chosen in the tree is not part of it. The
   bookmark beside the search box saves, lists and removes them.
+- The advanced search (`search_view.rs`) is a form over the query language,
+  not a second way of searching: it writes the query text into the search
+  box and is filled in from what the box holds. Its "to" date is the last
+  day wanted; the query's `before:` is the day after.
+- Dates are written and read through `when.rs`: the form (`DateStyle`) and
+  the time zone the user chose on the settings screen, or the language's and
+  the system's. Use `when::at`, `when::now` and `when::from_wall`, never
+  `chrono::Local`, so that a chosen zone is honoured. The core reads a day in
+  a query (`28.11.2026` or `2026-11-28`) as midnight UTC; the app moves it to
+  the user's midnight (`when::day_from_utc`), the command line does not. A
+  date with slashes can be read two ways, so query text never carries one.
 - Authentication is modelled as `Password | OAuth2`; only `Password` is
   implemented. Passwords live in the OS keyring, never in the database or logs.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,
@@ -302,8 +313,9 @@ backslash escapes inside a heredoc do not survive.
   screen), else the system's if it is one of ours, else English. Tests and
   `drive.ps1` runs are in English unless `IMAPBRO_LANG=hr` is set.
 - Errors from the core (`error_chain`) are English and are passed into
-  translated texts as values. Dates follow the language
-  (`i18n::date_time_format`).
+  translated texts as values. Dates follow the language unless the user
+  chose a form for them (`when.rs`). The date picker's calendar is the
+  component's own and names months and days in English.
 
 ## Out of scope for v1
 

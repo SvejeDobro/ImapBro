@@ -14,11 +14,13 @@ mod jobs;
 mod log_view;
 mod page;
 mod restore_view;
+mod search_view;
 mod settings;
 mod settings_view;
 mod theme;
 mod transfer_view;
 mod welcome;
+mod when;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -27,7 +29,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{Local, TimeZone};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -56,6 +57,7 @@ use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::log_view::{LogEvent, LogView};
 use crate::restore_view::{RestoreEvent, RestoreView};
+use crate::search_view::{SearchEvent, SearchView};
 use crate::settings::{Settings, WindowPlace};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transfer_view::{Selection, TransferEvent, TransferView};
@@ -72,21 +74,21 @@ type SharedArchive = Rc<RefCell<Archive>>;
 
 fn local_time(unix_seconds: Option<i64>) -> String {
     unix_seconds
-        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-        .map(|time| time.format(i18n::date_time_format()).to_string())
+        .and_then(when::at)
+        .map(|time| time.format(when::date_time_format()).to_string())
         .unwrap_or_default()
 }
 
 /// A date for the message list: without the year while it is this year's.
-fn list_time(unix_seconds: Option<i64>, now: chrono::DateTime<Local>) -> String {
+fn list_time(unix_seconds: Option<i64>, now: chrono::DateTime<chrono::FixedOffset>) -> String {
     use chrono::Datelike as _;
     unix_seconds
-        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .and_then(when::at)
         .map(|time| {
             let format = if time.year() == now.year() {
-                i18n::short_date_time_format()
+                when::short_date_time_format()
             } else {
-                i18n::date_time_format()
+                when::date_time_format()
             };
             time.format(format).to_string()
         })
@@ -137,7 +139,7 @@ fn months(dates: impl Iterator<Item = Option<i64>>) -> Vec<Month> {
     let mut runs: Vec<Month> = Vec::new();
     for (row, date) in dates.enumerate() {
         let when = date
-            .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+            .and_then(when::at)
             .map(|time| (time.year(), time.month()));
         match runs.last_mut() {
             Some(run) if run.when == when => run.len += 1,
@@ -410,7 +412,7 @@ impl ListDelegate for Messages {
                 .flex_none()
                 .text_xs()
                 .text_color(muted)
-                .child(list_time(row.date, Local::now())),
+                .child(list_time(row.date, when::now())),
         );
         if row.attachments > 0 {
             second = second.child(
@@ -907,6 +909,9 @@ struct MainView {
     /// The sync log, while it is open over the window.
     log_view: Option<Entity<LogView>>,
     _log_subscription: Option<Subscription>,
+    /// The advanced search, while it is open over the window.
+    search_view: Option<Entity<SearchView>>,
+    _search_subscription: Option<Subscription>,
     /// The "About" card is open over the window.
     about: bool,
     /// The import and export screen, while it is open over the window.
@@ -1018,6 +1023,8 @@ impl MainView {
             _settings_subscription: None,
             log_view: None,
             _log_subscription: None,
+            search_view: None,
+            _search_subscription: None,
             about: false,
             transfer: None,
             _transfer_subscription: None,
@@ -1083,6 +1090,7 @@ impl MainView {
             || self.archive_view.is_some()
             || self.settings_view.is_some()
             || self.log_view.is_some()
+            || self.search_view.is_some()
             || self.about
             || self.transfer.is_some()
             || self.confirm_delete.is_some();
@@ -1467,16 +1475,23 @@ impl MainView {
 
     /// Opens the settings screen. It only changes settings, so it may open
     /// while a job runs.
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_view.is_some() {
             return;
         }
-        let view = cx.new(|_| SettingsView::new(self.dir.clone()));
+        let dir = self.dir.clone();
+        let view = cx.new(|cx| SettingsView::new(dir, window, cx));
         self._settings_subscription =
             Some(cx.subscribe(&view, |this, _, event: &SettingsEvent, cx| {
                 let SettingsEvent::Closed = event;
                 this.settings_view = None;
                 this._settings_subscription = None;
+                // The time zone may have changed, and with it the month a
+                // message falls in.
+                this.list.update(cx, |list, cx| {
+                    list.delegate_mut().regroup();
+                    cx.notify();
+                });
                 cx.notify();
             }));
         self.settings_view = Some(view);
@@ -1939,6 +1954,28 @@ impl MainView {
         self.refresh_list(cx);
     }
 
+    /// Opens the advanced search, filled in from what the search box holds.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_view.is_some() {
+            return;
+        }
+        let current = self.search.read(cx).value().to_string();
+        let view = cx.new(|cx| SearchView::new(&current, window, cx));
+        self._search_subscription =
+            Some(
+                cx.subscribe_in(&view, window, |this, _, event: &SearchEvent, window, cx| {
+                    if let SearchEvent::Apply(query) = event {
+                        this.use_search(query, window, cx);
+                    }
+                    this.search_view = None;
+                    this._search_subscription = None;
+                    cx.notify();
+                }),
+            );
+        self.search_view = Some(view);
+        cx.notify();
+    }
+
     /// Keeps what is in the search box among the saved searches.
     fn save_search(&mut self, cx: &mut Context<Self>) {
         let text = self.search.read(cx).value().to_string();
@@ -2047,6 +2084,9 @@ impl MainView {
             }
         };
         self.problem = None;
+        // A day in a query is a day on the user's wall, not in UTC.
+        query.since = query.since.and_then(when::day_from_utc);
+        query.before = query.before.and_then(when::day_from_utc);
         query.account = self.place.account;
         query.folder = self.place.folder;
         self.list.update(cx, |list, cx| {
@@ -2221,6 +2261,7 @@ impl MainView {
             && self.archive_view.is_none()
             && self.settings_view.is_none()
             && self.log_view.is_none()
+            && self.search_view.is_none()
             && !self.about
             && self.transfer.is_none()
             && self.confirm_delete.is_none()
@@ -3503,7 +3544,9 @@ impl Render for MainView {
                                 .small()
                                 .icon(Icon::new(assets::IconName::Settings))
                                 .tooltip(t!("Settings"))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx)
+                                })),
                         ),
                     ),
             )
@@ -3530,6 +3573,15 @@ impl Render for MainView {
                                             .text_color(cx.theme().muted_foreground),
                                     ),
                                 ),
+                            )
+                            .child(
+                                Button::new("advanced-search")
+                                    .ghost()
+                                    .icon(Icon::new(assets::IconName::SlidersHorizontal))
+                                    .tooltip(t!("Advanced search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_search(window, cx)
+                                    })),
                             )
                             .child(self.render_saved_searches(cx)),
                     )
@@ -3625,7 +3677,7 @@ impl Render for MainView {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(t!(
                                                     "Last sync: {time}",
-                                                    time = list_time(Some(at), Local::now())
+                                                    time = list_time(Some(at), when::now())
                                                 ))
                                         })),
                                 ),
@@ -3659,6 +3711,7 @@ impl Render for MainView {
             .children(self.archive_view.clone())
             .children(self.settings_view.clone())
             .children(self.log_view.clone())
+            .children(self.search_view.clone())
             .children(self.render_about(cx))
             .children(self.transfer.clone())
     }
@@ -3896,7 +3949,10 @@ fn remember_window(window: &Window) {
 
 fn main() {
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
-    i18n::choose_language(Settings::load().language.as_deref());
+    let settings = Settings::load();
+    i18n::choose_language(settings.language.as_deref());
+    when::set_style(when::DateStyle::from_code(settings.date_format.as_deref()));
+    when::set_zone(settings.time_zone.as_deref());
     let (path, start) = arguments();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);

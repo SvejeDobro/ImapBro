@@ -4230,6 +4230,7 @@ dependencies = [
  "gpui-kit",
  "gpui-webview",
  "imapbro-core",
+ "jiff",
  "lb-wry",
  "serde",
  "serde_json",

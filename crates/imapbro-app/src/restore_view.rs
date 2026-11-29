@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -98,17 +98,14 @@ fn parse_local_time(text: &str) -> Option<i64> {
         Some((date, time)) => (date.trim(), Some(time.trim())),
         None => (text, None),
     };
-    let date = ["%d.%m.%Y.", "%d.%m.%Y", "%Y-%m-%d"]
+    let date = crate::when::typed_date_formats()
         .iter()
         .find_map(|format| NaiveDate::parse_from_str(date_text, format).ok())?;
     let time = match time_text {
         Some(time) => NaiveTime::parse_from_str(time, "%H:%M").ok()?,
         None => NaiveTime::from_hms_opt(23, 59, 59)?,
     };
-    NaiveDateTime::new(date, time)
-        .and_local_timezone(Local)
-        .earliest()
-        .map(|local| local.timestamp())
+    crate::when::from_wall(NaiveDateTime::new(date, time))
 }
 
 /// The folders restored unless the user changes the selection: all but the

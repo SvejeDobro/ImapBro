@@ -58,6 +58,14 @@ pub struct Settings {
     /// `light` or `dark`; `None` follows the system.
     #[serde(default)]
     pub appearance: Option<String>,
+    /// How dates are written, as a code of `when::DateStyle`; `None` is as
+    /// the language writes them.
+    #[serde(default)]
+    pub date_format: Option<String>,
+    /// The time zone dates are shown and read in, by name; `None` is the
+    /// system's.
+    #[serde(default)]
+    pub time_zone: Option<String>,
     /// Searches the user kept, as they were typed, in the order they were
     /// kept. They are the user's, not an archive's: a query means the same
     /// in any archive.
