@@ -89,7 +89,7 @@ enum Command {
     /// Find messages, newest first
     ///
     /// Words match anywhere, ignoring case and diacritics. Narrow with
-    /// from:, to:, subject:, file:, has:attachment, since:2026-01-31 and
+    /// from:, to:, subject:, file:, has:attachment, since:31.1.2026 and
     /// before:2026-02-28; put a phrase in quotes. No query lists everything.
     Search {
         /// Archive directory

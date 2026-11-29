@@ -24,7 +24,7 @@ const INDEX_BATCH: usize = 100;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum QueryError {
-    #[error("{0:?} is not a date; write it as 2026-11-28")]
+    #[error("{0:?} is not a date; write it as 28.11.2026 or 2026-11-28")]
     BadDate(String),
 }
 
@@ -169,15 +169,43 @@ fn tokens(input: &str) -> Vec<(Option<String>, String, bool)> {
     }
 }
 
-/// Midnight UTC at the start of a `YYYY-MM-DD` day, as Unix seconds.
+/// A day written as `28.11.2026` (a dot after the year is fine, and so are
+/// single digits), as `YYYY-MM-DD`.
+fn day_first(text: &str) -> Option<String> {
+    let mut parts = text.strip_suffix('.').unwrap_or(text).split('.');
+    let (day, month, year) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |part: &str, most: usize| {
+        (1..=most).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    (parts.next().is_none() && digits(day, 2) && digits(month, 2) && year.len() == 4)
+        .then(|| format!("{year}-{month:0>2}-{day:0>2}"))
+        .filter(|_| digits(year, 4))
+}
+
+/// Midnight UTC at the start of a day, as Unix seconds. The day is written
+/// `YYYY-MM-DD` or, as the app shows dates, `DD.MM.YYYY`.
 fn day(text: &str) -> std::result::Result<i64, QueryError> {
-    let well_formed = text.len() == 10
-        && text.bytes().enumerate().all(|(index, byte)| match index {
+    let iso = day_first(text).unwrap_or_else(|| text.to_owned());
+    let well_formed = iso.len() == 10
+        && iso.bytes().enumerate().all(|(index, byte)| match index {
             4 | 7 => byte == b'-',
             _ => byte.is_ascii_digit(),
         });
-    well_formed
-        .then(|| DateTime::parse_rfc3339(&format!("{text}T00:00:00Z")))
+    // The parser lets 31 February through as a day of March.
+    let in_month = well_formed && {
+        let number = |range: std::ops::Range<usize>| iso[range].parse::<u32>().unwrap_or(0);
+        let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        (1..=days).contains(&day)
+    };
+    in_month
+        .then(|| DateTime::parse_rfc3339(&format!("{iso}T00:00:00Z")))
         .flatten()
         .filter(DateTime::is_valid)
         .map(|date| date.to_timestamp())
@@ -504,6 +532,14 @@ mod tests {
         assert_eq!(
             Query::parse("since:jučer"),
             Err(QueryError::BadDate("jučer".to_owned()))
+        );
+        assert_eq!(
+            Query::parse("since:6.1.2026. before:01.02.2026"),
+            Query::parse("since:2026-01-06 before:2026-02-01")
+        );
+        assert_eq!(
+            Query::parse("since:31.2.2026"),
+            Err(QueryError::BadDate("31.2.2026".to_owned()))
         );
         assert_eq!(
             Query::parse("before:2026-13-45"),

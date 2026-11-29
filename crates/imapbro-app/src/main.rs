@@ -954,7 +954,7 @@ impl MainView {
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!(
-                    "Search: invoice from:ivan has:attachment since:2026-01-01"
+                    "Search: invoice from:ivan has:attachment since:1.1.2026"
                 ))
                 .default_value(start.search.clone().unwrap_or_default())
         });
