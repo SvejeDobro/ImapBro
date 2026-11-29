@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::archive::{ArchiveError, Batch, Event, Folder, RestoreItem, Scope, now};
 use crate::imap::{self, Connection, ImapError, ServerFolder, mutf7};
+use crate::transfer::ExportScope;
 use crate::{Archive, ContentHash};
 
 /// Messages appended between two commits of the restore log.
@@ -510,6 +511,299 @@ async fn append(
         }
         other => other,
     }
+}
+
+/// What to send to a mailbox that is not an account of the archive.
+#[derive(Debug, Clone)]
+pub struct ExportRequest {
+    pub scope: ExportScope,
+    /// Put everything below this destination folder instead of into folders
+    /// of the same name.
+    pub into: Option<String>,
+}
+
+/// The destination folder for hand-picked messages when none is named: they
+/// come from anywhere, so no folder of theirs can stand for all of them.
+pub const PICKED_FOLDER: &str = "ImapBro";
+
+/// One destination folder's part of an export plan.
+#[derive(Debug, Clone)]
+pub struct ExportFolder {
+    /// What is sent there, as people name it: the account and the folder.
+    /// Empty for hand-picked messages.
+    pub source: String,
+    /// Destination folder, named as the server spells or will spell it.
+    pub destination: String,
+    pub destination_exists: bool,
+    /// Messages to append, oldest first.
+    pub messages: Vec<RestoreItem>,
+    /// Messages the destination folder already holds.
+    pub already_there: u64,
+    /// Of `messages`, those without a Message-ID. The destination folder has
+    /// mail in it, and without that header there is no telling whether one
+    /// of these is among it; they are sent, and may be there twice then.
+    pub without_id: u64,
+}
+
+impl ExportFolder {
+    pub fn bytes(&self) -> u64 {
+        self.messages.iter().map(|item| item.size).sum()
+    }
+}
+
+/// What an export sends where.
+#[derive(Debug, Clone)]
+pub struct ExportPlan {
+    pub folders: Vec<ExportFolder>,
+    layout: Layout,
+    existing: HashSet<String>,
+}
+
+/// Plans an export to the mailbox `connection` is logged in to, which is only
+/// read from. The mailbox need not be, and is not treated as, an account of
+/// the archive: what it already holds is told by Message-ID alone, and the
+/// export is not recorded in the archive.
+///
+/// Folders keep their names, a folder with a role going to the destination's
+/// folder with that role. Mail of several accounts goes below a folder per
+/// account, so that their inboxes are not poured into one.
+pub async fn plan_export(
+    archive: &Archive,
+    connection: &mut Connection,
+    request: &ExportRequest,
+) -> Result<ExportPlan, RestoreError> {
+    let listed = connection.list_folders().await?;
+    let layout = Layout::of(
+        listed
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.delimiter.as_deref())),
+    );
+    let below: Vec<String> = match request.into.as_deref().map(str::trim) {
+        Some(parent) if !parent.is_empty() => layout.components(&mutf7::encode(parent)),
+        _ => Vec::new(),
+    };
+
+    // What is sent, as (source, wanted destination, messages).
+    let mut parts: Vec<(String, String, Vec<RestoreItem>)> = Vec::new();
+    match &request.scope {
+        ExportScope::Messages(hashes) => {
+            let components = if below.is_empty() {
+                vec![PICKED_FOLDER.to_owned()]
+            } else {
+                below.clone()
+            };
+            parts.push((
+                String::new(),
+                layout.name(&components),
+                archive.items_of(hashes)?,
+            ));
+        }
+        scope => {
+            let accounts = archive.accounts()?;
+            if let ExportScope::Account(id) = scope
+                && !accounts.iter().any(|account| account.id == *id)
+            {
+                return Err(ArchiveError::UnknownAccount(*id).into());
+            }
+            let mut chosen = Vec::new();
+            for account in &accounts {
+                if matches!(scope, ExportScope::Account(id) if *id != account.id) {
+                    continue;
+                }
+                let folders = archive.folders(account.id)?;
+                let source_layout = Layout::of(
+                    folders
+                        .iter()
+                        .map(|folder| (folder.path.as_str(), folder.delimiter.as_deref())),
+                );
+                for folder in folders {
+                    if matches!(scope, ExportScope::Folder(id) if *id != folder.id) {
+                        continue;
+                    }
+                    // What the archive holds, mail since deleted on the
+                    // server included, as the export to files has it.
+                    let items = archive.restorable(folder.id, Scope::Everything)?;
+                    if !items.is_empty() {
+                        chosen.push((account, source_layout.clone(), folder, items));
+                    }
+                }
+            }
+            let several = chosen
+                .iter()
+                .map(|(account, ..)| account.id)
+                .collect::<HashSet<_>>()
+                .len()
+                > 1;
+            for (account, source_layout, folder, items) in chosen {
+                let mut components = below.clone();
+                if several {
+                    components.push(account.name.clone());
+                }
+                // Only a folder that goes to its own name can go to the
+                // folder with its role instead.
+                let by_role = match &folder.special_use {
+                    Some(role) if components.is_empty() => listed
+                        .iter()
+                        .find(|there| there.selectable && there.special_use == Some(role.as_str()))
+                        .map(|there| there.name.clone()),
+                    _ => None,
+                };
+                components.extend(source_layout.components(&folder.path));
+                let wanted = by_role.unwrap_or_else(|| layout.name(&components));
+                let source = format!("{} / {}", account.name, imap::display_name(&folder.path));
+                parts.push((source, wanted, items));
+            }
+        }
+    }
+
+    let mut folders = Vec::new();
+    let mut planned: HashMap<String, HashSet<ContentHash>> = HashMap::new();
+    for (source, wanted, items) in parts {
+        let existing = listed
+            .iter()
+            .find(|folder| folder.selectable && same_folder(&folder.name, &wanted));
+        let destination = existing.map_or(wanted, |folder| folder.name.clone());
+
+        let mut there: HashSet<String> = HashSet::new();
+        if existing.is_some() && connection.examine(&destination).await?.exists > 0 {
+            let uids: Vec<u32> = connection
+                .list_messages()
+                .await?
+                .iter()
+                .map(|message| message.uid)
+                .collect();
+            there = connection.message_ids(&uids).await?;
+        }
+
+        let taken = planned.entry(destination.clone()).or_default();
+        let mut messages = Vec::new();
+        let mut already_there = 0;
+        let mut without_id = 0;
+        for item in items {
+            if !taken.insert(item.hash) {
+                // Another source folder already sends it here.
+                already_there += 1;
+            } else if there.is_empty() {
+                messages.push(item);
+            } else {
+                let id = archive
+                    .read_message(&item.hash)
+                    .ok()
+                    .and_then(|raw| imap::message_id(&raw));
+                match id {
+                    Some(id) if there.contains(&id) => already_there += 1,
+                    Some(_) => messages.push(item),
+                    None => {
+                        without_id += 1;
+                        messages.push(item);
+                    }
+                }
+            }
+        }
+        folders.push(ExportFolder {
+            source,
+            destination,
+            destination_exists: existing.is_some(),
+            messages,
+            already_there,
+            without_id,
+        });
+    }
+
+    Ok(ExportPlan {
+        folders,
+        layout,
+        existing: listed.into_iter().map(|folder| folder.name).collect(),
+    })
+}
+
+/// Carries out an export plan on the mailbox `connection` is logged in to.
+/// The archive is only read.
+///
+/// A message the server refuses is reported and skipped. A folder that fails
+/// altogether does not stop the others. `progress` is told the index of the
+/// folder in [`ExportPlan::folders`] and how far it has got.
+pub async fn execute_export(
+    archive: &Archive,
+    connection: &mut Connection,
+    plan: &ExportPlan,
+    progress: &mut dyn FnMut(usize, Progress),
+) -> Vec<FolderOutcome> {
+    let mut created: HashSet<String> = HashSet::new();
+    let mut outcomes = Vec::new();
+    for (index, folder) in plan.folders.iter().enumerate() {
+        let result = export_folder(
+            archive,
+            connection,
+            plan,
+            folder,
+            &mut created,
+            &mut |update| progress(index, update),
+        )
+        .await;
+        outcomes.push(FolderOutcome {
+            folder: index,
+            result,
+        });
+    }
+    outcomes
+}
+
+async fn export_folder(
+    archive: &Archive,
+    connection: &mut Connection,
+    plan: &ExportPlan,
+    folder: &ExportFolder,
+    created: &mut HashSet<String>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<FolderReport, RestoreError> {
+    let mut report = FolderReport::default();
+    let name = &folder.destination;
+
+    if !folder.destination_exists && !created.contains(name) {
+        for ancestor in plan.layout.ancestors(name) {
+            if !plan.existing.contains(&ancestor) && created.insert(ancestor.clone()) {
+                let _ = connection.create_folder(&ancestor).await;
+            }
+        }
+        connection.create_folder(name).await?;
+        created.insert(name.clone());
+        report.created = true;
+    }
+
+    let to_restore = folder.messages.len() as u64;
+    for (index, item) in folder.messages.iter().enumerate() {
+        let raw = match archive.read_message(&item.hash) {
+            Ok(raw) => raw,
+            Err(error) => {
+                report.failed.push(Failure {
+                    hash: item.hash,
+                    reason: format!("cannot be read from the archive: {error}"),
+                });
+                continue;
+            }
+        };
+        match append(connection, name, item, &raw).await {
+            Ok(_) => {
+                report.restored += 1;
+                report.restored_bytes += raw.len() as u64;
+            }
+            Err(ImapError::Rejected(reason)) => report.failed.push(Failure {
+                hash: item.hash,
+                reason,
+            }),
+            // The connection is gone. What was sent stays; the next run
+            // finds it there by its Message-ID.
+            Err(error) => return Err(error.into()),
+        }
+        if (index + 1).is_multiple_of(LOG_EVERY) || index as u64 + 1 == to_restore {
+            progress(Progress {
+                restored: index as u64 + 1,
+                to_restore,
+            });
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1105,6 +1399,108 @@ mod dovecot_tests {
             plan(&fixture.archive, &mut fixture.destination, &unknown).await,
             Err(RestoreError::UnknownFolder(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn mail_is_exported_to_a_mailbox_by_message_id_and_only_once() {
+        let mut fixture = Fixture::new("export-imap").await;
+        let (one, sent, bill) = (message("prva"), message("poslana"), message("racun"));
+        let nested = mutf7::encode("Računi/2024");
+        fixture.source.create_folder(&nested).await.unwrap();
+        fixture.put("INBOX", &["\\Seen"], &one).await;
+        fixture.put("Sent", &["\\Seen"], &sent).await;
+        fixture.put(&nested, &["\\Flagged"], &bill).await;
+        fixture.archive_source().await;
+        // One of the messages is at the destination already.
+        fixture
+            .destination
+            .append("INBOX", &[], None, &one)
+            .await
+            .unwrap();
+
+        let request = ExportRequest {
+            scope: ExportScope::Account(fixture.source_account),
+            into: None,
+        };
+        let plan = plan_export(&fixture.archive, &mut fixture.destination, &request)
+            .await
+            .unwrap();
+        let planned: Vec<(&str, bool, usize, u64)> = plan
+            .folders
+            .iter()
+            .map(|folder| {
+                (
+                    folder.destination.as_str(),
+                    folder.destination_exists,
+                    folder.messages.len(),
+                    folder.already_there,
+                )
+            })
+            .collect();
+        assert_eq!(
+            planned,
+            vec![
+                ("INBOX", true, 0, 1),
+                (nested.as_str(), false, 1, 0),
+                ("Sent", true, 1, 0)
+            ]
+        );
+
+        let outcomes = execute_export(
+            &fixture.archive,
+            &mut fixture.destination,
+            &plan,
+            &mut |_, _| {},
+        )
+        .await;
+        let sent_there: u64 = outcomes
+            .iter()
+            .map(|outcome| outcome.result.as_ref().unwrap().restored)
+            .sum();
+        assert_eq!(sent_there, 2);
+        let there = fixture.contents(&nested).await;
+        assert_eq!(there.len(), 1);
+        assert!(there[0].1.contains(&"\\Flagged".to_owned()));
+
+        // A second export finds everything there and sends nothing.
+        let again = plan_export(&fixture.archive, &mut fixture.destination, &request)
+            .await
+            .unwrap();
+        assert!(
+            again
+                .folders
+                .iter()
+                .all(|folder| folder.messages.is_empty())
+        );
+        assert_eq!(
+            again
+                .folders
+                .iter()
+                .map(|folder| folder.already_there)
+                .sum::<u64>(),
+            3
+        );
+
+        // Hand-picked messages go to one folder, below the one that is named.
+        let picked = ExportRequest {
+            scope: ExportScope::Messages(vec![ContentHash::of(&bill), ContentHash::of(&sent)]),
+            into: Some("Izvoz".to_owned()),
+        };
+        let plan = plan_export(&fixture.archive, &mut fixture.destination, &picked)
+            .await
+            .unwrap();
+        assert_eq!(plan.folders.len(), 1);
+        assert_eq!(plan.folders[0].destination, "Izvoz");
+        assert_eq!(plan.folders[0].messages.len(), 2);
+        execute_export(
+            &fixture.archive,
+            &mut fixture.destination,
+            &plan,
+            &mut |_, _| {},
+        )
+        .await;
+        assert_eq!(fixture.contents("Izvoz").await.len(), 2);
     }
 
     #[tokio::test]

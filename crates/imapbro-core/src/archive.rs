@@ -1267,6 +1267,44 @@ impl Archive {
         Ok(items)
     }
 
+    /// These messages as something to put on a server, each once, oldest
+    /// first: with the flags and the date of the newest place the archive
+    /// knows them in. Messages the archive does not hold are left out.
+    pub fn items_of(&self, hashes: &[ContentHash]) -> Result<Vec<RestoreItem>> {
+        let mut statement = self.db.prepare(
+            "SELECT l.flags, l.internal_date, m.size
+             FROM messages m LEFT JOIN locations l ON l.message_hash = m.hash
+             WHERE m.hash = ?1
+             ORDER BY l.first_seen_at DESC, l.uid DESC
+             LIMIT 1",
+        )?;
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for hash in hashes {
+            if !seen.insert(*hash) {
+                continue;
+            }
+            let found = statement
+                .query_row(params![hash.as_bytes().as_slice()], |row| {
+                    let flags: Option<String> = row.get(0)?;
+                    Ok(RestoreItem {
+                        hash: *hash,
+                        flags: flags
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .map(str::to_owned)
+                            .collect(),
+                        internal_date: row.get(1)?,
+                        size: row.get::<_, i64>(2)? as u64,
+                    })
+                })
+                .optional()?;
+            items.extend(found);
+        }
+        items.sort_by_key(|item| item.internal_date);
+        Ok(items)
+    }
+
     /// Which message each UID of a folder held, for every UID the archive has
     /// ever seen under this UIDVALIDITY.
     pub fn hashes_by_uid(
