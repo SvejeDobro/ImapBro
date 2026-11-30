@@ -312,8 +312,18 @@ backslash escapes inside a heredoc do not survive.
   from it and logs in with XOAUTH2 (`imap::Login::Token`); code that
   connects an account asks `oauth::login_for`, never the keyring directly.
   No server of ours takes part, and none may: that is what keeps the app
-  out of Google's yearly security assessment. Adding such an account in the
-  app and the command line is not written yet.
+  out of Google's yearly security assessment. The command line cannot add
+  such an account yet.
+- On the accounts screen a mailbox at Google (`oauth::Provider::for_host`)
+  is signed in to on Google's page when the app has a registration; an app
+  password stays a choice beside it, and the only way without one. The
+  sign-in is the form's first step (`jobs::spawn_sign_in`): it opens the
+  browser, can be cancelled while it waits, and offers the page's address
+  for copying. As with a password, nothing is kept until the folders are
+  chosen. An account added this way has no server fields to edit and a
+  "Sign in again…" for when Google stops honouring the saved sign-in. A
+  folder of flagged mail (Gmail's "Starred") starts unticked like spam and
+  deleted mail: it is a second view of mail that is in other folders.
 - The app's registration with Google (client id and "secret") is not in the
   repository. `oauth::Client::google` reads it from
   `IMAPBRO_GOOGLE_CLIENT_ID` / `IMAPBRO_GOOGLE_CLIENT_SECRET`, or from

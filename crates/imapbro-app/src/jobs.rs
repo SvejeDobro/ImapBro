@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
-use imapbro_core::archive::{Account, ArchiveError, NewAccount, Security};
+use imapbro_core::archive::{Account, ArchiveError, AuthKind, NewAccount, Security};
 use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server, ServerFolder};
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{
@@ -115,11 +115,7 @@ fn run_sync(
         ..SyncOptions::default()
     };
 
-    let password = |account: &Account| {
-        oauth::login_for(account)
-            .map_err(|error| error_chain(&error))?
-            .ok_or_else(|| t!("no saved password").to_owned())
-    };
+    let password = login_of;
     let mut account_name = String::new();
     let mut account_id = 0;
     let result = runtime.block_on(sync::sync_archive(
@@ -256,11 +252,160 @@ pub fn spawn_check_account(
     in_background(move || run_check_account(dir, account, password, pin, editing))
 }
 
-/// The password to use for an account being edited: the one just typed, or
-/// the one saved for the account as it was.
-fn password_for(typed: Option<String>, old: Option<&Account>) -> Result<String, String> {
+/// What a new account logs in with, kept once its folders are chosen.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Secret {
+    Password(String),
+    /// The refresh token of a sign-in through the provider's page.
+    SignIn(String),
+}
+
+/// What a sign-in through the provider's page has to say.
+pub enum SignInStep {
+    /// The page to open in the browser; the job now waits for it.
+    Open(String),
+    /// Signed in, and the login to the server works: the token to keep and
+    /// the folders the server has.
+    Works {
+        refresh: String,
+        folders: Vec<ServerFolder>,
+    },
+    Cancelled,
+    Failed(String),
+}
+
+/// Signs in to the mailbox of `account` on its provider's page and logs in
+/// to the server with what that gives. Nothing is kept for a new account;
+/// for `editing`, an account the archive has, the new sign-in replaces the
+/// stored one. Setting `cancel` ends the wait for the browser.
+pub fn spawn_sign_in(
+    dir: PathBuf,
+    account: NewAccount,
+    editing: Option<i64>,
+    cancel: Arc<AtomicBool>,
+) -> UnboundedReceiver<SignInStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        let done = run_sign_in(&dir, &account, editing, &cancel, &sender);
+        let _ = sender.unbounded_send(done);
+    });
+    receiver
+}
+
+fn run_sign_in(
+    dir: &PathBuf,
+    account: &NewAccount,
+    editing: Option<i64>,
+    cancel: &AtomicBool,
+    sender: &UnboundedSender<SignInStep>,
+) -> SignInStep {
+    let failed = SignInStep::Failed;
+    let known = match Archive::open_read_only(dir).and_then(|archive| archive.accounts()) {
+        Ok(known) => known,
+        Err(error) => {
+            return failed(t!(
+                "Cannot read the archive: {error}",
+                error = error_chain(&error)
+            ));
+        }
+    };
+    if known
+        .iter()
+        .any(|known| Some(known.id) != editing && is_same_account(known, account))
+    {
+        return failed(duplicate());
+    }
+    let (Some(provider), Some(client)) = (
+        oauth::Provider::for_host(&account.host),
+        oauth::Client::for_host(&account.host),
+    ) else {
+        return failed(t!("Signing in on a web page is not set up for this server.").to_owned());
+    };
+    let flow = match oauth::Flow::start(provider, client, Some(&account.username)) {
+        Ok(flow) => flow,
+        Err(error) => return failed(sign_in_problem(&error)),
+    };
+    let _ = sender.unbounded_send(SignInStep::Open(flow.url().to_owned()));
+    let tokens = match flow.finish(&|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        Ok(tokens) => tokens,
+        Err(oauth::OAuthError::Cancelled) => return SignInStep::Cancelled,
+        Err(error) => return failed(sign_in_problem(&error)),
+    };
+    let Some(refresh) = tokens.refresh else {
+        return failed(sign_in_problem(&oauth::OAuthError::BadAnswer));
+    };
+    let runtime = match runtime() {
+        Ok(runtime) => runtime,
+        Err(problem) => return failed(problem),
+    };
+    let server = Server {
+        host: account.host.clone(),
+        port: account.port,
+        security: account.security,
+        certificates: CertificateCheck::Verify,
+    };
+    let login = imap::Login::Token(tokens.access);
+    let folders = match runtime.block_on(list_folders(&server, &account.username, login)) {
+        Ok(folders) => folders,
+        // The page signs in whoever the user picks there; the server takes
+        // the token only for the mailbox it was given for.
+        Err(ImapError::LoginRefused(_)) => {
+            return failed(t!(
+                "The server refused the sign-in. Sign in on the page with the address in the form, {address}, and check that IMAP is allowed for the mailbox.",
+                address = account.username
+            ));
+        }
+        Err(error) => return failed(login_problem(&error)),
+    };
+    if editing.is_some()
+        && let Err(error) =
+            credentials::store_token(&account.host, account.port, &account.username, &refresh)
+    {
+        return failed(t!(
+            "Cannot save the sign-in: {error}",
+            error = error_chain(&error)
+        ));
+    }
+    SignInStep::Works { refresh, folders }
+}
+
+/// Why a sign-in on the provider's page did not work, in the user's words.
+fn sign_in_problem(error: &oauth::OAuthError) -> String {
+    match error {
+        oauth::OAuthError::Denied(_) => {
+            t!("The sign-in was not allowed on the page in the browser.").to_owned()
+        }
+        oauth::OAuthError::TimedOut => {
+            t!("The sign-in was not finished in the browser in time; try again.").to_owned()
+        }
+        other => t!("The sign-in failed: {error}", error = error_chain(other)),
+    }
+}
+
+/// What an account of the archive logs in with, or why it cannot.
+fn login_of(account: &Account) -> Result<imap::Login, String> {
+    match oauth::login_for(account) {
+        Ok(Some(login)) => Ok(login),
+        Ok(None) if account.auth == AuthKind::OAuth2 => {
+            Err(t!("not signed in; sign in again on the accounts screen").to_owned())
+        }
+        Ok(None) => Err(t!("no saved password").to_owned()),
+        Err(oauth::OAuthError::Expired(_)) => Err(t!(
+            "the sign-in is no longer valid; sign in again on the accounts screen"
+        )
+        .to_owned()),
+        Err(error) => Err(error_chain(&error)),
+    }
+}
+
+/// What to log in with for an account being edited: the password just
+/// typed, or what is saved for the account as it was.
+fn password_for(typed: Option<String>, old: Option<&Account>) -> Result<imap::Login, String> {
     if let Some(typed) = typed {
-        return Ok(typed);
+        return Ok(imap::Login::Password(typed));
+    }
+    if let Some(old) = old.filter(|old| old.auth == AuthKind::OAuth2) {
+        return login_of(old);
     }
     // A local account has no server and so no password either.
     let saved = old.filter(|old| !old.is_local()).and_then(|old| {
@@ -268,7 +413,9 @@ fn password_for(typed: Option<String>, old: Option<&Account>) -> Result<String, 
             .ok()
             .flatten()
     });
-    saved.ok_or_else(|| t!("No password is saved for the account; enter it.").to_owned())
+    saved
+        .map(imap::Login::Password)
+        .ok_or_else(|| t!("No password is saved for the account; enter it.").to_owned())
 }
 
 /// Why a login did not work, in the user's words.
@@ -387,13 +534,13 @@ fn run_check_account(
     })
 }
 
-/// Adds an account whose login was checked: stores its password, adds it to
-/// the archive and records its folders, each with the user's decision about
-/// archiving it.
+/// Adds an account whose login was checked: stores its password or its
+/// sign-in, adds it to the archive and records its folders, each with the
+/// user's decision about archiving it.
 pub fn spawn_add_account(
     dir: PathBuf,
     account: NewAccount,
-    password: String,
+    password: Secret,
     pin: Option<ContentHash>,
     folders: Vec<(ServerFolder, bool)>,
 ) -> oneshot::Receiver<Result<(), String>> {
@@ -413,7 +560,7 @@ fn open_for_writing(dir: &PathBuf) -> Result<Archive, String> {
 fn run_add_account(
     dir: PathBuf,
     account: NewAccount,
-    password: String,
+    password: Secret,
     pin: Option<ContentHash>,
     folders: Vec<(ServerFolder, bool)>,
 ) -> Result<(), String> {
@@ -422,13 +569,26 @@ fn run_add_account(
     if known.iter().any(|known| is_same_account(known, &account)) {
         return Err(duplicate());
     }
-    credentials::store_password(&account.host, account.port, &account.username, &password)
-        .map_err(|error| {
-            t!(
-                "Cannot save the password: {error}",
-                error = error_chain(&error)
-            )
-        })?;
+    match &password {
+        Secret::Password(password) => {
+            credentials::store_password(&account.host, account.port, &account.username, password)
+                .map_err(|error| {
+                    t!(
+                        "Cannot save the password: {error}",
+                        error = error_chain(&error)
+                    )
+                })?
+        }
+        Secret::SignIn(refresh) => {
+            credentials::store_token(&account.host, account.port, &account.username, refresh)
+                .map_err(|error| {
+                    t!(
+                        "Cannot save the sign-in: {error}",
+                        error = error_chain(&error)
+                    )
+                })?
+        }
+    }
     (|| -> Result<(), ArchiveError> {
         let id = archive.add_account(account, imapbro_core::archive::now())?;
         if pin.is_some() {
@@ -488,8 +648,10 @@ fn run_update_account(
     let local = old.is_local();
     let moved =
         !local && (!old.host.eq_ignore_ascii_case(&account.host) || old.port != account.port);
-    if !local && (password.is_some() || moved) {
-        let password = password_for(password, Some(old))?;
+    if !local && old.auth != AuthKind::OAuth2 && (password.is_some() || moved) {
+        let imap::Login::Password(password) = password_for(password, Some(old))? else {
+            return Err(t!("No password is saved for the account; enter it.").to_owned());
+        };
         credentials::store_password(&account.host, account.port, &old.username, &password)
             .map_err(|error| {
                 t!(
@@ -579,9 +741,7 @@ fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
     if account.is_local() {
         return Err(t!("A local account has no server to read folders from.").to_owned());
     }
-    let password = oauth::login_for(account)
-        .map_err(|error| error_chain(&error))?
-        .ok_or_else(|| t!("The account has no saved password.").to_owned())?;
+    let password = login_of(account)?;
     let server = Server::for_account(account);
     let listed = runtime()?
         .block_on(list_folders(&server, &account.username, &password))
@@ -870,10 +1030,9 @@ fn run_restore(
             account = name
         );
     }
-    let password = match oauth::login_for(destination) {
-        Ok(Some(password)) => password,
-        Ok(None) => return t!("{account}: no saved password.", account = destination.name),
-        Err(error) => return format!("{}: {}", destination.name, error_chain(&error)),
+    let password = match login_of(destination) {
+        Ok(password) => password,
+        Err(problem) => return format!("{}: {problem}", destination.name),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

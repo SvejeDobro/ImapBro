@@ -9,10 +9,18 @@
 //! server whose certificate cannot be verified is not refused outright and
 //! not accepted silently either: the user is shown its fingerprint and may
 //! choose to trust that one certificate.
+//!
+//! A mailbox at Google takes no password of the account's own. There the
+//! first step is a sign-in on Google's page in the browser (`oauth` in the
+//! core), and what is kept is the permission that gives, not a password. An
+//! app password stays possible for those who would rather have that.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -21,14 +29,14 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use imapbro_core::ContentHash;
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Security};
 use imapbro_core::imap::{self, ServerFolder};
 use imapbro_core::search::Query;
+use imapbro_core::{ContentHash, oauth};
 
 use crate::SharedArchive;
 use crate::avatar;
@@ -36,7 +44,7 @@ use crate::dialog::{self, Width};
 use crate::discover::{self, Found};
 use crate::folders::{self, FolderInfo, FolderNode};
 use crate::i18n::t;
-use crate::jobs::{self, CheckOutcome};
+use crate::jobs::{self, CheckOutcome, Secret, SignInStep};
 
 pub enum AccountsEvent {
     Closed,
@@ -62,7 +70,7 @@ enum Pane {
 /// A login that worked, waiting for the choice of folders.
 struct Checked {
     account: NewAccount,
-    password: String,
+    secret: Secret,
     pin: Option<ContentHash>,
     folders: Vec<ServerFolder>,
 }
@@ -93,6 +101,15 @@ pub struct AccountsView {
     /// the user for a decision.
     untrusted: Option<ContentHash>,
     checked: Option<Checked>,
+    /// Whether this program is registered with Google, so that it can sign
+    /// in on Google's page at all.
+    google: bool,
+    /// The user would rather type an app password than sign in on the page.
+    app_password: bool,
+    /// A sign-in that waits for the browser; setting it ends the wait.
+    signing_in: Option<Arc<AtomicBool>>,
+    /// The page of that sign-in, for a browser that did not open by itself.
+    sign_in_url: Option<String>,
     /// The account the form holds new settings for; `None` while it is for a
     /// new account.
     editing: Option<i64>,
@@ -109,9 +126,13 @@ pub struct AccountsView {
 
 impl EventEmitter<AccountsEvent> for AccountsView {}
 
-/// The usual name of a mail server for an address: `mail.` and its domain.
+/// The usual name of a mail server for an address: `mail.` and its domain,
+/// or the one server of a provider everybody knows.
 fn guess_host(username: &str) -> Option<String> {
     let (_, domain) = username.trim().rsplit_once('@')?;
+    if domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com") {
+        return Some("imap.gmail.com".to_owned());
+    }
     (domain.contains('.') && !domain.ends_with('.')).then(|| format!("mail.{domain}"))
 }
 
@@ -147,7 +168,9 @@ fn account_from(
 }
 
 /// The folders of a server as a tree, each numbered by its place in `found`,
-/// and the ones ticked to begin with: everything but spam and deleted mail.
+/// and the ones ticked to begin with: everything but spam and deleted mail,
+/// and but the folder of flagged mail, which is a second view of messages
+/// that are in other folders (Gmail's "Starred").
 fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
     let nodes = folders::arrange(
         found
@@ -167,6 +190,7 @@ fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
         .iter()
         .filter(|node| !node.role.off_by_default())
         .filter_map(|node| node.id)
+        .filter(|id| found[*id as usize].special_use != Some("\\Flagged"))
         .collect();
     (nodes, ticked)
 }
@@ -223,7 +247,7 @@ impl AccountsView {
         for field in [&name, &username, &password, &host, &port] {
             subscriptions.push(cx.subscribe(field, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) && this.pane == Pane::Form {
-                    this.check(cx);
+                    this.go(cx);
                 }
             }));
         }
@@ -246,6 +270,10 @@ impl AccountsView {
             host_guess: String::new(),
             untrusted: None,
             checked: None,
+            google: oauth::Client::google().is_some(),
+            app_password: false,
+            signing_in: None,
+            sign_in_url: None,
             editing: None,
             removing: None,
             busy: None,
@@ -465,6 +493,7 @@ impl AccountsView {
         self.host_guess.clear();
         self.untrusted = None;
         self.checked = None;
+        self.app_password = false;
         self.editing = None;
         self.removing = None;
         self.problem = None;
@@ -566,6 +595,124 @@ impl AccountsView {
         cx.notify();
     }
 
+    /// Whether the server in the form is one of Google's.
+    fn at_google(&self, cx: &App) -> bool {
+        oauth::Provider::for_host(&self.host.read(cx).value()).is_some()
+    }
+
+    /// Whether the account in the form signs in on its provider's page
+    /// instead of with a password: a new one at Google, unless the user
+    /// asked for an app password, or an account that was added that way.
+    fn signs_in(&self, cx: &App) -> bool {
+        match self.editing {
+            Some(id) => self
+                .accounts
+                .iter()
+                .any(|account| account.id == id && account.auth == AuthKind::OAuth2),
+            None => self.google && !self.app_password && self.at_google(cx),
+        }
+    }
+
+    /// The form's main action: the sign-in for a new account that has one,
+    /// the check of the login otherwise.
+    fn go(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_none() && self.signs_in(cx) {
+            self.sign_in(cx);
+        } else {
+            self.check(cx);
+        }
+    }
+
+    /// First step done, for a mailbox that is signed in to on a web page:
+    /// opens the page, waits for the user there and reads the server's
+    /// folders. For an account being edited it signs in again instead, and
+    /// the new sign-in is kept at once.
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.note = None;
+        let account = account_from(
+            &self.name.read(cx).value(),
+            &self.username.read(cx).value(),
+            &self.host.read(cx).value(),
+            &self.port.read(cx).value(),
+            self.security,
+        );
+        let mut account = match account {
+            Ok(account) => account,
+            Err(problem) => {
+                self.problem = Some(problem.into());
+                cx.notify();
+                return;
+            }
+        };
+        account.auth = AuthKind::OAuth2;
+        let editing = self.editing;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.signing_in = Some(cancel.clone());
+        self.sign_in_url = None;
+        self.busy = Some(t!("Waiting for the sign-in in the browser…"));
+        self.problem = None;
+        let mut steps = jobs::spawn_sign_in(self.dir.clone(), account.clone(), editing, cancel);
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let mut ended = false;
+            while let Some(step) = steps.next().await {
+                ended = !matches!(step, SignInStep::Open(_));
+                this.update(cx, |this, cx| this.signed_in(step, &account, editing, cx))
+                    .ok();
+                if ended {
+                    break;
+                }
+            }
+            if !ended {
+                let lost = SignInStep::Failed(t!("The sign-in was interrupted.").to_owned());
+                this.update(cx, |this, cx| this.signed_in(lost, &account, editing, cx))
+                    .ok();
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Takes what the sign-in job says.
+    fn signed_in(
+        &mut self,
+        step: SignInStep,
+        account: &NewAccount,
+        editing: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let SignInStep::Open(url) = step {
+            if std::env::var_os(crate::NO_OPEN_VARIABLE).is_none() {
+                cx.open_url(&url);
+            }
+            self.sign_in_url = Some(url);
+            cx.notify();
+            return;
+        }
+        self.busy = None;
+        self.signing_in = None;
+        self.sign_in_url = None;
+        match step {
+            SignInStep::Works { .. } if editing.is_some() => {
+                self.note = Some(t!("Signed in again.").into());
+            }
+            SignInStep::Works { refresh, folders } => {
+                (self.nodes, self.ticked) = server_tree(&folders);
+                self.checked = Some(Checked {
+                    account: account.clone(),
+                    secret: Secret::SignIn(refresh),
+                    pin: None,
+                    folders,
+                });
+                self.pane = Pane::NewFolders;
+            }
+            SignInStep::Failed(problem) => self.problem = Some(problem.into()),
+            SignInStep::Cancelled | SignInStep::Open(_) => {}
+        }
+        cx.notify();
+    }
+
     /// First step done: tries the login and reads the server's folders.
     fn check(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -589,6 +736,11 @@ impl AccountsView {
         };
         let typed = self.password.read(cx).value().to_string();
         let editing = self.editing;
+        let typed = if self.signs_in(cx) {
+            String::new()
+        } else {
+            typed
+        };
         if typed.is_empty() && editing.is_none() {
             self.problem = Some(t!("Enter the password.").into());
             cx.notify();
@@ -629,7 +781,7 @@ impl AccountsView {
                         (this.nodes, this.ticked) = server_tree(&folders);
                         this.checked = Some(Checked {
                             account,
-                            password: password.unwrap_or_default(),
+                            secret: Secret::Password(password.unwrap_or_default()),
                             pin,
                             folders,
                         });
@@ -667,7 +819,7 @@ impl AccountsView {
         let adding = jobs::spawn_add_account(
             self.dir.clone(),
             checked.account.clone(),
-            checked.password.clone(),
+            checked.secret.clone(),
             checked.pin,
             folders,
         );
@@ -1127,7 +1279,30 @@ impl AccountsView {
         let muted = cx.theme().muted_foreground;
         let editing = self.editing.is_some();
         let busy = self.busy.is_some();
+        let signs_in = self.signs_in(cx);
+        let at_google = self.at_google(cx);
         let view = cx.entity().downgrade();
+        let method = (!editing && self.google && at_google).then(|| {
+            let view = view.clone();
+            dialog::segmented(
+                "sign-in-method",
+                [
+                    (t!("On Google's page").into(), !self.app_password),
+                    (t!("App password").into(), self.app_password),
+                ],
+                move |index, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.busy.is_none() {
+                            this.app_password = index == 1;
+                            this.problem = None;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                },
+                cx,
+            )
+        });
         let security = dialog::segmented(
             "security",
             [Security::Tls, Security::StartTls]
@@ -1192,34 +1367,82 @@ impl AccountsView {
                             .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx)))
                     })),
             ))
-            .child(dialog::field(
-                t!("Password"),
-                Input::new(&self.password).mask_toggle().disabled(busy),
-            ))
-            .child(dialog::field(
-                t!("IMAP server"),
-                Input::new(&self.host).disabled(busy),
-            ))
-            .child(dialog::field(
-                t!("Connection security"),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(security)
-                    .child(div().text_sm().text_color(muted).child(t!("Port")))
-                    .child(
-                        div()
-                            .w(px(80.))
-                            .child(Input::new(&self.port).disabled(busy)),
-                    ),
-            ))
+            .children(method.map(|method| dialog::field(t!("Sign in"), div().flex().child(method))))
+            .children((editing && signs_in).then(|| {
+                dialog::field(
+                    t!("Sign in"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().text_sm().child(t!("On Google's page")))
+                        .child(
+                            Button::new("sign-in-again")
+                                .outline()
+                                .label(t!("Sign in again…"))
+                                .tooltip(t!(
+                                    "For when Google no longer accepts the saved sign-in: after a changed password or a withdrawn permission"
+                                ))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                        ),
+                )
+            }))
+            .children((!signs_in).then(|| {
+                let password = Input::new(&self.password).mask_toggle().disabled(busy);
+                if at_google {
+                    dialog::field_with_hint(
+                        t!("Password"),
+                        password,
+                        t!(
+                            "Google takes an app password here, not the account's own: turn on 2-Step Verification in the Google account and make one under \"App passwords\"."
+                        ),
+                        cx,
+                    )
+                } else {
+                    dialog::field(t!("Password"), password)
+                }
+            }))
+            // The server of an account that signs in on a page is the
+            // provider's; another server would be another kind of account.
+            .children((!(editing && signs_in)).then(|| {
+                dialog::field(t!("IMAP server"), Input::new(&self.host).disabled(busy))
+            }))
+            .children((!(editing && signs_in)).then(|| {
+                dialog::field(
+                    t!("Connection security"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(security)
+                        .child(div().text_sm().text_color(muted).child(t!("Port")))
+                        .child(
+                            div()
+                                .w(px(80.))
+                                .child(Input::new(&self.port).disabled(busy)),
+                        ),
+                )
+            }))
             .child(dialog::field(
                 t!("Account name"),
                 Input::new(&self.name).disabled(busy),
             ))
             .child(dialog::hint(
-                if editing {
+                if editing && signs_in {
+                    t!(
+                        "The changes are saved only after a login has worked. Sign in again if \
+                         Google no longer accepts the saved sign-in."
+                    )
+                } else if signs_in {
+                    t!(
+                        "You sign in on Google's page in your browser; ImapBro never sees the \
+                         password. What it keeps, in the system's credential store, is a \
+                         permission that you can withdraw in your Google account at any time. \
+                         After the sign-in you choose the folders to archive; the account is \
+                         added only then."
+                    )
+                } else if editing {
                     t!(
                         "Leave the password empty to keep the saved one. The changes are saved \
                          only after a login with them has worked."
@@ -1264,7 +1487,29 @@ impl AccountsView {
                     )),
             );
         }
-        form.children(self.render_state(cx)).into_any_element()
+        form = form.children(self.render_state(cx));
+        if let Some(url) = self.sign_in_url.clone() {
+            form = form.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dialog::hint(
+                        t!("If the browser did not open, open the sign-in page yourself:"),
+                        cx,
+                    ))
+                    .child(
+                        dialog::helper("sign-in-copy", t!("Copy the link")).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                this.note = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
+        form.into_any_element()
     }
 }
 
@@ -1388,10 +1633,25 @@ impl Render for AccountsView {
                     );
             }
             Pane::Account(_) => {}
+            Pane::Form if self.signing_in.is_some() => {
+                // The one thing left to do while the browser has the user.
+                let cancel = self.signing_in.clone();
+                frame = frame.action(
+                    Button::new("sign-in-cancel")
+                        .outline()
+                        .label(t!("Cancel the sign-in"))
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            if let Some(cancel) = &cancel {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        })),
+                );
+            }
             Pane::Form => {
                 let editing = self.editing.is_some();
                 let go = match (self.untrusted.is_some(), editing) {
                     (true, false) => t!("Trust the certificate and continue"),
+                    (false, false) if self.signs_in(cx) => t!("Sign in with Google and continue"),
                     (false, false) => t!("Check the login and continue"),
                     (true, true) => t!("Trust the certificate and save"),
                     (false, true) => t!("Check the login and save"),
@@ -1412,7 +1672,7 @@ impl Render for AccountsView {
                         .primary()
                         .label(go)
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.go(cx))),
                 );
             }
             Pane::NewFolders => {
@@ -1460,6 +1720,10 @@ mod tests {
             Some("mail.primjer.hr")
         );
         assert_eq!(guess_host(" ana@primjer.hr "), guess_host("ana@primjer.hr"));
+        assert_eq!(
+            guess_host("Ana@Gmail.com").as_deref(),
+            Some("imap.gmail.com")
+        );
         assert_eq!(guess_host("ana"), None);
         assert_eq!(guess_host("ana@primjer"), None);
         assert_eq!(guess_host("ana@primjer."), None);
