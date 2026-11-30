@@ -5,7 +5,9 @@ pub mod mutf7;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::imap_proto::Response;
@@ -15,8 +17,9 @@ use async_imap::types::{Fetch, Flag, Name, NameAttribute};
 use async_imap::{Client, Session};
 use futures_util::TryStreamExt;
 use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -30,6 +33,15 @@ use crate::archive::{Account, Security};
 
 /// Time allowed for connecting, the TLS handshake and logging in together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a connection may stay silent while an answer is awaited, or
+/// refuse to take what is sent, before it is given up. A server that has
+/// gone away without closing the connection would otherwise hold a sync or
+/// a restore for ever. It is long because a server may need minutes to list
+/// a very large folder before its first byte.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Environment variable that sets another length, in seconds, for tests.
+const SILENCE_VARIABLE: &str = "IMAPBRO_SILENCE_SECONDS";
 
 pub type Result<T> = std::result::Result<T, ImapError>;
 
@@ -66,8 +78,20 @@ pub enum ImapError {
     InvalidFolderName(String),
     #[error("the server refused the message: {0}")]
     Rejected(String),
+    /// The server answered a command with `NO`; these are its words.
+    #[error("the server said no: {0}")]
+    Refused(String),
     #[error("IMAP command failed")]
-    Command(#[from] async_imap::error::Error),
+    Command(#[source] async_imap::error::Error),
+}
+
+impl From<async_imap::error::Error> for ImapError {
+    fn from(error: async_imap::error::Error) -> Self {
+        match error {
+            async_imap::error::Error::No(reason) => Self::Refused(server_text(&reason).to_owned()),
+            other => Self::Command(other),
+        }
+    }
 }
 
 /// Whether the server's TLS certificate has to be valid.
@@ -193,6 +217,123 @@ pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> Stream for T {}
 pub(crate) type BoxedStream = Box<dyn Stream>;
 
+/// A connection that fails once it has been silent for too long: a read
+/// that gets nothing, or a write that nothing takes, for `limit`.
+#[derive(Debug)]
+struct Watched<S> {
+    inner: S,
+    limit: Duration,
+    reading: Pin<Box<Sleep>>,
+    /// Whether a read is being waited for; the clock runs only then.
+    read_waits: bool,
+    writing: Pin<Box<Sleep>>,
+    write_waits: bool,
+}
+
+impl<S> Watched<S> {
+    fn new(inner: S) -> Self {
+        let limit = std::env::var(SILENCE_VARIABLE)
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .map_or(SILENCE_TIMEOUT, Duration::from_secs);
+        Self::with_limit(inner, limit)
+    }
+
+    fn with_limit(inner: S, limit: Duration) -> Self {
+        Self {
+            inner,
+            limit,
+            reading: Box::pin(tokio::time::sleep(limit)),
+            read_waits: false,
+            writing: Box::pin(tokio::time::sleep(limit)),
+            write_waits: false,
+        }
+    }
+}
+
+/// Runs the clock of one direction: `ready` says the stream moved, so the
+/// clock stops; otherwise it starts if it was not running, and an error
+/// comes back once it has run out.
+fn watch(
+    clock: &mut Pin<Box<Sleep>>,
+    waits: &mut bool,
+    limit: Duration,
+    ready: bool,
+    context: &mut Context<'_>,
+) -> io::Result<()> {
+    if ready {
+        *waits = false;
+        return Ok(());
+    }
+    if !*waits {
+        clock.as_mut().reset(Instant::now() + limit);
+        *waits = true;
+    }
+    if clock.as_mut().poll(context).is_ready() {
+        *waits = false;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the server has been silent for {} seconds", limit.as_secs()),
+        ));
+    }
+    Ok(())
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let read = Pin::new(&mut this.inner).poll_read(context, buffer);
+        watch(
+            &mut this.reading,
+            &mut this.read_waits,
+            this.limit,
+            read.is_ready(),
+            context,
+        )?;
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write(context, bytes);
+        watch(
+            &mut this.writing,
+            &mut this.write_waits,
+            this.limit,
+            written.is_ready(),
+            context,
+        )?;
+        written
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.inner).poll_flush(context);
+        watch(
+            &mut this.writing,
+            &mut this.write_waits,
+            this.limit,
+            flushed.is_ready(),
+            context,
+        )?;
+        flushed
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}
+
 /// What a mailbox is logged in to with.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Login {
@@ -296,7 +437,7 @@ impl Connection {
             async_imap::error::Error::No(reason) => {
                 ImapError::LoginRefused(server_text(&reason).to_owned())
             }
-            other => ImapError::Command(other),
+            other => other.into(),
         })?;
         Ok(Self { session })
     }
@@ -622,11 +763,16 @@ fn imap_date_time(unix_seconds: i64) -> String {
 }
 
 /// Picks the server's own words out of async-imap's rendering of a `NO`
-/// response, which looks like `code: None, info: Some("...")`.
+/// response, which looks like `code: None, info: Some("...")` or like
+/// `outcome: Outcome { code: None, information: Some("...") }`.
 fn server_text(reason: &str) -> &str {
-    reason
-        .split_once("info: Some(\"")
-        .and_then(|(_, rest)| rest.strip_suffix("\")"))
+    ["info: Some(\"", "information: Some(\""]
+        .iter()
+        .find_map(|start| reason.split_once(start))
+        .and_then(|(_, rest)| {
+            rest.strip_suffix("\") }")
+                .or_else(|| rest.strip_suffix("\")"))
+        })
         .unwrap_or(reason)
 }
 
@@ -655,6 +801,7 @@ async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<Box
             port: server.port,
             source,
         })?;
+    let tcp = Watched::new(tcp);
 
     match server.security {
         Security::Tls => {
@@ -684,10 +831,10 @@ async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<Box
 }
 
 async fn secure(
-    tcp: TcpStream,
+    tcp: Watched<TcpStream>,
     server: &Server,
     seen: &SeenCertificate,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+) -> Result<tokio_rustls::client::TlsStream<Watched<TcpStream>>> {
     let provider = Arc::new(crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -850,7 +997,45 @@ mod tests {
             ),
             "[AUTHENTICATIONFAILED] Authentication failed."
         );
+        assert_eq!(
+            server_text(
+                "outcome: Outcome { code: None, information: Some(\"[NONEXISTENT] Mailbox doesn't exist: Stara\") }"
+            ),
+            "[NONEXISTENT] Mailbox doesn't exist: Stara"
+        );
         assert_eq!(server_text("something else"), "something else");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_goes_silent_is_given_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut watched = Watched::with_limit(near, Duration::from_secs(30));
+        far.write_all(b"abc").await.unwrap();
+        let mut three = [0u8; 3];
+        watched.read_exact(&mut three).await.unwrap();
+
+        // Bytes that keep coming, however slowly, keep it alive.
+        let slow = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                far.write_all(b"x").await.unwrap();
+            }
+            far
+        });
+        let mut four = [0u8; 4];
+        watched.read_exact(&mut four).await.unwrap();
+        let _far = slow.await.unwrap();
+
+        let began = Instant::now();
+        let error = watched.read_exact(&mut three).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(began.elapsed(), Duration::from_secs(30));
+
+        // Nobody reads the other end: a write that cannot go on gives up too.
+        let error = watched.write_all(&[0u8; 1000]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

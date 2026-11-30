@@ -1,0 +1,110 @@
+"""Runs the scenarios of dev/scenarios/cases.py against the test Dovecot.
+
+    docker compose -f dev/docker-compose.yml up -d
+    python -I dev/scenarios/run.py                    # every scenario but the slow ones
+    python -I dev/scenarios/run.py restore kill       # those whose name has one of the words
+    python -I dev/scenarios/run.py --list
+    python -I dev/scenarios/run.py --seed 7 --repeat 5   # seeds 7..11
+    python -I dev/scenarios/run.py --slow --jobs 1
+
+Each scenario gets mailboxes of invented users and archives of its own under
+target/scenarios/<name>-<seed>/, with a log.txt of every command, what it
+printed and every check. The passwords `account add` puts into the system
+credential store for those users are removed when the scenario ends.
+
+Exit codes: 0 every check held, 1 some did not, 2 the run could not start.
+"""
+from __future__ import annotations
+
+import argparse
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import kit  # noqa: E402
+from cases import SCENARIOS  # noqa: E402
+
+OUT = kit.ROOT / "target" / "scenarios"
+
+
+def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("words", nargs="*", help="run only scenarios whose name has one of these")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--repeat", type=int, default=1, help="run with this many seeds in a row")
+    parser.add_argument("--slow", action="store_true", help="also the slow scenarios")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--no-build", action="store_true")
+    arguments = parser.parse_args()
+
+    chosen = [(name, function) for name, slow, function in SCENARIOS
+              if (any(word in name for word in arguments.words) if arguments.words else (arguments.slow or not slow))]
+    if arguments.list:
+        for name, slow, function in SCENARIOS:
+            print(f"{name}{'  (slow)' if slow else ''}\n    {' '.join(function.__doc__.split())}")
+        return 0
+    if not chosen:
+        print("No scenario has that in its name.")
+        return 2
+    try:
+        socket.create_connection((kit.HOST, kit.TLS_PORT), timeout=3).close()
+    except OSError:
+        print("The test server is not running: docker compose -f dev/docker-compose.yml up -d")
+        return 2
+    if not arguments.no_build:
+        built = subprocess.run(["cargo", "build", "-q", "-p", "imapbro-cli"], cwd=kit.ROOT)
+        if built.returncode != 0:
+            print("The program does not build.")
+            return 2
+
+    runs = [(name, function, seed) for seed in range(arguments.seed, arguments.seed + arguments.repeat)
+            for name, function in chosen]
+
+    def one(run):
+        name, function, seed = run
+        began = time.monotonic()
+        ctx, error = kit.run_scenario(name, function, seed, OUT / f"{name}-{seed}")
+        return name, seed, ctx, error, time.monotonic() - began
+
+    failed = 0
+    began = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, arguments.jobs)) as pool:
+        for name, seed, ctx, error, seconds in pool.map(one, runs):
+            bad = [check for check in ctx.checks if not check.ok and not check.known]
+            gaps = [check for check in ctx.checks if not check.ok and check.known]
+            closed = [check for check in ctx.checks if check.ok and check.known]
+            good = not bad and not error
+            failed += 0 if good else 1
+            print(f"{'ok  ' if good else 'FAIL'} {name} (seed {seed}): {len(ctx.checks) - len(bad) - len(gaps)}/"
+                  f"{len(ctx.checks)} checks, {seconds:.0f} s")
+            for check in gaps:
+                print(f"       known gap: {check.what}")
+                print(f"           {check.detail[:200]}")
+            for check in closed:
+                print(f"       a known gap now holds: {check.what}")
+            for check in bad[:12]:
+                print(f"       - {check.what}\n           {check.detail[:300]}")
+            if len(bad) > 12:
+                print(f"       ... and {len(bad) - 12} more")
+            if error:
+                print("       stopped: " + error.strip().replace("\n", "\n         ")[-900:])
+            if not good:
+                print(f"       log: {(ctx.dir / 'log.txt').relative_to(kit.ROOT).as_posix()}")
+            sys.stdout.flush()
+    left = subprocess.run(["cmdkey", "/list"], capture_output=True, text=True, errors="replace").stdout
+    stray = [line.strip() for line in left.splitlines() if "sc-" in line and "@example.com" in line]
+    if stray:
+        print(f"Credentials of scratch users were left behind: {len(stray)}")
+    print(f"\n{len(runs) - failed} of {len(runs)} scenarios passed in {time.monotonic() - began:.0f} s.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

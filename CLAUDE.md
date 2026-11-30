@@ -39,6 +39,29 @@ The test Dovecot accepts any user name with the password `tajna123`, so a test
 gets a fresh mailbox by inventing a user name. Use `IMAPBRO_PASSWORD` and
 `account add --accept-invalid-certs` to drive the CLI against it.
 
+Whole-program scenarios drive the `imapbro` binary against that server and
+compare the archive with what the server holds, byte for byte:
+
+```
+python -I dev/scenarios/run.py                 # all but the slow ones, about a minute
+python -I dev/scenarios/run.py restore kill    # those with one of the words in the name
+python -I dev/scenarios/run.py --seed 2 --repeat 5
+python -I dev/scenarios/run.py --list
+```
+
+`cases.py` holds the scenarios, `corpus.py` invents awkward mail (the same
+for the same seed), `kit.py` has the mailbox, the archive, a proxy that cuts
+or stalls a connection, and the shared checks (`mirror`, `sound`). Each run
+writes `target/scenarios/<name>-<seed>/log.txt`: every command, its output
+and every check. A scenario states what must hold; when one fails, either
+the program is fixed or the owner agrees the expectation was wrong. Never
+loosen a check to make it pass. `ctx.known` marks something the program is
+known not to do yet: it is reported and does not fail the run. After adding
+a scenario, break the code it covers on purpose and see it fail. Run the
+scenarios after any change to sync, restore, import, export or the archive.
+`IMAPBRO_SILENCE_SECONDS` shortens how long a silent connection is waited
+for (five minutes otherwise).
+
 The app's API docs are at https://gpui-kit.com (`/component/<name>`); they are
 not always in step with 0.11, so check signatures in the crate source under
 `~/.cargo/registry/src/*/gpui-component-0.11.0` and `gpui-base-0.11.0`. 
