@@ -80,6 +80,11 @@ loosen a check to make it pass. `ctx.known` marks something the program is
 known not to do yet: it is reported and does not fail the run. After adding
 a scenario, break the code it covers on purpose and see it fail. Run the
 scenarios after any change to sync, restore, import, export or the archive.
+Every run of the program is logged with how long it took and the most
+memory it held (`Ran.peak_mb`); `fake_a_folder_of_twenty_thousand` holds a
+sync of a large folder to what a sync of a small one takes. An answer from
+async-imap keeps a block of the connection's buffer, so a list from the
+server is read answer by answer and never collected whole.
 `IMAPBRO_SILENCE_SECONDS` shortens how long a silent connection is waited
 for (five minutes otherwise).
 

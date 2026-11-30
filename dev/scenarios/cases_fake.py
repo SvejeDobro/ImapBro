@@ -54,6 +54,37 @@ def filled(server: FakeServer, seed: int, count: int = 30, folders=("INBOX", "Se
 
 
 @fake
+def fake_a_folder_of_twenty_thousand(ctx: Context):
+    """What a sync holds in memory does not grow with the folder: the list
+    of a large folder is read as it comes, not kept whole."""
+    server = made_up(ctx)
+    server.add("INBOX")
+    count = 20000
+    for number in range(count):
+        server.put("INBOX", f"Message-ID: <{ctx.seed}.{number}@example.com>\r\nSubject: Poruka {number}\r\n"
+                            f"\r\nTekst {number}.\r\n".encode(), ("\\Seen",) if number % 2 else ())
+    small = made_up(ctx)
+    small.add("INBOX")
+    small.put("INBOX", b"Subject: Jedna\r\n\r\nSama.\r\n")
+
+    archive = ctx.archive()
+    account = account_on(ctx, archive, server)
+    other = account_on(ctx, archive, small, user="iva@example.com", name="Mali")
+    first = archive.run("sync", archive.path, "--account", account)
+    ctx.equal(archive.last_run(account).get("fetched"), count, "every message is fetched")
+    archive.run("sync", archive.path, "--account", other)
+    base = archive.run("sync", archive.path, "--account", other).peak_mb
+    again = archive.run("sync", archive.path, "--account", account)
+    ctx.equal(archive.last_run(account).get("fetched"), 0, "a second sync fetches nothing")
+    # Held whole, the list alone took seven kilobytes a message: 140 MB here.
+    ctx.check(again.peak_mb < base + 20, "a sync of a large folder with nothing new holds little more than "
+              "one of a folder with a single message", f"{again.peak_mb:.0f} MB against {base:.0f} MB")
+    ctx.check(first.peak_mb < base + 20, "and so does the sync that fetches it all",
+              f"{first.peak_mb:.0f} MB against {base:.0f} MB")
+    sound(ctx, archive)
+
+
+@fake
 def fake_a_plain_server(ctx: Context):
     """The made-up server, behaving: the baseline for the others, and the
     proof that a sync only reads."""

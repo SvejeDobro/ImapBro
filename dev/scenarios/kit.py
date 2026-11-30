@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import hashlib
 import imaplib
 import os
@@ -339,12 +340,34 @@ class Proxy:
                 pass
 
 
+class _Counters(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                *((name, ctypes.c_size_t) for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage",
+                    "PeakPagefileUsage"))]
+
+
+def peak_memory(process: subprocess.Popen) -> float:
+    """The most memory a program that has ended held at once, in megabytes;
+    asked of Windows while the handle of the process is still open."""
+    psapi = ctypes.WinDLL("psapi")
+    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Counters), ctypes.c_ulong]
+    counters = _Counters()
+    counters.cb = ctypes.sizeof(_Counters)
+    if not psapi.GetProcessMemoryInfo(int(process._handle), ctypes.byref(counters), counters.cb):
+        raise Failed("Windows would not say how much memory the program held")
+    return counters.PeakWorkingSetSize / 2**20
+
+
 @dataclass
 class Ran:
     code: int
     out: str
     err: str
     seconds: float
+    # The most memory the program held at once, in megabytes.
+    peak_mb: float = 0.0
 
     @property
     def text(self) -> str:
@@ -370,15 +393,20 @@ class Archive:
         """Runs the program. `ok` says what is expected: True for exit code
         0, False for any other, None for either."""
         began = time.monotonic()
-        try:
-            done = subprocess.run([str(self.program), *map(str, arguments)], env=self.ctx.env,
-                                  capture_output=True, timeout=timeout)
-            code, out, err = done.returncode, done.stdout, done.stderr
-        except subprocess.TimeoutExpired as late:
-            code, out, err = -999, late.stdout or b"", (late.stderr or b"") + b"\n(killed: no end in sight)"
+        with subprocess.Popen([str(self.program), *map(str, arguments)], env=self.ctx.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+                code = process.returncode
+            except subprocess.TimeoutExpired:
+                process.kill()
+                out, err = process.communicate()
+                code, err = -999, err + b"\n(killed: no end in sight)"
+            peak = peak_memory(process)
         ran = Ran(code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"),
-                  time.monotonic() - began)
-        self.ctx.log(f"$ imapbro {' '.join(map(str, arguments))}   -> {ran.code} in {ran.seconds:.1f} s")
+                  time.monotonic() - began, peak)
+        self.ctx.log(f"$ imapbro {' '.join(map(str, arguments))}   -> {ran.code} in {ran.seconds:.1f} s, "
+                     f"{ran.peak_mb:.0f} MB")
         for line in ran.text.splitlines()[:60]:
             self.ctx.log("    " + line)
         if "panicked" in ran.err:
