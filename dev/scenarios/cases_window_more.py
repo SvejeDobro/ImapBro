@@ -702,6 +702,60 @@ def window_two_windows_on_one_archive(ctx: Context):
 
 
 @window_scenario
+def window_without_a_web_view(ctx: Context):
+    """A computer without WebView2: the app starts, messages are read in a
+    simple form and the window says why, nothing is fetched from the
+    internet, and everything else works."""
+    pictures = Pictures(ctx)
+    user = ctx.user()
+    box = ctx.mailbox(user)
+    token = f"zq{ctx.seed}hostile"
+    mails = [hostile(token, pictures.base), *corpus.build(ctx.seed, 8, ["rich", "plain", "unicode_filename"])]
+    fill(box, mails)
+    archive = ctx.archive()
+    account = archive.add_account(user, "Ured")
+    archive.take_all(account)
+    archive.sync()
+    # Where Windows is told to look for the component, there is none.
+    ctx.env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = str(ctx.dir / "no-webview2-here")
+    try:
+        app = Window(ctx, archive.path)
+    finally:
+        del ctx.env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"]
+    state = app.wait(lambda state: state.one("messages") == str(len(mails)), "the archive in the window")
+    rows = state.rows("row")
+    told = 0
+    for row in rows:
+        app.click(f"row:{row[0]}")
+        state = app.wait(lambda state: state.said("open") and state.one("open") == row[2], f"message {row[2]}")
+        ctx.equal(state.one("message-view"), "simple", f"{row[2]!r} is drawn without the web view")
+        ctx.check(not state.said("page"), "and no page is handed to a web view")
+        told += state.has("simple-view")
+    # The hostile message and the three "rich" ones have HTML; the rest is text.
+    ctx.equal(told, 4, "every message with HTML says why it looks plainer, and no other")
+    time.sleep(2)
+    ctx.equal(pictures.hits, [], "reading every message asked the internet for nothing")
+    state = open_by_subject(app, token)
+    ctx.check(state.has("simple-view") and state.has("remote-images"),
+              "the hostile message is read in the simple form, with its pictures on offer")
+    app.click("remote-images")
+    app.wait(lambda state: pictures.hits, "the pictures, fetched when asked for", 30)
+    ctx.equal(app.state().one("message-view"), "simple", "and shown in the simple form too")
+    log = (ctx.dir / "logs" / "imapbro.log").read_text(encoding="utf-8")
+    ctx.check("ERROR  web view:" in log, "the log says that the web view could not be made", log[-300:])
+    # The rest of the app does not care.
+    app.fill("search", mails[1].token)
+    app.key("enter")
+    app.wait(lambda state: state.one("messages") == "1", "a search")
+    app.fill("search", "")
+    app.key("enter")
+    fill(box, corpus.simple(ctx.seed + 3, 4))
+    sync(app, ctx)
+    mirror(ctx, archive, account, box)
+    ctx.check("panicked" not in app.stderr(), "nothing fell over", app.stderr()[-300:])
+
+
+@window_scenario
 def window_the_disk_fills_up(ctx: Context):
     """The disk fills up while the app syncs: the window says so in plain
     words, goes on showing what it has, and nothing archived is harmed."""

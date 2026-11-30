@@ -290,6 +290,13 @@ backslash escapes inside a heredoc do not survive.
   gpui-kit's `TextView::html`, which is also the fallback where no web view
   can be built. Posted clicks from `drive.ps1` do not reach the web view; use
   `rclick` there.
+- On a computer without WebView2 (or where it will not start) the app
+  works without it: every message is drawn by `TextView::html`, a line
+  above a message with HTML says why it looks plainer, and the reason is
+  in the log. `window_without_a_web_view` starts the app with
+  `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` pointing at nothing, which is how
+  Windows is told where the component is, and reads every message that
+  way; the fallback fetches nothing either.
 - Printing goes through the web browser: the app writes a page of the message
   to the temp folder and opens it. That page is the one place where a
   message's HTML reaches a browser, so it is cleaned with `message::safe_html`

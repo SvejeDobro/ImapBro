@@ -100,6 +100,7 @@
   "Select a message": "Odaberite poruku",
   "September": "Rujan",
   "Show progress": "Prikaži napredak",
+  "Shown in a simple form: the WebView2 component of Windows is not available on this computer. Installing it shows messages as they were sent.": "Prikazano u jednostavnom obliku: komponenta WebView2 sustava Windows nije dostupna na ovom računalu. Nakon njezine instalacije poruke se prikazuju onako kako su poslane.",
   "Stop": "Prekini",
   "Stopping…": "Prekidam…",
   "Subject": "Predmet",

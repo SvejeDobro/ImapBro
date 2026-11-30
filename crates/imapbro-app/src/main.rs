@@ -1129,7 +1129,15 @@ impl MainView {
         // system browser; the web view itself goes nowhere.
         let (link_sender, mut clicked) = futures::channel::mpsc::unbounded::<String>();
         let page = page::MessagePage::new(settings::web_data_dir(), link_sender, window, cx)
-            .inspect_err(|error| eprintln!("{error}; messages are drawn the simple way"))
+            .inspect_err(|error| {
+                // No WebView2 on this machine, or it will not start: the
+                // app works without it, and says so where messages are read.
+                eprintln!("{error}; messages are drawn the simple way");
+                log::problem(
+                    "web view",
+                    &format!("{error}; messages are drawn the simple way"),
+                );
+            })
             .ok();
         let links = cx.spawn(async move |_, cx| {
             while let Some(url) = clicked.next().await {
@@ -3553,11 +3561,34 @@ impl MainView {
             (BodyView::Source, ..) => plain(preview.source.as_ref().unwrap_or(&preview.headers)),
             _ => plain(&preview.text),
         };
+        driver::say(
+            "message-view",
+            if self.page.is_some() { "web" } else { "simple" },
+        );
+        // Without a web view a message with HTML is drawn the simple way
+        // for good, not only while something covers it: the reader is told
+        // why it may look plainer than it was sent.
+        let simple = (self.page.is_none()
+            && preview.view == BodyView::Original
+            && preview.html.is_some())
+        .then(|| {
+            div()
+                .flex_none()
+                .px(px(24.))
+                .py_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .spot("simple-view")
+                .child(t!(
+                    "Shown in a simple form: the WebView2 component of Windows is not                      available on this computer. Installing it shows messages as they were sent."
+                ))
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(header)
+            .children(simple)
             .child(
                 div().flex_1().min_h_0().child(
                     div()
