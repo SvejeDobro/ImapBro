@@ -312,8 +312,9 @@ backslash escapes inside a heredoc do not survive.
   from it and logs in with XOAUTH2 (`imap::Login::Token`); code that
   connects an account asks `oauth::login_for`, never the keyring directly.
   No server of ours takes part, and none may: that is what keeps the app
-  out of Google's yearly security assessment. The command line cannot add
-  such an account yet.
+  out of Google's yearly security assessment. The command line adds such
+  an account with `account add --google`: it prints the page's address,
+  opens it, and waits.
 - On the accounts screen a mailbox at Google (`oauth::Provider::for_host`)
   is signed in to on Google's page when the app has a registration; an app
   password stays a choice beside it, and the only way without one. The

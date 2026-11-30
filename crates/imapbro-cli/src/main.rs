@@ -265,15 +265,24 @@ enum AccountCommand {
     ///
     /// The password is asked for, or taken from IMAPBRO_PASSWORD, and kept in
     /// the system credential store.
+    ///
+    /// With --google there is no password: the account is signed in to on
+    /// Google's page in a browser on this computer, and what is kept is the
+    /// permission that gives. That needs this program's registration with
+    /// Google, in IMAPBRO_GOOGLE_CLIENT_ID and IMAPBRO_GOOGLE_CLIENT_SECRET
+    /// or in google-oauth.json beside the app's settings.
     Add {
         /// Archive directory
         archive: PathBuf,
         /// Name to show for the account
         #[arg(long)]
         name: String,
-        /// IMAP server host name
-        #[arg(long)]
-        host: String,
+        /// IMAP server host name; imap.gmail.com with --google
+        #[arg(long, required_unless_present = "google")]
+        host: Option<String>,
+        /// Sign in on Google's page instead of with a password
+        #[arg(long, conflicts_with_all = ["starttls", "unencrypted"])]
+        google: bool,
         /// Login name, usually the e-mail address
         #[arg(long)]
         username: String,
@@ -343,6 +352,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             archive,
             name,
             host,
+            google,
             username,
             port,
             starttls,
@@ -362,10 +372,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     Security::Tls => 993,
                     Security::StartTls | Security::Plain => 143,
                 }),
-                host,
+                host: host.unwrap_or_else(|| "imap.gmail.com".to_owned()),
                 username,
                 security,
-                auth: AuthKind::Password,
+                auth: if google {
+                    AuthKind::OAuth2
+                } else {
+                    AuthKind::Password
+                },
             };
             block_on(account_add(&archive, account, connection.certificates()))
         }
@@ -591,6 +605,14 @@ async fn account_add(
             "warning: the connection is not encrypted; the password and all mail travel in the clear"
         );
     }
+    if account.auth == AuthKind::OAuth2 {
+        let refresh = sign_in(&account).await?;
+        credentials::store_token(&account.host, account.port, &account.username, &refresh)?;
+        let name = account.name.clone();
+        let id = archive.add_account(account, now())?;
+        println!("Added account {id}: {name}");
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let password = match std::env::var(PASSWORD_VARIABLE) {
         Ok(password) => password,
@@ -628,6 +650,68 @@ async fn account_add(
     }
     println!("Added account {id}: {name}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Signs in to the mailbox of `account` on its provider's page, checks that
+/// the server takes what that gives, and returns the token to keep.
+async fn sign_in(account: &NewAccount) -> Result<String> {
+    let provider = oauth::Provider::for_host(&account.host)
+        .with_context(|| format!("signing in on a web page is not known for {}", account.host))?;
+    let client = oauth::Client::for_host(&account.host).context(
+        "this program has no registration with Google; set IMAPBRO_GOOGLE_CLIENT_ID and \
+         IMAPBRO_GOOGLE_CLIENT_SECRET, or put google-oauth.json beside the app's settings",
+    )?;
+    let flow = oauth::Flow::start(provider, client, Some(&account.username))?;
+    println!("Sign in as {} on this page:\n", account.username);
+    println!("{}\n", flow.url());
+    open_in_browser(flow.url());
+    println!("Waiting for the sign-in in the browser; Ctrl+C gives up.");
+    let tokens = flow.finish(&|| false)?;
+    let refresh = tokens.refresh.context("the sign-in gave nothing to keep")?;
+
+    let server = Server {
+        host: account.host.clone(),
+        port: account.port,
+        security: account.security,
+        certificates: CertificateCheck::Verify,
+    };
+    let connection = Connection::connect(&server, &account.username, Login::Token(tokens.access))
+        .await
+        .with_context(|| {
+            format!(
+                "the server did not take the sign-in; sign in on the page as {} and check \
+                 that IMAP is allowed for the mailbox. The account was not added",
+                account.username
+            )
+        })?;
+    let _ = connection.logout().await;
+    Ok(refresh)
+}
+
+/// Asks the system to show a page. If it cannot, the address was printed.
+fn open_in_browser(url: &str) {
+    // As in the app: a script that drives this program wants no browser.
+    if std::env::var_os("IMAPBRO_NO_OPEN").is_some() {
+        return;
+    }
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    let _ = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 async fn account_trust(dir: &Path, account_id: i64, forget: bool) -> Result<ExitCode> {
