@@ -1,0 +1,36 @@
+# cargo-about configuration for dev/notices.py: the licences of what goes into
+# imapbro-app.exe and imapbro.exe for Windows (no build or dev dependencies).
+#
+# `accepted` is the policy: a dependency under any other licence stops the
+# generator, and the owner decides about it before a release. Nothing with a
+# copyleft that would reach the program (GPL, AGPL, LGPL) belongs here.
+# MPL-2.0 is copyleft per file: fine while the files are used unchanged and
+# the notices say where their source is, which the generator does.
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+    "MPL-2.0",
+    # The list of root certificates (webpki-roots): a permissive licence for
+    # data, with no conditions beyond keeping the notice.
+    "CDLA-Permissive-2.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# cargo-about's own clarification for ring, whose licence files are irregular.
+workarounds = ["ring"]
+
+# Our own crates (publish = false) are not third parties.
+[private]
+ignore = true

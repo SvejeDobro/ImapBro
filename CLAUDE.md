@@ -400,6 +400,14 @@ system tray.
 - No `LICENSE` file until the licensing model is decided.
   `packaging/windows/license.txt` is a placeholder for the installer's
   licence page and grants nothing; the owner writes the real one.
+- `packaging/notices/THIRD-PARTY-NOTICES.txt` lists the software of others
+  that both programs are built from, with the licence texts; it will ship
+  with the program. `python -I dev/notices.py write` generates it from
+  Cargo.lock with cargo-about 0.9.3, and `check` says whether it still
+  matches. The licences allowed are `accepted` in
+  `packaging/notices/about.toml`: a dependency under any other stops the
+  generator, and the owner decides about it. Regenerate after changing
+  dependencies.
 - The app's mark is the owner's design: the SVGs in
   `crates/imapbro-app/assets/icon/` (a detailed and a small drawing, each for
   light and dark). `brand::mark` draws them in the window; `imapbro.ico` is
