@@ -491,7 +491,7 @@ impl Render for ArchiveView {
             );
         }
 
-        let other = dialog::section(t!("Another archive"))
+        let other = dialog::section(t!("Switch to another archive"))
             .child(dialog::hint(
                 t!(
                     "This window can show another archive: one that is already in a folder, or \
@@ -524,7 +524,7 @@ impl Render for ArchiveView {
                         "other-open",
                         Button::new("other-open")
                             .outline()
-                            .label(t!("Open"))
+                            .label(t!("Switch to it"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(false, cx))),
                     ))

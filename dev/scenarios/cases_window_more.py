@@ -596,6 +596,117 @@ def window_all_accounts_at_once(ctx: Context):
     ctx.equal((state.one("tree-all"), folders(state)), ("open", 6), "what was open is open after a restart")
 
 
+def two_slow_mailboxes(ctx: Context, count: int):
+    """A slow server with `count` messages and a second with a few, both
+    accounts of one archive: a sync long enough to be paused in."""
+    server = made_up(ctx, "slow")
+    server.add("INBOX")
+    for mail in corpus.simple(ctx.seed, count):
+        server.put("INBOX", mail.raw)
+    second = made_up(ctx)
+    second.add("INBOX")
+    for mail in corpus.simple(ctx.seed + 1, 4):
+        second.put("INBOX", mail.raw)
+    archive = ctx.archive()
+    account = account_on(ctx, archive, server)
+    other = account_on(ctx, archive, second, user="iva@example.com", name="Drugi")
+    return server, second, archive, account, other
+
+
+def paused_rows(state) -> list[str]:
+    return [row for row in state.said("sync-row") if "|Paused|" in row]
+
+
+@window_scenario
+def window_a_sync_is_paused(ctx: Context):
+    """A sync is paused from the band and resumed: what was fetched stays,
+    nothing is fetched twice, and the rest arrives."""
+    server, second, archive, account, other = two_slow_mailboxes(ctx, 150)
+    app = Window(ctx, archive.path)
+    app.click("sync")
+    app.wait(lambda state: state.has("job-pause") and " of 150" in state.one("status"), "the first folder under way",
+             60)
+    app.click("job-pause")
+    state = idle(app, "the sync to pause", 60)
+    ctx.check("paused" in state.one("status"), "the line says that the sync is paused", state.one("status"))
+    ctx.check("sync" not in state.said("over"), "pausing opens no screen")
+    ctx.check(len(paused_rows(state)) == 2, "the account it was on and the one still waiting are paused",
+              state.said("sync-row"))
+    held = len(archive.hashes())
+    ctx.check(0 < held < 150, "it stopped part of the way, and what it fetched is kept", held)
+    ctx.check(state.has("job-resume"), "the line offers to go on")
+    sound(ctx, archive)
+
+    # From the screen this time.
+    app.click("job-line")
+    state = app.wait(lambda state: "sync" in state.said("over"), "the screen of the paused sync")
+    ctx.check(state.has("sync-resume") and not state.has("sync-pause"), "the screen offers to go on")
+    server.forget()
+    app.click("sync-resume")
+    state = app.wait(lambda state: state.one("working") == "yes", "the sync going on")
+    ctx.check("sync" in state.said("over"), "resumed from the screen, the screen stays")
+    ctx.check(state.has("sync-pause"), "and a running sync can be paused there too")
+    state = idle(app, "the sync to end", 120)
+    ctx.check(not paused_rows(state), "nothing is paused any more", state.said("sync-row"))
+    ctx.check(not state.has("job-resume") and not state.has("sync-resume"), "and nothing is left to resume")
+    app.click("sync-hide")
+    ctx.equal(archive.last_run(account).get("fetched"), 150 - held,
+              "going on fetches only what was not fetched before")
+    mirror(ctx, archive, account, server, "the paused account")
+    mirror(ctx, archive, other, second, "the account that waited")
+
+    # Paused from the screen; the sync button starts afresh and clears it.
+    for mail in corpus.simple(ctx.seed + 2, 120):
+        server.put("INBOX", mail.raw)
+    app.click("sync")
+    app.wait(lambda state: state.has("job-bar") and " of 120" in state.one("status"), "a second sync under way", 60)
+    app.click("job-bar")
+    app.wait(lambda state: state.has("sync-pause"), "the screen of the running sync")
+    app.click("sync-pause")
+    state = idle(app, "the sync to pause from the screen", 60)
+    ctx.check(state.has("sync-resume") and paused_rows(state), "paused from the screen", state.said("sync-row"))
+    app.click("sync-hide")
+    app.click("sync")
+    app.wait(lambda state: state.one("working") == "yes", "a sync started by hand")
+    state = idle(app, "that sync to end", 120)
+    ctx.check(not state.has("job-resume") and not paused_rows(state), "a sync started by hand is the paused one "
+              "going on: nothing stays paused", state.said("sync-row"))
+    mirror(ctx, archive, account, server, "after all of it")
+    sound(ctx, archive)
+
+
+@slow_window_scenario
+def window_a_paused_sync_waits(ctx: Context):
+    """A paused sync is not started again by the clock."""
+    server, second, archive, account, other = two_slow_mailboxes(ctx, 150)
+    app = Window(ctx, archive.path)
+    settings = ctx.dir / "settings.json"
+    app.click("settings")
+    app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+    app.choose("setting:How often", 1)
+    app.wait(lambda state: '"auto_sync_minutes": 15' in settings.read_text(encoding="utf-8"),
+             "the interval to be remembered")
+    close_screen(app)
+    app.click("sync")
+    app.wait(lambda state: state.has("job-pause") and " of 150" in state.one("status"), "the first folder under way",
+             60)
+    app.click("job-pause")
+    idle(app, "the sync to pause", 60)
+    held = len(archive.hashes())
+    text = settings.read_text(encoding="utf-8")
+    settings.write_text(text.replace('"auto_sync_minutes": 15', '"auto_sync_minutes": 1'), encoding="utf-8")
+    server.forget()
+    time.sleep(100)
+    state = app.state()
+    ctx.check(state.one("working") == "no" and not server.commands, "the clock leaves a paused sync alone",
+              server.commands[:3])
+    ctx.equal(len(archive.hashes()), held, "nothing more was fetched")
+    app.click("job-resume")
+    app.wait(lambda state: state.one("working") == "yes", "the sync going on")
+    idle(app, "the sync to end", 120)
+    mirror(ctx, archive, account, server)
+
+
 @window_scenario
 def window_work_is_shown(ctx: Context):
     """While a sync runs the bar at the bottom says so and brings the

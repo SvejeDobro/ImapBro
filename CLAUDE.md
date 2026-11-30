@@ -301,6 +301,14 @@ backslash escapes inside a heredoc do not survive.
   how far it is; a click on it shows the progress of each account as a
   screen, whose cross only puts the screen away. When the sync has ended,
   the line that says how leads to the same screen.
+- A sync can be paused, from the band or from its screen, and resumed
+  (`pause_sync`, `resume_sync`). Pausing is stopping after the batch under
+  way and remembering it: what was fetched is kept, resuming is a sync of
+  the same accounts, which finds that mail there, and until then no sync
+  starts by the clock. "Stop" ends the sync without that memory. A pause
+  lasts while the window is open; it is not kept across a restart. An
+  account that was under way when a sync was told to stop is never shown
+  as done.
 - While a job runs, that bar is a band in the theme's green with a spinner
   and a moving line, so that work under way is not missed; for a sync a
   click on it brings the progress screen back. When nothing runs it is a

@@ -864,6 +864,8 @@ enum SyncState {
     Waiting,
     Running,
     Done,
+    /// The user paused the sync before this account was done.
+    Paused,
     Failed(SharedString),
 }
 
@@ -941,6 +943,14 @@ struct MainView {
     sync_summary: Option<SharedString>,
     /// Stops the running sync when set.
     sync_cancel: Option<Arc<AtomicBool>>,
+    /// Which accounts the sync that runs, or the one that is paused, is of.
+    sync_only: Option<i64>,
+    /// The user asked the running sync to pause; it does after the batch
+    /// it is on.
+    sync_pausing: bool,
+    /// A sync is paused: it goes on when the user says so, and until then
+    /// none starts by the clock.
+    sync_paused: bool,
     /// When the last sync of any account ended, for the toolbar.
     last_sync: Option<i64>,
     /// When a sync was last started in this window, by hand or by the clock.
@@ -1130,6 +1140,9 @@ impl MainView {
             sync_shown: false,
             sync_summary: None,
             sync_cancel: None,
+            sync_only: None,
+            sync_pausing: false,
+            sync_paused: false,
             last_sync: None,
             last_sync_attempt: None,
             _auto_sync: Self::watch_the_clock(cx),
@@ -1189,7 +1202,9 @@ impl MainView {
     /// is that long ago. Not while a screen is open over the window: the user
     /// is in the middle of something that changes the archive too.
     fn sync_if_due(&mut self, cx: &mut Context<Self>) {
+        // A sync the user paused waits for the user, not for the clock.
         let busy = self.working
+            || self.sync_paused
             || self.restore.is_some()
             || self.account_form.is_some()
             || self.archive_view.is_some()
@@ -1252,6 +1267,9 @@ impl MainView {
         let _ = automatic;
         self.sync_shown = false;
         self.sync_summary = None;
+        self.sync_only = only;
+        self.sync_pausing = false;
+        self.sync_paused = false;
         let job = jobs::spawn_sync(self.dir.clone(), only);
         self.sync_cancel = Some(job.cancel);
         let mut updates = job.updates;
@@ -1264,6 +1282,30 @@ impl MainView {
             }
         }));
         cx.notify();
+    }
+
+    /// Asks the running sync to pause. It stops after the batch it is on;
+    /// what it fetched is kept, and it goes on from there when resumed.
+    fn pause_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.sync_cancel
+            && self.working
+            && !cancel.load(Ordering::Relaxed)
+        {
+            cancel.store(true, Ordering::Relaxed);
+            self.sync_pausing = true;
+            cx.notify();
+        }
+    }
+
+    /// Goes on with the paused sync, keeping its screen as it was: open
+    /// or put away.
+    fn resume_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync_paused || self.working {
+            return;
+        }
+        let shown = self.sync_shown;
+        self.start_sync(self.sync_only, false, cx);
+        self.sync_shown = shown;
     }
 
     /// Notes a step of the running sync on its account's row.
@@ -1344,6 +1386,17 @@ impl MainView {
                     0.,
                 ),
                 SyncState::Done => (t!("done").to_owned(), muted, 100.),
+                SyncState::Paused if row.to_fetch > 0 => (
+                    t!(
+                        "paused at {folder} — {fetched} of {total}",
+                        fetched = row.fetched,
+                        total = row.to_fetch,
+                        folder = row.folder
+                    ),
+                    muted,
+                    row.fetched as f32 * 100. / row.to_fetch as f32,
+                ),
+                SyncState::Paused => (t!("paused").to_owned(), muted, 0.),
                 SyncState::Failed(error) => {
                     (t!("error: {error}", error = error), cx.theme().red, 0.)
                 }
@@ -1411,23 +1464,58 @@ impl MainView {
             total = self.sync_rows.len()
         ));
         Some(if self.working {
-            frame.action(driver::named(
-                "sync-cancel",
-                Button::new("sync-cancel")
-                    .outline()
-                    .label(if stopping {
-                        t!("Stopping…")
-                    } else {
-                        t!("Stop")
-                    })
-                    .disabled(stopping)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(cancel) = &this.sync_cancel {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        cx.notify();
-                    })),
-            ))
+            let pausing = self.sync_pausing;
+            frame
+                .action(driver::named(
+                    "sync-cancel",
+                    Button::new("sync-cancel")
+                        .outline()
+                        .label(if stopping && !pausing {
+                            t!("Stopping…")
+                        } else {
+                            t!("Stop")
+                        })
+                        .disabled(stopping)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(cancel) = &this.sync_cancel {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                            cx.notify();
+                        })),
+                ))
+                .action(driver::named(
+                    "sync-pause",
+                    Button::new("sync-pause")
+                        .outline()
+                        .icon(assets::IconName::Pause)
+                        .label(if pausing {
+                            t!("Pausing…")
+                        } else {
+                            t!("Pause")
+                        })
+                        .disabled(stopping)
+                        .on_click(cx.listener(|this, _, _, cx| this.pause_sync(cx))),
+                ))
+        } else if self.sync_paused {
+            frame
+                .action(driver::named(
+                    "sync-hide",
+                    Button::new("sync-hide")
+                        .outline()
+                        .label(t!("Close"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_shown = false;
+                            cx.notify();
+                        })),
+                ))
+                .action(driver::named(
+                    "sync-resume",
+                    Button::new("sync-resume")
+                        .primary()
+                        .icon(assets::IconName::Play)
+                        .label(t!("Resume"))
+                        .on_click(cx.listener(|this, _, _, cx| this.resume_sync(cx))),
+                ))
         } else {
             frame.action(driver::named(
                 "sync-hide",
@@ -1731,6 +1819,7 @@ impl MainView {
         self.pending.clear();
         self.sync_rows.clear();
         self.sync_shown = false;
+        self.sync_paused = false;
         self.job_status = None;
         self.job_problems.clear();
         self.reload_folders(cx);
@@ -2015,16 +2104,34 @@ impl MainView {
             JobUpdate::Plan(_) => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
-                if self.sync_cancel.take().is_some() {
-                    self.sync_summary = Some(summary.clone().into());
+                let of_sync = self.sync_cancel.take().is_some();
+                let unfinished =
+                    |row: &SyncRow| matches!(row.state, SyncState::Waiting | SyncState::Running);
+                // A sync asked to pause is paused if it left something
+                // undone; one that got to its end first has simply ended.
+                let paused = of_sync
+                    && std::mem::take(&mut self.sync_pausing)
+                    && self.sync_rows.iter().any(unfinished);
+                self.sync_paused = paused;
+                let summary: SharedString = if paused {
+                    t!("The sync is paused. What it fetched is kept.").into()
+                } else {
+                    summary.into()
+                };
+                if of_sync {
+                    self.sync_summary = Some(summary.clone());
                 }
                 // Whatever was still waiting or running did not get its turn.
                 for row in &mut self.sync_rows {
-                    if matches!(row.state, SyncState::Waiting | SyncState::Running) {
-                        row.state = SyncState::Failed(t!("not finished").into());
+                    if unfinished(row) {
+                        row.state = if paused {
+                            SyncState::Paused
+                        } else {
+                            SyncState::Failed(t!("not finished").into())
+                        };
                     }
                 }
-                self.job_status = Some(summary.into());
+                self.job_status = Some(summary);
                 // Show what the job brought in.
                 self.reload_folders(cx);
                 self.refresh_list(cx);
@@ -2844,6 +2951,7 @@ impl MainView {
                     ),
                 );
             if hidden {
+                let pausing = self.sync_pausing;
                 band = band
                     .cursor_pointer()
                     .child(
@@ -2852,6 +2960,32 @@ impl MainView {
                             .flex_none()
                             .text_xs()
                             .child(t!("Show progress")),
+                    )
+                    .child(
+                        div()
+                            .id("job-pause")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(ink.opacity(0.6))
+                            .text_xs()
+                            .spot("job-pause")
+                            .child(Icon::new(assets::IconName::Pause).size_3())
+                            .child(if pausing {
+                                t!("Pausing…")
+                            } else {
+                                t!("Pause")
+                            })
+                            // The band under it shows the progress; this
+                            // click is not for it.
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pause_sync(cx);
+                            })),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_shown = true;
@@ -2873,6 +3007,20 @@ impl MainView {
                 .py_1()
                 .text_color(cx.theme().muted_foreground)
                 .child(div().min_w_0().truncate().child(status));
+            if self.sync_paused {
+                line = line.child(driver::named(
+                    "job-resume",
+                    Button::new("job-resume")
+                        .small()
+                        .outline()
+                        .icon(assets::IconName::Play)
+                        .label(t!("Resume"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resume_sync(cx);
+                        })),
+                ));
+            }
             if of_sync {
                 line = line
                     .cursor_pointer()

@@ -123,6 +123,7 @@ fn run_sync(
         Ok(runtime) => runtime,
         Err(error) => return t!("Cannot start the sync: {error}", error = error),
     };
+    let stopped = cancel.clone();
     let options = SyncOptions {
         cancel,
         ..SyncOptions::default()
@@ -156,9 +157,13 @@ fn run_sync(
                 send(JobUpdate::Problem(format!("{}: {error}", account.name)));
             }
             Update::AccountFinished(account) => {
-                send(JobUpdate::Sync(SyncStep::AccountDone {
-                    account: account.id,
-                }));
+                // An account that was on its way when the sync was told to
+                // stop may have been cut short: it is not said to be done.
+                if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    send(JobUpdate::Sync(SyncStep::AccountDone {
+                        account: account.id,
+                    }));
+                }
             }
             Update::NothingSelected(account) => send(JobUpdate::Problem(t!(
                 "{account}: no folder is selected for archiving",
