@@ -936,6 +936,9 @@ struct MainView {
     sync_rows: Vec<SyncRow>,
     /// Whether the progress panel is shown.
     sync_shown: bool,
+    /// How the last sync ended, while that is still what the bar says; the
+    /// bar then leads to the accounts' own results.
+    sync_summary: Option<SharedString>,
     /// Stops the running sync when set.
     sync_cancel: Option<Arc<AtomicBool>>,
     /// When the last sync of any account ended, for the toolbar.
@@ -1125,6 +1128,7 @@ impl MainView {
             job_problems: Vec::new(),
             sync_rows: Vec::new(),
             sync_shown: false,
+            sync_summary: None,
             sync_cancel: None,
             last_sync: None,
             last_sync_attempt: None,
@@ -1242,8 +1246,12 @@ impl MainView {
                 new: 0,
             })
             .collect();
-        // A sync nobody asked for does its work without opening a panel.
-        self.sync_shown = !automatic;
+        // A sync never takes the window: mail can be read and searched
+        // while it runs. The band at the bottom says that it does, and a
+        // click on it shows how far each account is.
+        let _ = automatic;
+        self.sync_shown = false;
+        self.sync_summary = None;
         let job = jobs::spawn_sync(self.dir.clone(), only);
         self.sync_cancel = Some(job.cancel);
         let mut updates = job.updates;
@@ -2007,7 +2015,9 @@ impl MainView {
             JobUpdate::Plan(_) => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
-                self.sync_cancel = None;
+                if self.sync_cancel.take().is_some() {
+                    self.sync_summary = Some(summary.clone().into());
+                }
                 // Whatever was still waiting or running did not get its turn.
                 for row in &mut self.sync_rows {
                     if matches!(row.state, SyncState::Waiting | SyncState::Running) {
@@ -2850,13 +2860,36 @@ impl MainView {
             }
             bar = bar.child(band);
         } else {
-            bar = bar.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(status),
-            );
+            // After a sync the line leads to what each account did.
+            let of_sync = self.sync_summary.as_ref() == Some(&status)
+                && !self.sync_rows.is_empty()
+                && !self.sync_shown;
+            let mut line = div()
+                .id("job-line")
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .text_color(cx.theme().muted_foreground)
+                .child(div().min_w_0().truncate().child(status));
+            if of_sync {
+                line = line
+                    .cursor_pointer()
+                    .spot("job-line")
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(t!("Details")),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_shown = true;
+                        cx.notify();
+                    }));
+            }
+            bar = bar.child(line);
         }
         for problem in &self.job_problems {
             bar = bar.child(

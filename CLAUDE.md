@@ -291,10 +291,11 @@ backslash escapes inside a heredoc do not survive.
   On a dark theme a card is a step lighter than the window
   (`dialog::surface`) and its lines lighter with it (`dialog::edge`): use
   those two inside a screen, not the theme's `background` and `border`.
-- A sync the user starts shows its progress as such a screen; its cross only
-  puts the screen away, and the sync goes on with the bar at the bottom of
-  the window saying how far it is. A sync that starts by itself shows only
-  that bar.
+- A sync never opens a screen over the window, whoever started it: mail is
+  read and searched while it runs. The bar at the bottom of the window says
+  how far it is; a click on it shows the progress of each account as a
+  screen, whose cross only puts the screen away. When the sync has ended,
+  the line that says how leads to the same screen.
 - While a job runs, that bar is a band in the theme's green with a spinner
   and a moving line, so that work under way is not missed; for a sync a
   click on it brings the progress screen back. When nothing runs it is a
