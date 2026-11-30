@@ -309,8 +309,8 @@ backslash escapes inside a heredoc do not survive.
   lasts while the window is open; it is not kept across a restart. An
   account that was under way when a sync was told to stop is never shown
   as done.
-- While a job runs, that bar is a band in the theme's green with a spinner
-  and a moving line, so that work under way is not missed; for a sync a
+- While a job runs, that bar is a band in the theme's green with a spinner,
+  so that work under way is not missed; for a sync a
   click on it brings the progress screen back. When nothing runs it is a
   quiet line with how the last job ended.
 - The app keeps a log (`log.rs`): `logs/imapbro.log` beside the settings,

@@ -2925,7 +2925,7 @@ impl MainView {
             .text_sm();
         if self.working {
             // Work under way is not to be missed: a band in the theme's
-            // green, with something that moves.
+            // green, with a spinner.
             let ink = cx.theme().success_foreground;
             let hidden = !self.sync_rows.is_empty() && !self.sync_shown;
             let mut band = div()
@@ -2941,15 +2941,7 @@ impl MainView {
                 .font_weight(FontWeight::MEDIUM)
                 .spot("job-bar")
                 .child(Spinner::new().small().color(ink))
-                .child(div().min_w_0().truncate().child(status))
-                .child(
-                    div().absolute().left_0().right_0().bottom_0().child(
-                        Progress::new("job-progress")
-                            .loading(true)
-                            .color(ink)
-                            .h(px(2.)),
-                    ),
-                );
+                .child(div().min_w_0().truncate().child(status));
             if hidden {
                 let pausing = self.sync_pausing;
                 band = band
