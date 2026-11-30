@@ -545,17 +545,19 @@ impl Connection {
 
     /// Lists every message of the open folder: UID, flags and size.
     pub async fn list_messages(&mut self) -> Result<Vec<RemoteMessage>> {
-        let fetches: Vec<Fetch> = self
-            .session
-            .uid_fetch("1:*", "(UID FLAGS RFC822.SIZE)")
-            .await?
-            .try_collect()
-            .await?;
-        self.whole()?;
         // A server may tell of one message in more than one answer, the
         // flags in one and the size in another; they are put together.
+        // Each answer is read and let go as it comes: an answer keeps the
+        // block of the connection's buffer it was read from, four
+        // kilobytes at the least, so keeping them all until the last would
+        // take a third of a gigabyte for a folder of fifty thousand.
         let mut messages: BTreeMap<u32, RemoteMessage> = BTreeMap::new();
-        for fetch in &fetches {
+        let mut fetches = self
+            .session
+            .uid_fetch("1:*", "(UID FLAGS RFC822.SIZE)")
+            .await?;
+        while let Some(fetch) = fetches.try_next().await? {
+            let fetch = &fetch;
             let Some(uid) = fetch.uid else { continue };
             let message = messages.entry(uid).or_insert(RemoteMessage {
                 uid,
@@ -567,6 +569,8 @@ impl Connection {
                 message.size = size;
             }
         }
+        drop(fetches);
+        self.whole()?;
         Ok(messages.into_values().collect())
     }
 
@@ -576,18 +580,17 @@ impl Connection {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let fetches: Vec<Fetch> = self
-            .session
-            .uid_fetch(uid_set(uids), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-            .await?
-            .try_collect()
-            .await?;
-        self.whole()?;
         // As in `list_messages`: what is said of one message in several
-        // answers is put together.
+        // answers is put together, and each answer is let go once read, so
+        // that a batch is held once and not twice.
         // The message itself may come last, or not at all.
         let mut messages: BTreeMap<u32, (FetchedMessage, bool)> = BTreeMap::new();
-        for fetch in &fetches {
+        let mut fetches = self
+            .session
+            .uid_fetch(uid_set(uids), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await?;
+        while let Some(fetch) = fetches.try_next().await? {
+            let fetch = &fetch;
             let Some(uid) = fetch.uid else { continue };
             let (message, has_body) = messages.entry(uid).or_insert((
                 FetchedMessage {
@@ -607,6 +610,8 @@ impl Connection {
                 *has_body = true;
             }
         }
+        drop(fetches);
+        self.whole()?;
         Ok(messages
             .into_values()
             .filter_map(|(message, has_body)| has_body.then_some(message))
