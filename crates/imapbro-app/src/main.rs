@@ -3580,7 +3580,7 @@ impl MainView {
                 .text_color(cx.theme().muted_foreground)
                 .spot("simple-view")
                 .child(t!(
-                    "Shown in a simple form: the WebView2 component of Windows is not                      available on this computer. Installing it shows messages as they were sent."
+                    "Shown in a simple form: the WebView2 component of Windows is not available on this computer. Installing it shows messages as they were sent."
                 ))
         });
         div()
