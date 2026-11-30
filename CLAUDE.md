@@ -190,6 +190,16 @@ backslash escapes inside a heredoc do not survive.
   `the_database_cannot_grow` and `window_the_disk_fills_up` use them.
 - Schema changes are new entries in `archive::MIGRATIONS`; shipped entries and
   shipped `Event` variants are never edited.
+- `crates/imapbro-core/tests/frozen/v1` is an archive as version 1 writes
+  it, with every kind of event in its journal, a deleted message and a
+  compaction, and `described.txt`, what it holds. `tests/frozen.rs` opens a
+  copy and rebuilds it from its packs, and both must say the same as that
+  file. It is frozen for good when version 1 is released; until then a
+  change to the format that is meant is followed by deleting the directory
+  and `IMAPBRO_FREEZE=v1 cargo test -p imapbro-core --test frozen --
+  --ignored`. After the release it is never written again: a later version
+  gets a directory beside it, and a failure of this test means archives in
+  the field would not open.
 - Search is SQLite FTS5 inside `archive.db` (`search` module), not tantivy:
   one store, so text search joins directly with folders and locations and
   cannot drift out of step with them. Text is indexed with `unicode61

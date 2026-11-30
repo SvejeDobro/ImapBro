@@ -1,0 +1,61 @@
+accounts 3 folders 7 messages 5 bytes 1608 locations 9 live 6
+account 1 name="Ured d.o.o." host="mail.example.com" port=143 user="ured@example.com" security=starttls auth=password created=1000 pin=81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99
+  folder 1 path="INBOX" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(7) last_uid=4 gone=None
+    at 7/1 71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 flags=["\\Seen"] date=Some(1772003600) seen=1200 gone=Some(1300)
+    at 7/2 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 flags=["\\Answered", "\\Seen"] date=Some(1772007200) seen=1200 gone=None
+    at 7/3 3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 flags=["\\Flagged", "\\Seen"] date=Some(1772010800) seen=1200 gone=None
+    at 7/4 cecfc69daa87f1f29360df5499f6fcfeb544b0a8d7e7519c2fc2124331a4e7ce flags=[] date=Some(1772014400) seen=1200 gone=None
+  folder 4 path="Junk" delimiter=Some("/") role=Some("\\Junk") selected=false decided=true uidvalidity=None last_uid=0 gone=None
+  folder 5 path="Novo" delimiter=Some("/") role=None selected=false decided=false uidvalidity=None last_uid=0 gone=None
+  folder 2 path="Poslano" delimiter=Some("/") role=Some("\\Sent") selected=true decided=true uidvalidity=Some(80) last_uid=5 gone=None
+    at 8/1 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 flags=["\\Seen"] date=Some(1772003600) seen=1200 gone=Some(1400)
+    at 80/5 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 flags=["\\Seen"] date=Some(1772018000) seen=1200 gone=None
+  folder 3 path="Ra&AQ0-uni" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(9) last_uid=1 gone=Some(1500)
+    at 9/1 55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 flags=["$Forwarded"] date=Some(1772003600) seen=1200 gone=Some(1500)
+account 2 name="Gmail" host="imap.example.com" port=993 user="ana@example.com" security=tls auth=oauth2 created=1001 pin=none
+  folder 6 path="[Gmail]/All Mail" delimiter=Some("/") role=Some("\\All") selected=true decided=true uidvalidity=Some(3) last_uid=10 gone=None
+    at 3/10 71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 flags=["\\Seen", "Oznaka"] date=Some(1772036000) seen=1200 gone=None
+account 4 name="Uvezeno" host="" port=0 user="" security=tls auth=local created=1003 pin=none
+  folder 8 path="Stara pošta" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(1) last_uid=1 gone=None
+    at 1/1 65312fb590905d6064640d6985e4f21dd77f83ae9c10b6a01b6a72560e80ad50 flags=[] date=Some(1772003600) seen=1200 gone=None
+message 3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 bytes=467
+message 55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 bytes=282
+message 65312fb590905d6064640d6985e4f21dd77f83ae9c10b6a01b6a72560e80ad50 bytes=286
+message 71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 bytes=287
+message 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 bytes=286
+message cecfc69daa87f1f29360df5499f6fcfeb544b0a8d7e7519c2fc2124331a4e7ce deleted
+sync account=1 from=1601 to=1701 fetched=0 flags=1 gone=1 failed=1 cancelled=true error=Some("the server closed the connection")
+sync account=1 from=1601 to=1701 fetched=5 flags=1 gone=1 failed=0 cancelled=false error=None
+sync account=2 from=1602 to=1702 fetched=1 flags=1 gone=1 failed=0 cancelled=false error=None
+search "" count=5
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+  55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 subject=Some("Račun 2026-014") from=Some("ana@example.com") files=0 unread=true
+  65312fb590905d6064640d6985e4f21dd77f83ae9c10b6a01b6a72560e80ad50 subject=Some("Iz datoteke") from=Some("ana@example.com") files=0 unread=true
+  71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 subject=Some("Prva poruka") from=Some("ana@example.com") files=0 unread=false
+  98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 subject=Some("Druga") from=Some("ana@example.com") files=0 unread=false
+search "racun" count=2
+  55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 subject=Some("Račun 2026-014") from=Some("ana@example.com") files=0 unread=true
+  71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 subject=Some("Prva poruka") from=Some("ana@example.com") files=0 unread=false
+search "đurđevdana" count=1
+  98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 subject=Some("Druga") from=Some("ana@example.com") files=0 unread=false
+search "\"saljem racun\"" count=1
+  71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 subject=Some("Prva poruka") from=Some("ana@example.com") files=0 unread=false
+search "from:ivo" count=1
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+search "subject:druga" count=1
+  98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 subject=Some("Druga") from=Some("ana@example.com") files=0 unread=false
+search "has:attachment" count=1
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+search "file:pdf" count=1
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+search "ponudu" count=1
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+search "brisanje" count=0
+search "odlazi" count=0
+search "since:2026-03-03" count=3
+  55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 subject=Some("Račun 2026-014") from=Some("ana@example.com") files=0 unread=true
+  65312fb590905d6064640d6985e4f21dd77f83ae9c10b6a01b6a72560e80ad50 subject=Some("Iz datoteke") from=Some("ana@example.com") files=0 unread=true
+  98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 subject=Some("Druga") from=Some("ana@example.com") files=0 unread=false
+search "before:2026-03-03" count=2
+  3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 subject=Some("Ponuda s privitkom") from=Some("ivo@example.com") files=1 unread=false
+  71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 subject=Some("Prva poruka") from=Some("ana@example.com") files=0 unread=false
