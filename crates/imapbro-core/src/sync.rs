@@ -700,7 +700,13 @@ mod dovecot_tests {
 
         // Nothing changed on the server: nothing to do, and the messages are
         // still unread there.
-        assert_eq!(fixture.sync("INBOX").await, FolderReport::default());
+        assert_eq!(
+            fixture.sync("INBOX").await,
+            FolderReport {
+                on_server: 3,
+                ..FolderReport::default()
+            }
+        );
 
         let four = message("četvrta");
         fixture.append("INBOX", &[], &four).await;
@@ -710,6 +716,7 @@ mod dovecot_tests {
             FolderReport {
                 fetched: 1,
                 fetched_bytes: four.len() as u64,
+                on_server: 4,
                 ..FolderReport::default()
             }
         );
@@ -742,6 +749,7 @@ mod dovecot_tests {
             FolderReport {
                 flags_changed: 1,
                 gone: 1,
+                on_server: 1,
                 ..FolderReport::default()
             }
         );
@@ -757,7 +765,13 @@ mod dovecot_tests {
                 .unwrap(),
             deleted
         );
-        assert_eq!(fixture.sync("INBOX").await, FolderReport::default());
+        assert_eq!(
+            fixture.sync("INBOX").await,
+            FolderReport {
+                on_server: 1,
+                ..FolderReport::default()
+            }
+        );
     }
 
     #[tokio::test]
@@ -1053,6 +1067,12 @@ mod dovecot_tests {
         )
         .await
         .unwrap();
-        assert_eq!(report, FolderReport::default());
+        assert_eq!(
+            report,
+            FolderReport {
+                on_server: 2,
+                ..FolderReport::default()
+            }
+        );
     }
 }
