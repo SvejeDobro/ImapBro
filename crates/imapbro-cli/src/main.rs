@@ -313,6 +313,25 @@ enum AccountCommand {
         #[arg(long)]
         forget: bool,
     },
+    /// Remove an account, with the mail no other account has
+    ///
+    /// The account's folders and logs leave the archive, and so does every
+    /// message that only this account had; those are erased from the disk.
+    /// Nothing is touched on the server. Without --yes it only says what
+    /// it would do.
+    Remove {
+        /// Archive directory
+        archive: PathBuf,
+        /// Account id, as shown by `info`
+        account: i64,
+        /// Do it
+        #[arg(long)]
+        yes: bool,
+        /// Leave the account's password or sign-in in the system's
+        /// credential store, for another archive that uses it
+        #[arg(long)]
+        keep_password: bool,
+    },
 }
 
 #[derive(Args)]
@@ -388,6 +407,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             account,
             forget,
         }) => block_on(account_trust(&archive, account, forget)),
+        Command::Account(AccountCommand::Remove {
+            archive,
+            account,
+            yes,
+            keep_password,
+        }) => account_remove(&archive, account, yes, keep_password),
         Command::Folders {
             archive,
             account,
@@ -660,6 +685,39 @@ async fn account_add(
         println!("Trusting the server's certificate, SHA-256 {fingerprint}");
     }
     println!("Added account {id}: {name}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Removes an account as the app does: from the archive, with the mail no
+/// other account has, and that mail from the disk.
+fn account_remove(dir: &Path, id: i64, yes: bool, keep_password: bool) -> Result<ExitCode> {
+    let mut archive = open(dir)?;
+    let account = archive
+        .accounts()?
+        .into_iter()
+        .find(|known| known.id == id)
+        .with_context(|| format!("the archive has no account {id}"))?;
+    if !yes {
+        println!(
+            "This would remove account {id} ({}) and every message that only it has.",
+            account.name
+        );
+        println!("Nothing was changed; run the command again with --yes to do it.");
+        return Ok(ExitCode::from(1));
+    }
+    archive.remove_account(id)?;
+    if !account.is_local() && !keep_password {
+        let _ = credentials::delete_password(&account.host, account.port, &account.username);
+        let _ = credentials::delete_token(&account.host, account.port, &account.username);
+    }
+    println!("Removed account {id}: {}", account.name);
+    let report = archive
+        .compact()
+        .context("the account is removed, but its mail is still on the disk")?;
+    println!(
+        "{} KB freed on the disk",
+        report.bytes_reclaimed.div_ceil(1000)
+    );
     Ok(ExitCode::SUCCESS)
 }
 

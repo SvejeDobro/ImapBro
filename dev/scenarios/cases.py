@@ -9,6 +9,7 @@ it passes.
 from __future__ import annotations
 
 import random
+import subprocess
 import time
 from collections import Counter
 
@@ -836,6 +837,45 @@ def a_large_mailbox(ctx: Context):
               f"{ran.seconds:.1f} s, {ran.out.strip()}")
     sound(ctx, archive)
     ctx.equal(len(archive.hashes()), 20000, "all of them are archived")
+
+
+@scenario
+def an_account_is_removed(ctx: Context):
+    """`account remove` takes an account and the mail only it has, asks
+    first, and leaves the password alone if told to."""
+    user, other = ctx.user("a"), ctx.user("b")
+    box, second = ctx.mailbox(user), ctx.mailbox(other)
+    shared = corpus.simple(ctx.seed, 6)
+    fill(box, shared)
+    fill(second, [*shared[:2], *corpus.simple(ctx.seed + 1, 5)])
+    archive = ctx.archive()
+    first = archive.add_account(user, "Ostaje")
+    gone = archive.add_account(other, "Odlazi")
+    archive.take_all(first)
+    archive.take_all(gone)
+    archive.sync()
+    ctx.equal(len(archive.hashes()), 11, "both accounts are archived, the shared mail once")
+    size = sum(path.stat().st_size for path in (archive.path / "packs").iterdir())
+
+    def stored() -> str:
+        return subprocess.run("cmdkey /list", capture_output=True, text=True, errors="replace").stdout
+
+    ran = archive.run("account", "remove", archive.path, gone, ok=False)
+    ctx.check("Nothing was changed" in ran.out, "without --yes it only says what it would do", ran.text[-200:])
+    ctx.equal(len(archive.hashes()), 11, "and changes nothing")
+    archive.run("account", "remove", archive.path, gone, "--yes", "--keep-password")
+    ctx.equal(len(archive.hashes()), 6, "the mail only that account had is gone, the shared mail stays")
+    ctx.check(sum(path.stat().st_size for path in (archive.path / "packs").iterdir()) < size,
+              "and is off the disk")
+    ctx.check(f"={other}@" in stored(), "its password stays in the store when asked to")
+    mirror(ctx, archive, first, box, "the account that stays")
+    ctx.equal(second.snapshot()["INBOX"].keys() and len(second.messages("INBOX")), 7, "the server is not touched")
+    ran = archive.run("account", "remove", archive.path, gone, "--yes", ok=False)
+    ctx.check("no account" in ran.text, "an account that is not there is said so", ran.text[-200:])
+    archive.run("account", "remove", archive.path, first, "--yes")
+    ctx.check(f"={user}@" not in stored(), "without the flag the password leaves the store with the account")
+    ctx.equal(len(archive.hashes()), 0, "the archive is empty")
+    sound(ctx, archive)
 
 
 @scenario
