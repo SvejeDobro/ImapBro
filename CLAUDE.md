@@ -52,6 +52,14 @@ python -I dev/scenarios/run.py --list
 `cases.py` holds the scenarios, `corpus.py` invents awkward mail (the same
 for the same seed), `kit.py` has the mailbox, the archive, a proxy that cuts
 or stalls a connection, and the shared checks (`mirror`, `sound`).
+`--server cyrus` runs them against the second server of the compose file,
+another implementation of IMAP (the window scenarios stay with Dovecot).
+`cases_fake.py` runs against a made-up server, `fakeimap.py`, for what no
+tidy server does: Gmail's folders, a server that rewrites what it is given,
+answers in an odd but legal shape, folders that may not be opened, a
+connection closed at a chosen command. It keeps every command it is sent,
+so a scenario can also say what the program must never send. A new way a
+server may misbehave is a new quirk there and a scenario.
 `cases_window.py` holds the scenarios that work the app's window (their
 names begin with `window_`; `--no-window` leaves them out): they click and
 type through the app's test driver and check what the window says against
@@ -172,6 +180,15 @@ backslash escapes inside a heredoc do not survive.
 - A connection that stays silent for five minutes while something is awaited
   is given up (`imap::Watched`), so a server that went away without closing
   it cannot hold a sync or a restore for ever.
+- An answer that comes as a list (folders, UIDs, messages) counts only if
+  the connection was still open when it ended (`imap::Heard`,
+  `Connection::whole`). async-imap ends such a list quietly when the server
+  closes the connection in the middle of it; taken for complete, a short
+  list of folders or UIDs would mark the rest as gone from the server.
+- What a server says of one message may come in several FETCH answers;
+  `list_messages` and `fetch_messages` put them together by UID. A folder
+  name comes from the parser with the escapes of its quoted form and is
+  unescaped in `imap::server_folder`.
 - A folder the server no longer lists has left it (`Event::FolderGone`,
   `sync::record_folders`): deleted there, or renamed, which to IMAP is one
   folder gone and another appeared. That is not a failed sync. The folder
@@ -191,8 +208,11 @@ backslash escapes inside a heredoc do not survive.
   alone: the user may have deleted what was restored. Each message at the
   destination answers for one wanted message (`restore::Held`), the one with
   its flags first: a folder that held a message twice gets it back twice
-  (`Archive::copies`), and two messages with one Message-ID both arrive. An
-  export to a mailbox follows the same rules.
+  (`Archive::copies`), and two messages with one Message-ID both arrive. A
+  server may store a message otherwise than it was given it (Exchange does):
+  once such a folder has been synced, its messages are known under other
+  bytes and answer by their Message-ID too. An export to a mailbox follows
+  the same rules.
 - Restore appends oldest first, keeps flags and INTERNALDATE, drops `\Deleted`,
   and maps folders by explicit mapping, then SPECIAL-USE role, then name
   (translating separator and the `INBOX.` prefix).

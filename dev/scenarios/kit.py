@@ -31,6 +31,54 @@ TLS_PORT = 31993
 PASSWORD = "tajna123"
 SERVICE = "ImapBro"
 
+
+@dataclass
+class Server:
+    """One of the test servers of dev/docker-compose.yml."""
+    name: str
+    port: int
+    password: str
+    # TLS with the server's own certificate, or no encryption at all.
+    secure: bool
+    # What a user name ends with.
+    domain: str
+    # The port users are made through, for a server that wants them made.
+    management: int | None = None
+    # Whether a wrong password is refused; the Cyrus test server takes any.
+    checks_password: bool = True
+    made: set = field(default_factory=set)
+
+    def options(self) -> list[str]:
+        """What `account add` needs to reach it."""
+        return ["--accept-invalid-certs"] if self.secure else ["--unencrypted"]
+
+    def make(self, user: str) -> None:
+        if self.management is None or user in self.made:
+            return
+        import urllib.request
+        request = urllib.request.Request(
+            f"http://{HOST}:{self.management}/api/{user}", method="PUT",
+            data=b'{"mailboxes":[{"name":"INBOX","subscribed":true}]}',
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(request, timeout=60).close()
+        self.made.add(user)
+
+    def connect(self, port: int | None = None) -> imaplib.IMAP4:
+        if not self.secure:
+            return imaplib.IMAP4(HOST, port or self.port)
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return imaplib.IMAP4_SSL(HOST, port or self.port, ssl_context=context)
+
+
+SERVERS = {
+    "dovecot": Server("dovecot", TLS_PORT, PASSWORD, True, "@example.com"),
+    "cyrus": Server("cyrus", 32143, "x", False, "", management=32001, checks_password=False),
+}
+# The server the scenarios run against; run.py sets it.
+SERVER = SERVERS["dovecot"]
+
 imaplib._MAXLINE = 50_000_000
 
 
@@ -79,14 +127,11 @@ class Mailbox:
     """A mailbox on the test server, spoken to directly, as the truth the
     archive is compared with."""
 
-    def __init__(self, user: str, log, port: int = TLS_PORT):
+    def __init__(self, user: str, log, port: int | None = None):
         self.user = user
         self.log = log
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        self.imap = imaplib.IMAP4_SSL(HOST, port, ssl_context=context)
-        self.imap.login(user, PASSWORD)
+        self.imap = SERVER.connect(port)
+        self.imap.login(user, SERVER.password)
 
     def close(self) -> None:
         try:
@@ -118,9 +163,14 @@ class Mailbox:
                 names.append(name)
         return names
 
-    def create(self, folder: str) -> None:
+    def create(self, folder: str, must: bool = True) -> None:
+        """`must` is False for a name the server may refuse."""
         self.log(f"server: create {folder}")
-        self._ok(f"CREATE {folder}", self.imap.create(quoted(folder)))
+        answer = self.imap.create(quoted(folder))
+        if must:
+            self._ok(f"CREATE {folder}", answer)
+        elif answer[0] != "OK":
+            self.log(f"server: would not create {folder}: {answer[1]!r}")
 
     def delete_folder(self, folder: str) -> None:
         self.log(f"server: delete folder {folder}")
@@ -208,8 +258,8 @@ class Proxy:
     made since the fault was set (1 is the first).
     """
 
-    def __init__(self, target_port: int = TLS_PORT):
-        self.target_port = target_port
+    def __init__(self, target_port: int | None = None):
+        self.target_port = target_port or SERVER.port
         self.fault: dict | None = None
         self.connections = 0
         self.down_bytes: list[int] = []
@@ -339,9 +389,10 @@ class Archive:
         self.run("init", self.path)
         return self
 
-    def add_account(self, user: str, name: str | None = None, port: int = TLS_PORT) -> int:
+    def add_account(self, user: str, name: str | None = None, port: int | None = None) -> int:
+        port = port or SERVER.port
         ran = self.run("account", "add", self.path, "--name", name or user.split("@")[0],
-                       "--host", HOST, "--port", port, "--username", user, "--accept-invalid-certs")
+                       "--host", HOST, "--port", port, "--username", user, *SERVER.options())
         self.ctx.credentials.add(f"{user}@{HOST}:{port}")
         return int(re.search(r"Added account (\d+)", ran.out)[1])
 
@@ -420,12 +471,14 @@ class Context:
         self._mailboxes: list[Mailbox] = []
         self._proxies: list[Proxy] = []
         self.windows: list = []
+        # Things to call when the scenario ends.
+        self.closing: list = []
         self._stamp = f"{int(time.time()) % 100000:05d}{os.getpid() % 1000:03d}"
         self.env = dict(os.environ)
         for variable in list(self.env):
             if variable.startswith("IMAPBRO_"):
                 del self.env[variable]
-        self.env.update(IMAPBRO_PASSWORD=PASSWORD, IMAPBRO_NO_OPEN="1", IMAPBRO_LANG="en",
+        self.env.update(IMAPBRO_PASSWORD=SERVER.password, IMAPBRO_NO_OPEN="1", IMAPBRO_LANG="en",
                         IMAPBRO_SETTINGS=str(out / "settings.json"), NO_COLOR="1")
 
     def log(self, line: str) -> None:
@@ -449,7 +502,9 @@ class Context:
         return self.check(actual == expected, what, f"expected {expected!r}, got {actual!r}")
 
     def user(self, label: str = "a") -> str:
-        return f"sc-{self.name}-{label}-{self._stamp}-{self.seed}@example.com".lower()
+        user = f"sc-{self.name}-{label}-{self._stamp}-{self.seed}{SERVER.domain}".lower()
+        SERVER.make(user)
+        return user
 
     def mailbox(self, user: str) -> Mailbox:
         box = Mailbox(user, self.log)
@@ -475,6 +530,8 @@ class Context:
             box.close()
         for proxy in self._proxies:
             proxy.close()
+        for close in self.closing:
+            close()
         for entry in sorted(self.credentials):
             for target in (f"{entry}.{SERVICE}", f"{entry} (OAuth2).{SERVICE}"):
                 subprocess.run(["cmdkey", f"/delete:{target}"], capture_output=True)

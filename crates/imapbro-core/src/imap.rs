@@ -2,9 +2,11 @@
 
 pub mod mutf7;
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -146,7 +148,7 @@ pub async fn probe_certificate(server: &Server) -> Result<ContentHash> {
         ..server.clone()
     };
     let seen = SeenCertificate::default();
-    match tokio::time::timeout(CONNECT_TIMEOUT, establish(&probe, &seen)).await {
+    match tokio::time::timeout(CONNECT_TIMEOUT, establish(&probe, &seen, &Ended::default())).await {
         Ok(result) => result.map(|_| ())?,
         Err(_) => {
             return Err(ImapError::Timeout {
@@ -215,6 +217,55 @@ pub fn display_name(name: &str) -> String {
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> Stream for T {}
 pub(crate) type BoxedStream = Box<dyn Stream>;
+
+/// Whether the server has closed the connection.
+#[derive(Debug, Clone, Default)]
+struct Ended(Arc<AtomicBool>);
+
+/// A connection that notes when the other side closes it.
+#[derive(Debug)]
+struct Heard<S> {
+    inner: S,
+    ended: Ended,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Heard<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut this.inner).poll_read(context, buffer);
+        // Reading nothing into a buffer that has room is how the end shows.
+        if matches!(read, Poll::Ready(Ok(())))
+            && buffer.filled().len() == before
+            && buffer.remaining() > 0
+        {
+            this.ended.0.store(true, Ordering::Relaxed);
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(context, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}
 
 /// A connection that fails once it has been silent for too long: a read
 /// that gets nothing, or a write that nothing takes, for `limit`.
@@ -395,6 +446,7 @@ impl async_imap::Authenticator for XOAuth2 {
 /// A logged-in IMAP session.
 pub struct Connection {
     pub(crate) session: Session<BoxedStream>,
+    ended: Ended,
 }
 
 impl Connection {
@@ -423,7 +475,8 @@ impl Connection {
                 "the user name or the token cannot be sent".to_owned(),
             ));
         }
-        let client = establish(server, &SeenCertificate::default()).await?;
+        let ended = Ended::default();
+        let client = establish(server, &SeenCertificate::default(), &ended).await?;
         let logged_in = match login {
             Login::Password(password) => client.login(username, password).await,
             Login::Token(token) => {
@@ -438,7 +491,18 @@ impl Connection {
             }
             other => other.into(),
         })?;
-        Ok(Self { session })
+        Ok(Self { session, ended })
+    }
+
+    /// Says whether an answer that came as a list came whole. A list that
+    /// the server stopped sending, because the connection closed, ends like
+    /// one that is complete; taking it for complete would make folders and
+    /// messages look as if they had left the server.
+    fn whole(&self) -> Result<()> {
+        if self.ended.0.load(Ordering::Relaxed) {
+            return Err(ImapError::Command(async_imap::error::Error::ConnectionLost));
+        }
+        Ok(())
     }
 
     /// Lists every folder of the account.
@@ -449,6 +513,7 @@ impl Connection {
             .await?
             .try_collect()
             .await?;
+        self.whole()?;
         let mut folders: Vec<ServerFolder> = names.iter().map(server_folder).collect();
         folders.sort_by(|a, b| a.name.cmp(&b.name));
         folders.dedup_by(|a, b| a.name == b.name);
@@ -486,19 +551,23 @@ impl Connection {
             .await?
             .try_collect()
             .await?;
-        let mut messages: Vec<RemoteMessage> = fetches
-            .iter()
-            .filter_map(|fetch| {
-                Some(RemoteMessage {
-                    uid: fetch.uid?,
-                    flags: flags_of(fetch),
-                    size: fetch.size.unwrap_or(0),
-                })
-            })
-            .collect();
-        messages.sort_by_key(|message| message.uid);
-        messages.dedup_by_key(|message| message.uid);
-        Ok(messages)
+        self.whole()?;
+        // A server may tell of one message in more than one answer, the
+        // flags in one and the size in another; they are put together.
+        let mut messages: BTreeMap<u32, RemoteMessage> = BTreeMap::new();
+        for fetch in &fetches {
+            let Some(uid) = fetch.uid else { continue };
+            let message = messages.entry(uid).or_insert(RemoteMessage {
+                uid,
+                flags: Vec::new(),
+                size: 0,
+            });
+            merge_flags(&mut message.flags, flags_of(fetch));
+            if let Some(size) = fetch.size {
+                message.size = size;
+            }
+        }
+        Ok(messages.into_values().collect())
     }
 
     /// Fetches whole messages from the open folder without marking them as
@@ -513,16 +582,34 @@ impl Connection {
             .await?
             .try_collect()
             .await?;
-        Ok(fetches
-            .iter()
-            .filter_map(|fetch| {
-                Some(FetchedMessage {
-                    uid: fetch.uid?,
-                    flags: flags_of(fetch),
-                    internal_date: fetch.internal_date().map(|date| date.timestamp()),
-                    raw: fetch.body()?.to_vec(),
-                })
-            })
+        self.whole()?;
+        // As in `list_messages`: what is said of one message in several
+        // answers is put together.
+        // The message itself may come last, or not at all.
+        let mut messages: BTreeMap<u32, (FetchedMessage, bool)> = BTreeMap::new();
+        for fetch in &fetches {
+            let Some(uid) = fetch.uid else { continue };
+            let (message, has_body) = messages.entry(uid).or_insert((
+                FetchedMessage {
+                    uid,
+                    flags: Vec::new(),
+                    internal_date: None,
+                    raw: Vec::new(),
+                },
+                false,
+            ));
+            merge_flags(&mut message.flags, flags_of(fetch));
+            if let Some(date) = fetch.internal_date() {
+                message.internal_date = Some(date.timestamp());
+            }
+            if let Some(body) = fetch.body() {
+                message.raw = body.to_vec();
+                *has_body = true;
+            }
+        }
+        Ok(messages
+            .into_values()
+            .filter_map(|(message, has_body)| has_body.then_some(message))
             .collect())
     }
 
@@ -608,6 +695,7 @@ impl Connection {
                 .await?
                 .try_collect()
                 .await?;
+            self.whole()?;
             ids.extend(
                 fetches
                     .iter()
@@ -621,6 +709,13 @@ impl Connection {
     pub async fn logout(mut self) -> Result<()> {
         Ok(self.session.logout().await?)
     }
+}
+
+/// Adds flags to a sorted list of flags, each once.
+fn merge_flags(flags: &mut Vec<String>, more: Vec<String>) {
+    flags.extend(more);
+    flags.sort();
+    flags.dedup();
 }
 
 /// Unwraps what the session read: an error or the end of the stream both mean
@@ -788,7 +883,15 @@ where
 }
 
 /// Connects and gets as far as an IMAP client that is ready to log in.
-async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<BoxedStream>> {
+async fn establish(
+    server: &Server,
+    seen: &SeenCertificate,
+    ended: &Ended,
+) -> Result<Client<BoxedStream>> {
+    let heard = |inner| Heard {
+        inner,
+        ended: ended.clone(),
+    };
     // A local account (`Account::is_local`). Asking the resolver about an
     // empty name would only produce an error nobody can make sense of.
     if server.host.is_empty() {
@@ -806,7 +909,10 @@ async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<Box
     match server.security {
         Security::Tls => {
             let tls = secure(tcp, server, seen).await?;
-            let mut client = Client::new(Box::new(tls) as BoxedStream);
+            let mut client = Client::new(Box::new(Heard {
+                inner: tls,
+                ended: ended.clone(),
+            }) as BoxedStream);
             read_greeting(&mut client).await?;
             Ok(client)
         }
@@ -820,10 +926,13 @@ async fn establish(server: &Server, seen: &SeenCertificate) -> Result<Client<Box
             // `into_inner` drops anything the server sent before the
             // handshake, so nothing unencrypted is trusted afterwards.
             let tls = secure(plain.into_inner(), server, seen).await?;
-            Ok(Client::new(Box::new(tls) as BoxedStream))
+            Ok(Client::new(Box::new(Heard {
+                inner: tls,
+                ended: ended.clone(),
+            }) as BoxedStream))
         }
         Security::Plain => {
-            let mut client = Client::new(Box::new(tcp) as BoxedStream);
+            let mut client = Client::new(Box::new(heard(tcp)) as BoxedStream);
             read_greeting(&mut client).await?;
             Ok(client)
         }
@@ -950,13 +1059,33 @@ impl ServerCertVerifier for LenientVerifier {
     }
 }
 
+/// A folder name as the server means it. The parser hands on a quoted name
+/// as it was written, with a backslash before every quote and backslash in
+/// it; those are taken off here. (A name sent as a literal comes the same
+/// way and has none to take off, unless it really holds a backslash before
+/// a quote or another backslash, which this cannot tell apart.)
+fn unescaped(name: &str) -> String {
+    let mut plain = String::with_capacity(name.len());
+    let mut characters = name.chars().peekable();
+    while let Some(character) = characters.next() {
+        match (character, characters.peek()) {
+            ('\\', Some(&next)) if next == '"' || next == '\\' => {
+                plain.push(next);
+                characters.next();
+            }
+            _ => plain.push(character),
+        }
+    }
+    plain
+}
+
 fn server_folder(name: &Name) -> ServerFolder {
-    let raw = name.name();
+    let raw = unescaped(name.name());
     // INBOX is case-insensitive on the wire; everything else is not.
     let raw = if raw.eq_ignore_ascii_case("INBOX") {
         "INBOX"
     } else {
-        raw
+        raw.as_str()
     };
     let attributes = name.attributes();
     ServerFolder {
@@ -1036,6 +1165,16 @@ mod tests {
         // Nobody reads the other end: a write that cannot go on gives up too.
         let error = watched.write_all(&[0u8; 1000]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_quoted_folder_name_loses_its_escapes() {
+        assert_eq!(unescaped("Sent Items"), "Sent Items");
+        assert_eq!(unescaped(r#"a \"b\" c"#), r#"a "b" c"#);
+        assert_eq!(unescaped(r"a\\b"), r"a\b");
+        assert_eq!(unescaped(r"a\b\"), r"a\b\");
+        // And goes out again as it came in.
+        assert_eq!(quote(&unescaped(r#"a \"b\" c"#)).unwrap(), r#""a \"b\" c""#);
     }
 
     #[test]
@@ -1286,6 +1425,44 @@ mod token_tests {
             write.write_all(done.as_bytes()).await.unwrap();
         }
         message
+    }
+
+    /// Logs a client in, answers its next command with `lines` and no
+    /// more, and closes the connection.
+    async fn serve_and_hang_up(listener: TcpListener, lines: &'static str) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut commands = BufReader::new(read).lines();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let login = commands.next_line().await.unwrap().unwrap();
+        let tag = login.split(' ').next().unwrap().to_owned();
+        write
+            .write_all(format!("{tag} OK welcome\r\n").as_bytes())
+            .await
+            .unwrap();
+        commands.next_line().await.unwrap().unwrap();
+        write.write_all(lines.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_list_cut_short_by_the_server_is_an_error_and_not_a_short_list() {
+        let (listener, server) = listen().await;
+        let served = tokio::spawn(serve_and_hang_up(
+            listener,
+            "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Sent\r\n",
+        ));
+        let mut connection = Connection::connect(&server, "ana@example.com", "tajna")
+            .await
+            .unwrap();
+        let listed = connection.list_folders().await;
+        served.await.unwrap();
+        assert!(
+            matches!(
+                listed,
+                Err(ImapError::Command(async_imap::error::Error::ConnectionLost))
+            ),
+            "{listed:?}"
+        );
     }
 
     async fn listen() -> (TcpListener, Server) {

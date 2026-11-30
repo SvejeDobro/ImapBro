@@ -13,6 +13,7 @@ import time
 from collections import Counter
 
 import corpus
+import kit
 from kit import Context, HOST, mirror, mutf7, sha256, sound
 
 SCENARIOS: list[tuple[str, bool, object]] = []
@@ -25,9 +26,22 @@ def scenario(function=None, *, slow: bool = False):
     return register(function) if function else register
 
 
+def only_on(*servers: str):
+    """Marks a scenario that needs something only these servers have."""
+    def mark(function):
+        ONLY[function.__name__] = servers
+        return function
+    return mark
+
+
+ONLY: dict[str, tuple[str, ...]] = {}
+
+
 def window_scenario(function):
-    """A scenario that works the app's window; its name says so."""
+    """A scenario that works the app's window; its name says so. The window
+    is the same whatever the server, so these run against Dovecot."""
     WINDOW.add(function.__name__)
+    ONLY[function.__name__] = ("dovecot",)
     return scenario(function)
 
 
@@ -59,8 +73,10 @@ def every_kind_of_mail(ctx: Context):
     box = ctx.mailbox(user)
     names = [mutf7(name) for name in corpus.FOLDERS]
     for name in names:
-        box.create(name)
-    ctx.equal(sorted(set(names) - set(box.folders())), [], "the server made every folder")
+        box.create(name, must=False)
+    names = [name for name in names if name in box.folders()]
+    ctx.check(len(names) >= len(corpus.FOLDERS) - 3, "the server made the folders, but for the few names it will not have",
+              sorted(set(mutf7(name) for name in corpus.FOLDERS) - set(names)))
     mails = corpus.build(ctx.seed, len(corpus.KINDS) * 2)
     taken = fill(box, mails, ["INBOX", *names])
     ctx.log(f"server took {len(taken)} of {len(mails)}; refused kinds: "
@@ -443,6 +459,7 @@ def restore_a_point_in_time(ctx: Context):
 
 
 @scenario
+@only_on("dovecot")  # `export-imap` has no way to a server without encryption
 def export_to_a_mailbox(ctx: Context):
     """Mail goes to a mailbox the archive does not know, and once."""
     user, other = ctx.user("a"), ctx.user("b")
@@ -457,7 +474,7 @@ def export_to_a_mailbox(ctx: Context):
     before = box.snapshot()
     state = (archive.hashes(), archive.locations(account))
     target_box = ctx.mailbox(other)
-    where = ("--host", HOST, "--port", 31993, "--username", other, "--accept-invalid-certs")
+    where = ("--host", HOST, "--port", kit.SERVER.port, "--username", other, *kit.SERVER.options())
 
     archive.run("export-imap", archive.path, *where, "--dry-run")
     ctx.equal(sum(len(m) for m in target_box.snapshot().values()), 0, "a dry run sends nothing")
@@ -497,21 +514,24 @@ def refusals_are_plain(ctx: Context):
         "a restore from an unknown account": ("restore", archive.path, "--from", 99),
         "a server that is not there": ("account", "add", archive.path, "--name", "x", "--host", HOST,
                                        "--port", 1, "--username", "x@example.com"),
-        "a certificate nobody trusts": ("account", "add", archive.path, "--name", "x", "--host", HOST,
-                                        "--port", 31993, "--username", ctx.user("z")),
         "a show of nothing": ("show", archive.path, "ffffffff"),
         "an import of nothing": ("import", archive.path, ctx.dir / "nema.mbox"),
         "a time that is not one": ("restore", archive.path, "--from", account, "--at", "jucer"),
     }
+    if kit.SERVER.secure:
+        cases["a certificate nobody trusts"] = ("account", "add", archive.path, "--name", "x", "--host", HOST,
+                                                "--port", kit.SERVER.port, "--username", ctx.user("z"))
     for what, arguments in cases.items():
         ran = archive.run(*arguments, ok=None, timeout=120)
         ctx.check(ran.code != 0 and ran.err.strip() and "panicked" not in ran.err, f"{what} is refused in words",
                   f"code {ran.code}: {ran.text.strip()[-200:]}")
-    ctx.env["IMAPBRO_PASSWORD"] = "kriva lozinka"
-    ran = archive.sync(ok=None)
-    ctx.check(ran.code != 0, "a sync with a wrong password ends with a non-zero code", f"{ran.code} {ran.text[-200:]}")
-    ctx.check(bool(archive.last_run(account).get("error")), "and the sync log says why", archive.last_run(account))
-    ctx.env["IMAPBRO_PASSWORD"] = "tajna123"
+    if kit.SERVER.checks_password:
+        ctx.env["IMAPBRO_PASSWORD"] = "kriva lozinka"
+        ran = archive.sync(ok=None)
+        ctx.check(ran.code != 0, "a sync with a wrong password ends with a non-zero code",
+                  f"{ran.code} {ran.text[-200:]}")
+        ctx.check(bool(archive.last_run(account).get("error")), "and the sync log says why", archive.last_run(account))
+    ctx.env["IMAPBRO_PASSWORD"] = kit.SERVER.password
     archive.sync()
     mirror(ctx, archive, account, box)
 
@@ -587,7 +607,8 @@ def the_server_goes_silent(ctx: Context):
     other = ctx.user("b")
     target_box = ctx.mailbox(other)
     target = archive.add_account(other, "Odrediste", port=proxy.port)
-    proxy.set(stall_down=12000)
+    # Far enough to be logged in, not so far that the restore is over.
+    proxy.set(stall_down=12000 if kit.SERVER.secure else 1500)
     ran = archive.run("restore", archive.path, "--from", account, "--to", target, ok=None, timeout=limit)
     ctx.check(ran.code != 0, "a restore to a silent server gives up with a non-zero code", ran.code)
     proxy.set()

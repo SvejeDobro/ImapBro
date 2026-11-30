@@ -10,7 +10,9 @@
 //! - restore put it there before and the UID it got then still exists, or
 //! - the archive saw it there during a sync and that UID still exists, or
 //! - a message nobody told the archive about has the same Message-ID, or
-//! - such a message has no Message-ID and is the same, byte for byte.
+//! - such a message has no Message-ID and is the same, byte for byte, or
+//! - a message the archive saw there under other bytes, because the server
+//!   stores mail otherwise than it is given it, has the same Message-ID.
 //!
 //! Each message the destination holds answers for one message to restore:
 //! a folder that held the same message twice gets it back twice.
@@ -129,18 +131,41 @@ impl Held {
         take(self.hashes.get_mut(hash)) || id.is_some_and(|id| take(self.ids.get_mut(id)))
     }
 
-    /// Whether the folder holds this message, whatever its flags; if so,
-    /// that copy is spoken for and does not answer for another.
-    fn take(&mut self, hash: &ContentHash, id: Option<&str>) -> bool {
-        if self
-            .hashes
+    /// Whether the folder holds this very message, whatever its flags; if
+    /// so, that copy is spoken for and does not answer for another.
+    fn take_same(&mut self, hash: &ContentHash) -> bool {
+        self.hashes
             .get_mut(hash)
             .is_some_and(|copies| copies.pop().is_some())
-        {
-            return true;
-        }
-        id.and_then(|id| self.ids.get_mut(id))
+    }
+
+    /// Whether the folder holds a message with this Message-ID that has
+    /// not answered for another yet; if so, it now has.
+    fn take_named(&mut self, id: &str) -> bool {
+        self.ids
+            .get_mut(id)
             .is_some_and(|copies| copies.pop().is_some())
+    }
+
+    /// Files the messages that are known to be there, and that no wanted
+    /// message turned out to be, under their Message-IDs, read from the
+    /// archive. Returns whether there were any.
+    fn name_what_is_left(&mut self, archive: &Archive) -> bool {
+        let mut any = false;
+        for (hash, copies) in std::mem::take(&mut self.hashes) {
+            if copies.is_empty() {
+                continue;
+            }
+            let id = archive
+                .read_message(&hash)
+                .ok()
+                .and_then(|raw| imap::message_id(&raw));
+            if let Some(id) = id {
+                any = true;
+                self.ids.entry(id).or_default().extend(copies);
+            }
+        }
+        any || !self.ids.is_empty()
     }
 }
 
@@ -165,18 +190,17 @@ async fn settle(
     items: Vec<RestoreItem>,
     sent_here: &mut HashSet<ContentHash>,
 ) -> Result<(Vec<RestoreItem>, u64), ImapError> {
-    // The Message-IDs of what is wanted matter only if the folder holds
-    // something the archive cannot place.
-    let ids: Vec<Option<String>> = if held.has_strangers() {
-        items
-            .iter()
-            .map(|item| {
-                archive
-                    .read_message(&item.hash)
-                    .ok()
-                    .and_then(|raw| imap::message_id(&raw))
-            })
-            .collect()
+    let id_of = |item: &RestoreItem| {
+        archive
+            .read_message(&item.hash)
+            .ok()
+            .and_then(|raw| imap::message_id(&raw))
+    };
+    // The Message-IDs of what is wanted are read only when they can
+    // matter: at once if the folder holds something the archive cannot
+    // place, later if it holds something under other bytes.
+    let mut ids: Vec<Option<Option<String>>> = if held.has_strangers() {
+        items.iter().map(|item| Some(id_of(item))).collect()
     } else {
         vec![None; items.len()]
     };
@@ -184,7 +208,7 @@ async fn settle(
         let sizes: HashSet<u64> = items
             .iter()
             .zip(&ids)
-            .filter(|(_, id)| id.is_none())
+            .filter(|(_, id)| matches!(id, Some(None)))
             .map(|(item, _)| item.size)
             .collect();
         held.compare_by_content(connection, &sizes).await?;
@@ -194,18 +218,42 @@ async fn settle(
     // Where the folder holds a message more than once, each copy there
     // answers first for the wanted copy that has its flags, so that the
     // one sent is the one that is missing.
-    let alike: Vec<bool> = items
+    let mut there: Vec<bool> = items
         .iter()
         .zip(&ids)
         .map(|(item, id)| {
-            !sent_before.contains(&item.hash)
-                && held.take_alike(&item.hash, id.as_deref(), &item.flags)
+            let id = id.as_ref().and_then(|id| id.as_deref());
+            !sent_before.contains(&item.hash) && held.take_alike(&item.hash, id, &item.flags)
         })
         .collect();
+    // Then by what it is, whatever its flags.
+    for (item, there) in items.iter().zip(&mut there) {
+        *there = *there || sent_before.contains(&item.hash) || held.take_same(&item.hash);
+    }
+    // A server may store a message otherwise than it was given it. Once
+    // the archive has synced such a folder it knows those messages, under
+    // other bytes; they answer by their Message-ID, like any the archive
+    // does not know.
+    if there.iter().any(|there| !there) && held.name_what_is_left(archive) {
+        for ((item, id), _) in items
+            .iter()
+            .zip(&mut ids)
+            .zip(&there)
+            .filter(|(_, there)| !**there)
+        {
+            id.get_or_insert_with(|| id_of(item));
+        }
+    }
+    for ((_, id), there) in items.iter().zip(&ids).zip(&mut there) {
+        if !*there && let Some(Some(id)) = id {
+            *there = held.take_named(id);
+        }
+    }
+
     let mut messages = Vec::new();
     let mut already_there = 0;
-    for ((item, id), alike) in items.into_iter().zip(ids).zip(alike) {
-        if alike || sent_before.contains(&item.hash) || held.take(&item.hash, id.as_deref()) {
+    for (item, there) in items.into_iter().zip(there) {
+        if there {
             already_there += 1;
         } else {
             sent_here.insert(item.hash);

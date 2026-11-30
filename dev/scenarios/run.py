@@ -27,8 +27,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import kit  # noqa: E402
-from cases import SCENARIOS, WINDOW  # noqa: E402
+from cases import ONLY, SCENARIOS, WINDOW  # noqa: E402
 import cases_window  # noqa: E402,F401  (adds its scenarios to the list)
+import cases_fake  # noqa: E402,F401
 
 OUT = kit.ROOT / "target" / "scenarios"
 
@@ -42,12 +43,16 @@ def main() -> int:
     parser.add_argument("--repeat", type=int, default=1, help="run with this many seeds in a row")
     parser.add_argument("--slow", action="store_true", help="also the slow scenarios")
     parser.add_argument("--no-window", action="store_true", help="leave out the scenarios that open the app")
+    parser.add_argument("--server", choices=sorted(kit.SERVERS), default="dovecot",
+                        help="the test server to run against")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--no-build", action="store_true")
     arguments = parser.parse_args()
 
     chosen = [(name, function) for name, slow, function in SCENARIOS
               if (any(word in name for word in arguments.words) if arguments.words else (arguments.slow or not slow))]
+    kit.SERVER = kit.SERVERS[arguments.server]
+    chosen = [(name, function) for name, function in chosen if arguments.server in ONLY.get(name, (arguments.server,))]
     if arguments.no_window:
         chosen = [(name, function) for name, function in chosen if name not in WINDOW]
     if arguments.list:
@@ -58,7 +63,7 @@ def main() -> int:
         print("No scenario has that in its name.")
         return 2
     try:
-        socket.create_connection((kit.HOST, kit.TLS_PORT), timeout=3).close()
+        socket.create_connection((kit.HOST, kit.SERVER.port), timeout=3).close()
     except OSError:
         print("The test server is not running: docker compose -f dev/docker-compose.yml up -d")
         return 2
@@ -79,7 +84,8 @@ def main() -> int:
     def one(run):
         name, function, seed = run
         began = time.monotonic()
-        ctx, error = kit.run_scenario(name, function, seed, OUT / f"{name}-{seed}")
+        where = f"{name}-{seed}" if arguments.server == "dovecot" else f"{name}-{seed}-{arguments.server}"
+        ctx, error = kit.run_scenario(name, function, seed, OUT / where)
         return name, seed, ctx, error, time.monotonic() - began
 
     failed = 0
@@ -108,7 +114,7 @@ def main() -> int:
                 print(f"       log: {(ctx.dir / 'log.txt').relative_to(kit.ROOT).as_posix()}")
             sys.stdout.flush()
     left = subprocess.run(["cmdkey", "/list"], capture_output=True, text=True, errors="replace").stdout
-    stray = [line.strip() for line in left.splitlines() if "sc-" in line and "@example.com" in line]
+    stray = [line.strip() for line in left.splitlines() if "sc-" in line and "ImapBro" in line]
     if stray:
         print(f"Credentials of scratch users were left behind: {len(stray)}")
     print(f"\n{len(runs) - failed} of {len(runs)} scenarios passed in {time.monotonic() - began:.0f} s.")

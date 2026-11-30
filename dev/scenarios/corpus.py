@@ -287,5 +287,5 @@ def simple(seed: int, count: int) -> list[Mail]:
 FOLDERS = [
     "Sent", "Računi", "Računi/2026", "Računi/2026/Đurđevac – šećer", "Posao & obitelj", "S razmakom na kraju",
     "Navodnici 'jedan'", "[Gmail]slično", "duboko/a/b/c/d/e/f", "ČĆŽŠĐ čćžšđ", "日本語", "100% #1 (kopija)",
-    "inbox-malo", "Tocka.u.imenu",
+    "inbox-malo", "Tocka.u.imenu", "S \"dvostrukim\" navodnicima", "Kosa\\crta",
 ]

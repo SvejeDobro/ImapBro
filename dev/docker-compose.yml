@@ -6,7 +6,18 @@
 # Any user name logs in with the password below and gets an empty mailbox.
 # STARTTLS is on 31143 and TLS on 31993, both with a self-signed certificate.
 # Mail is not kept between container restarts.
+#
+# A second server, Cyrus, for the scenarios (`run.py --server cyrus`): another
+# implementation of IMAP altogether. It speaks unencrypted on 32143; a user
+# is made through its management port, 32001, and logs in with the password
+# "x".
 services:
+  cyrus:
+    image: ghcr.io/cyrusimap/cyrus-docker-test-server:latest
+    container_name: imapbro-cyrus
+    ports:
+      - "127.0.0.1:32143:8143"
+      - "127.0.0.1:32001:8001"
   dovecot:
     image: dovecot/dovecot:2.4.5
     container_name: imapbro-dovecot
