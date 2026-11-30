@@ -72,7 +72,10 @@ there only when it is built with the `test-hooks` feature of the core
 line with it beside the app, in `target/driver`) and `IMAPBRO_TEST_GOOGLE`
 and `IMAPBRO_TEST_GMAIL` say where; everything above the connection is then
 as with Google. Never in a release. `--slow` adds the scenarios that take
-minutes: a large mailbox, and the sync by the clock. Each run
+minutes: a large mailbox, the sync by the clock, and `window_a_long_day`,
+which reads messages by the hundred with searches, screens and syncs in
+between and holds the memory of the app and of its web view to where it
+settled (`IMAPBRO_SOAK_CYCLES` says how many; 3000 take twenty minutes). Each run
 writes `target/scenarios/<name>-<seed>/log.txt`: every command, its output
 and every check. A scenario states what must hold; when one fails, either
 the program is fixed or the owner agrees the expectation was wrong. Never

@@ -12,6 +12,7 @@ import contextlib
 import ctypes
 import hashlib
 import imaplib
+import json
 import os
 import re
 import shutil
@@ -618,6 +619,23 @@ def mirror(ctx: Context, archive: Archive, account: int, box: Mailbox, what: str
         ctx.check(not flags, f"{path}: flags are the server's{label}", flags[:5])
     missing = sorted(path for path in server if path not in known)
     ctx.check(not missing or only is not None, f"every folder of the server is known{label}", missing)
+
+
+def memory_of(pid: int) -> tuple[float, float]:
+    """The memory that is a process's own and that of everything it
+    started, in megabytes: the app, and the processes of its web view."""
+    listed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,"
+         "ParentProcessId,PrivatePageCount | ConvertTo-Json -Compress"], capture_output=True, text=True).stdout
+    processes = json.loads(listed)
+    own = next((p["PrivatePageCount"] for p in processes if p["ProcessId"] == pid), 0)
+    family, started = {pid}, 0
+    for _ in range(6):
+        for process in processes:
+            if process["ParentProcessId"] in family and process["ProcessId"] not in family:
+                family.add(process["ProcessId"])
+                started += process["PrivatePageCount"]
+    return own / 2**20, started / 2**20
 
 
 @contextlib.contextmanager

@@ -3,6 +3,7 @@ it must not do, dates, a sync by the clock, and servers that are made up.
 """
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -17,7 +18,7 @@ import corpus
 from cases import ONLY, WINDOW, fill, same_mail, scenario, window_scenario
 from cases_fake import account_on, filled, made_up
 from cases_window import close_screen, idle, menu, open_tree, ready, sync, tree_row
-from kit import HOOKED, PASSWORD, Context, Failed, full_disk, mirror, sha256, sound
+from kit import HOOKED, PASSWORD, Context, Failed, full_disk, memory_of, mirror, sha256, sound
 from window import Window
 
 
@@ -594,6 +595,57 @@ def window_all_accounts_at_once(ctx: Context):
     again = Window(ctx, archive.path)
     state = again.wait(lambda state: state.said("tree-all"), "the folder column")
     ctx.equal((state.one("tree-all"), folders(state)), ("open", 6), "what was open is open after a restart")
+
+
+@slow_window_scenario
+def window_a_long_day(ctx: Context):
+    """The app used for a long time: messages opened by the hundred,
+    searches, folders, screens, a sync every so often. What it holds in
+    memory must settle, not climb with every message read."""
+    cycles = int(os.environ.get("IMAPBRO_SOAK_CYCLES", "400"))
+    mails = corpus.build(ctx.seed, 60, ["rich", "plain", "emoji", "unicode_filename", "html_only", "forwarded"])
+    user, box, archive, account, app = ready(ctx, mails=mails)
+    pid = app.process.pid
+    series = []
+
+    def measure(cycle: int) -> None:
+        own, started = memory_of(pid)
+        series.append((cycle, own, started))
+        ctx.log(f"cycle {cycle}: the app {own:.0f} MB, its web view {started:.0f} MB")
+
+    # Only the rows on the screen can be clicked: the list draws no others.
+    rows = [row[0] for row in app.state().rows("row")][:8]
+    for cycle in range(cycles):
+        row = rows[cycle % len(rows)]
+        app.click(f"row:{row}")
+        app.wait(lambda state: state.said("open"), "a message to open")
+        if cycle % 7 == 3:
+            app.fill("search", mails[cycle % len(mails)].token)
+            app.key("enter")
+            app.wait(lambda state: state.one("messages") == "1", "a search")
+            app.fill("search", "")
+            app.key("enter")
+            app.wait(lambda state: int(state.one("messages")) > 1, "the whole list again")
+        if cycle % 11 == 5:
+            app.click("settings")
+            app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+            close_screen(app)
+        if cycle % 25 == 12:
+            fill(box, corpus.simple(ctx.seed + 100 + cycle, 3))
+            sync(app, ctx, f"cycle {cycle}")
+        if cycle % 20 == 0:
+            measure(cycle)
+    measure(cycles)
+    # The first quarter is warming up: caches fill, the web view settles.
+    settled = [sample for sample in series if sample[0] >= cycles // 4]
+    own = settled[-1][1] - settled[0][1]
+    started = settled[-1][2] - settled[0][2]
+    read = settled[-1][0] - settled[0][0]
+    ctx.check(own < 10, f"over {read} messages read the app's own memory settles",
+              f"{settled[0][1]:.0f} MB then {settled[-1][1]:.0f} MB")
+    ctx.check(started < 30, "and so does its web view's", f"{settled[0][2]:.0f} MB then {settled[-1][2]:.0f} MB")
+    mirror(ctx, archive, account, box)
+    ctx.check("panicked" not in app.stderr(), "nothing fell over", app.stderr()[-300:])
 
 
 @slow_window_scenario
