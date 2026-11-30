@@ -60,8 +60,8 @@ jobs:
       - name: Tests
         run: cargo test -p imapbro-core -p imapbro-cli --locked
       - name: Tests against Dovecot
-        # The one other ignored test writes to the system credential store,
+        # The other ignored tests write to the system credential store,
         # which a runner does not have.
         run: >
           cargo test -p imapbro-core --locked -- --ignored
-          --skip a_password_can_be_stored_read_and_removed
+          --skip credentials::
