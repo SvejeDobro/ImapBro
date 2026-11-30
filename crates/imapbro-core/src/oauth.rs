@@ -41,6 +41,10 @@ const GOOGLE_ID_VARIABLE: &str = "IMAPBRO_GOOGLE_CLIENT_ID";
 const GOOGLE_SECRET_VARIABLE: &str = "IMAPBRO_GOOGLE_CLIENT_SECRET";
 const GOOGLE_FILE_VARIABLE: &str = "IMAPBRO_GOOGLE_OAUTH";
 const GOOGLE_FILE: &str = "google-oauth.json";
+/// The registration a release is built with, if its builder set these two
+/// when compiling. They are not in the repository.
+const BUILT_IN_GOOGLE_ID: Option<&str> = option_env!("IMAPBRO_BUILD_GOOGLE_CLIENT_ID");
+const BUILT_IN_GOOGLE_SECRET: Option<&str> = option_env!("IMAPBRO_BUILD_GOOGLE_CLIENT_SECRET");
 
 pub type Result<T> = std::result::Result<T, OAuthError>;
 
@@ -113,8 +117,9 @@ pub struct Client {
 
 impl Client {
     /// The registration with Google: from the environment, or else from
-    /// `google-oauth.json` beside the app's settings. That file may be the
-    /// one Google's console offers for download, as it is.
+    /// `google-oauth.json` beside the app's settings, or else the one this
+    /// program was built with. That file may be the one Google's console
+    /// offers for download, as it is.
     pub fn google() -> Option<Self> {
         if let Ok(id) = std::env::var(GOOGLE_ID_VARIABLE)
             && !id.trim().is_empty()
@@ -127,7 +132,21 @@ impl Client {
                     .filter(|secret| !secret.is_empty()),
             });
         }
-        Self::parse(&std::fs::read(google_file()).ok()?)
+        std::fs::read(google_file())
+            .ok()
+            .and_then(|json| Self::parse(&json))
+            .or_else(|| Self::built_in(BUILT_IN_GOOGLE_ID, BUILT_IN_GOOGLE_SECRET))
+    }
+
+    fn built_in(id: Option<&str>, secret: Option<&str>) -> Option<Self> {
+        let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+        Some(Self {
+            id: id.to_owned(),
+            secret: secret
+                .map(str::trim)
+                .filter(|secret| !secret.is_empty())
+                .map(str::to_owned),
+        })
     }
 
     /// The registration for the mailboxes of `host`.
@@ -195,10 +214,33 @@ impl std::fmt::Debug for Tokens {
     }
 }
 
+/// What the browser shows once it has come back: two whole HTML documents.
+/// The ones here are plain and English; a program with a look and a
+/// language of its own brings its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pages {
+    /// The sign-in worked.
+    pub done: String,
+    /// It was refused or given up on the provider's page.
+    pub failed: String,
+}
+
+impl Default for Pages {
+    fn default() -> Self {
+        Self {
+            done: plain_page("You are signed in. You can close this page and return to ImapBro."),
+            failed: plain_page(
+                "The sign-in was not completed. You can close this page and return to ImapBro.",
+            ),
+        }
+    }
+}
+
 /// A sign-in under way: the page to open, and the port the browser comes
 /// back to.
 pub struct Flow {
     listener: TcpListener,
+    pages: Pages,
     provider: Provider,
     client: Client,
     redirect: String,
@@ -240,6 +282,7 @@ impl Flow {
         let url = format!("{}?{}", provider.authorize_url, query.finish());
         Ok(Self {
             listener,
+            pages: Pages::default(),
             provider,
             client,
             redirect,
@@ -247,6 +290,12 @@ impl Flow {
             verifier,
             url,
         })
+    }
+
+    /// Shows these in the browser at the end instead of the plain pages.
+    pub fn pages(mut self, pages: Pages) -> Self {
+        self.pages = pages;
+        self
     }
 
     /// The page to open in the user's browser.
@@ -315,14 +364,18 @@ impl Flow {
         let target = match (words.next(), words.next()) {
             (Some("GET"), Some(target)) => target,
             _ => {
-                respond(&mut stream, "400 Bad Request", "Not understood.");
+                respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    &plain_page("Not understood."),
+                );
                 return None;
             }
         };
         let query = match target.split_once('?') {
             Some(("/", query)) => query,
             _ => {
-                respond(&mut stream, "404 Not Found", "Nothing here.");
+                respond(&mut stream, "404 Not Found", &plain_page("Nothing here."));
                 return None;
             }
         };
@@ -340,25 +393,20 @@ impl Flow {
         // Whoever does not know the state did not come from the page this
         // sign-in opened.
         if state.as_deref() != Some(self.state.as_str()) {
-            respond(&mut stream, "400 Bad Request", "Not understood.");
+            respond(
+                &mut stream,
+                "400 Bad Request",
+                &plain_page("Not understood."),
+            );
             return None;
         }
         match (code, error) {
             (Some(code), None) => {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    "You are signed in. You can close this page and return to ImapBro.",
-                );
+                respond(&mut stream, "200 OK", &self.pages.done);
                 Some(Ok(code))
             }
             (_, error) => {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    "The sign-in was not completed. You can close this page and return to \
-                     ImapBro.",
-                );
+                respond(&mut stream, "200 OK", &self.pages.failed);
                 Some(Err(OAuthError::Denied(
                     error.unwrap_or_else(|| "no code was given".to_owned()),
                 )))
@@ -367,12 +415,16 @@ impl Flow {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: &str, text: &str) {
-    let page = format!(
+/// A page of one sentence. `text` is ours, never the browser's.
+fn plain_page(text: &str) -> String {
+    format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>ImapBro</title></head>\
          <body style=\"font-family:sans-serif;margin:4em auto;max-width:32em\">\
          <h2>ImapBro</h2><p>{text}</p></body></html>"
-    );
+    )
+}
+
+fn respond(stream: &mut TcpStream, status: &str, page: &str) {
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -630,7 +682,11 @@ mod tests {
             client(),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .pages(Pages {
+            done: "<p>gotovo</p>".to_owned(),
+            failed: "<p>The sign-in was not completed, in our own words</p>".to_owned(),
+        });
         let asked = asked(&flow);
         assert!(!asked.iter().any(|(name, _)| name == "login_hint"));
         let redirect = value(&asked, "redirect_uri").to_owned();
@@ -709,6 +765,15 @@ mod tests {
             })
         );
         assert_eq!(Client::parse(br#"{"client_id":"  "}"#), None);
+        assert_eq!(
+            Client::built_in(Some(" abc "), Some("")),
+            Some(Client {
+                id: "abc".to_owned(),
+                secret: None,
+            })
+        );
+        assert_eq!(Client::built_in(None, Some("s")), None);
+        assert_eq!(Client::built_in(Some(" "), None), None);
         assert_eq!(Client::parse(b"not json"), None);
     }
 

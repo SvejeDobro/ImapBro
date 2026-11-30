@@ -39,6 +39,40 @@ pub fn mark(size: f32, dark: bool) -> Img {
     img(ImageSource::Image(drawing(size <= SMALL_UP_TO, dark))).size(px(size))
 }
 
+/// A page for the browser, in the app's name: its mark, a heading and a
+/// sentence. Shown when a sign-in on a provider's page comes back. It takes
+/// its colours from the browser, light or dark as the system is.
+pub fn page(heading: &str, text: &str) -> String {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let drawing = |bytes: &'static [u8], class: &str| {
+        String::from_utf8_lossy(bytes).replacen("<svg", &format!("<svg class=\"{class}\""), 1)
+    };
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>ImapBro</title><style>\
+         body{{margin:0;min-height:100vh;display:flex;align-items:center;\
+         justify-content:center;font-family:system-ui,sans-serif;\
+         background:Canvas;color:CanvasText}}\
+         main{{max-width:26em;padding:2em;text-align:center}}\
+         svg{{width:72px;height:72px}}\
+         h1{{font-size:1.4em;font-weight:600;margin:1em 0 .4em}}\
+         p{{margin:0;color:GrayText;line-height:1.5}}\
+         .dark{{display:none}}\
+         @media (prefers-color-scheme:dark){{.light{{display:none}}.dark{{display:inline}}}}\
+         </style></head><body><main>{light}{dark}<h1>{heading}</h1><p>{text}</p>\
+         </main></body></html>",
+        light = drawing(LARGE, "light"),
+        dark = drawing(LARGE_ON_DARK, "dark"),
+        heading = escape(heading),
+        text = escape(text),
+    )
+}
+
 /// Opens the help in the browser, unless the app was told to open nothing.
 pub fn open_help(cx: &mut App) {
     if std::env::var_os(crate::NO_OPEN_VARIABLE).is_none() {

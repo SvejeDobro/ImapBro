@@ -329,8 +329,15 @@ backslash escapes inside a heredoc do not survive.
   repository. `oauth::Client::google` reads it from
   `IMAPBRO_GOOGLE_CLIENT_ID` / `IMAPBRO_GOOGLE_CLIENT_SECRET`, or from
   `google-oauth.json` beside the app's settings (the file Google's console
-  offers for download works as it is). Whether a release carries one built
-  in is the owner's decision, to be made before Google's verification.
+  offers for download works as it is). A build carries one built in only if
+  `IMAPBRO_BUILD_GOOGLE_CLIENT_ID` / `IMAPBRO_BUILD_GOOGLE_CLIENT_SECRET`
+  were set when it was compiled; the environment and the file come before
+  it. Whether a release is built that way is the owner's decision, to be
+  made before Google's verification.
+- The page the browser shows when a sign-in comes back is the app's own
+  (`brand::page`): its mark, a heading and a sentence in the user's
+  language, with the browser's own light or dark colours. The core's pages
+  (`oauth::Pages::default`) are plain English, for the command line.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,
   `Account::is_local`) holds imported mail and has no server: host and user
   name are empty and nothing is in the keyring. It is an account like any

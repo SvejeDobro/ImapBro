@@ -322,7 +322,16 @@ fn run_sign_in(
         return failed(t!("Signing in on a web page is not set up for this server.").to_owned());
     };
     let flow = match oauth::Flow::start(provider, client, Some(&account.username)) {
-        Ok(flow) => flow,
+        Ok(flow) => flow.pages(oauth::Pages {
+            done: crate::brand::page(
+                t!("You are signed in"),
+                t!("You can close this page and return to ImapBro."),
+            ),
+            failed: crate::brand::page(
+                t!("The sign-in was not completed"),
+                t!("Nothing was changed. Close this page and try again in ImapBro."),
+            ),
+        }),
         Err(error) => return failed(sign_in_problem(&error)),
     };
     let _ = sender.unbounded_send(SignInStep::Open(flow.url().to_owned()));
