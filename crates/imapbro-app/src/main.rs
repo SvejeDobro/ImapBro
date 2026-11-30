@@ -280,6 +280,33 @@ impl Messages {
         self.regroup();
     }
 
+    /// Asks the archive again for what the list shows, after something
+    /// other than this window changed it. As many rows as were loaded are
+    /// loaded again, and what was selected and marked stays so, wherever
+    /// those messages now are; a message that is gone is simply not there.
+    fn reload(&mut self) {
+        let hash_of = |rows: &[Hit], row: usize| rows.get(row).map(|hit| hit.hash);
+        let selected = self.selected.and_then(|row| hash_of(&self.rows, row));
+        let anchor = self.anchor.and_then(|row| hash_of(&self.rows, row));
+        let marked: Vec<ContentHash> = self
+            .marked
+            .iter()
+            .filter_map(|row| hash_of(&self.rows, *row))
+            .collect();
+        let loaded = (self.rows.len() as u32).max(PAGE);
+        {
+            let archive = self.archive.borrow();
+            self.total = archive.count(&self.query).unwrap_or(0);
+            self.rows = archive.search(&self.query, loaded, 0).unwrap_or_default();
+        }
+        let row_of = |hash: ContentHash| self.rows.iter().position(|hit| hit.hash == hash);
+        self.selected = selected.and_then(row_of);
+        self.anchor = anchor.and_then(row_of);
+        self.marked = marked.into_iter().filter_map(row_of).collect();
+        self.right_clicked = None;
+        self.regroup();
+    }
+
     fn regroup(&mut self) {
         self.months = months(self.rows.iter().map(|row| row.date));
     }
@@ -960,6 +987,10 @@ struct MainView {
     /// When a sync was last started in this window, by hand or by the clock.
     last_sync_attempt: Option<std::time::Instant>,
     _auto_sync: Task<()>,
+    /// What the archive's database said of itself when this window last
+    /// read it; another value means something else has written since.
+    archive_version: i64,
+    _follow: Task<()>,
     _job: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -1157,6 +1188,8 @@ impl MainView {
             last_sync: None,
             last_sync_attempt: None,
             _auto_sync: Self::watch_the_clock(cx),
+            archive_version: 0,
+            _follow: Self::watch_the_archive(cx),
             _job: None,
             _subscriptions: subscriptions,
         };
@@ -1209,6 +1242,54 @@ impl MainView {
         })
     }
 
+    /// Looks every few seconds whether something else has changed the
+    /// archive: another window on it, or the command line.
+    fn watch_the_archive(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let alive = this.update(cx, |this, cx| this.follow_the_archive(cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Shows what something else wrote to the archive since this window
+    /// last read it. The message being read stays open, and the selection
+    /// stays on its messages: the user did nothing to lose either. A job
+    /// of this window shows its own results when it ends.
+    fn follow_the_archive(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Ok(version) = self.archive.borrow().data_version() else {
+            return;
+        };
+        if version == self.archive_version {
+            return;
+        }
+        self.archive_version = version;
+        self.reload_folders(cx);
+        self.list.update(cx, |list, cx| {
+            list.delegate_mut().reload();
+            cx.notify();
+        });
+        // A message deleted elsewhere cannot stay on the screen.
+        let gone = self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.hash)
+            .is_some_and(|hash| !self.archive.borrow().has_message(&hash).unwrap_or(true));
+        if gone {
+            self.preview = None;
+        }
+        cx.notify();
+    }
+
     /// Starts a sync if the user asked for one this often and the last one
     /// is that long ago. Not while a screen is open over the window: the user
     /// is in the middle of something that changes the archive too.
@@ -1247,6 +1328,12 @@ impl MainView {
     /// Fetches new mail for every account, or for one, in the background.
     fn start_sync(&mut self, only: Option<i64>, automatic: bool, cx: &mut Context<Self>) {
         if self.working {
+            return;
+        }
+        // A sync nobody asked for does not interrupt to say that another
+        // window or the command line is writing: it waits for its next
+        // turn, by which time that one has likely synced for it.
+        if automatic && Archive::in_use(&self.dir) {
             return;
         }
         self.last_sync_attempt = Some(std::time::Instant::now());
@@ -2169,6 +2256,9 @@ impl MainView {
                 // Show what the job brought in.
                 self.reload_folders(cx);
                 self.refresh_list(cx);
+                if let Ok(version) = self.archive.borrow().data_version() {
+                    self.archive_version = version;
+                }
             }
         }
         cx.notify();

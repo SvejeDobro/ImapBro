@@ -366,6 +366,16 @@ backslash escapes inside a heredoc do not survive.
   `Messages::rows`; `Messages::flat` and `path` go between the two. Several
   rows can be marked (`Messages::marked`); the list component itself only
   knows one selected row, which is the one whose message is shown.
+- The app may be started twice on one archive, and the command line may
+  run beside it: every window reads, one process writes at a time, and a
+  job that finds the archive taken says so and changes nothing. A window
+  looks every two seconds whether the database was changed by something
+  else (`Archive::data_version`, `MainView::follow_the_archive`) and then
+  shows it: folders and counts again, the list asked again with the
+  selection kept on its messages (`Messages::reload`), the message being
+  read left open unless it was deleted. A sync by the clock that finds the
+  archive taken (`Archive::in_use`) says nothing and waits for its next
+  turn.
 - The app syncs by itself only while it is open (`MainView::sync_if_due`,
   per-archive `auto_sync_minutes` and `sync_on_start` in the settings), and
   never while a screen is open over the window. Syncing with the app closed

@@ -16,7 +16,7 @@ from pathlib import Path
 import corpus
 from cases import ONLY, WINDOW, fill, same_mail, scenario, window_scenario
 from cases_fake import account_on, filled, made_up
-from cases_window import close_screen, idle, open_tree, ready, sync, tree_row
+from cases_window import close_screen, idle, menu, open_tree, ready, sync, tree_row
 from kit import HOOKED, PASSWORD, Context, Failed, full_disk, mirror, sha256, sound
 from window import Window
 
@@ -594,6 +594,111 @@ def window_all_accounts_at_once(ctx: Context):
     again = Window(ctx, archive.path)
     state = again.wait(lambda state: state.said("tree-all"), "the folder column")
     ctx.equal((state.one("tree-all"), folders(state)), ("open", 6), "what was open is open after a restart")
+
+
+@slow_window_scenario
+def window_the_clock_waits_for_another_writer(ctx: Context):
+    """A sync by the clock that finds the archive taken by another process
+    says nothing and comes back later."""
+    import msvcrt
+    user, box, archive, account, app = ready(ctx, mails=corpus.simple(ctx.seed, 6), folders=("INBOX",))
+    settings = ctx.dir / "settings.json"
+    app.click("settings")
+    app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+    app.choose("setting:How often", 1)
+    app.wait(lambda state: '"auto_sync_minutes": 15' in settings.read_text(encoding="utf-8"),
+             "the interval to be remembered")
+    close_screen(app)
+    fill(box, corpus.simple(ctx.seed + 1, 3))
+    before = app.state().one("status")
+    # Another writer, as far as the lock can tell.
+    with open(archive.path / "archive.lock", "r+b") as lock:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        text = settings.read_text(encoding="utf-8")
+        settings.write_text(text.replace('"auto_sync_minutes": 15', '"auto_sync_minutes": 1'), encoding="utf-8")
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            state = app.state()
+            if state.one("status") != before or state.said("problem") or state.one("working") == "yes":
+                break
+            time.sleep(1)
+        ctx.check(state.one("status") == before and not state.said("problem"),
+                  "while another process writes, the clock's sync says nothing", state.one("status"))
+        ctx.equal(len(archive.hashes()), 6, "and fetches nothing")
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    app.wait(lambda state: len(archive.hashes()) == 9 and state.one("working") == "no",
+             "the sync once the archive is free", 100)
+    mirror(ctx, archive, account, box)
+
+
+@window_scenario
+def window_two_windows_on_one_archive(ctx: Context):
+    """The app started twice on one archive: both windows read, one writes
+    at a time and the other says so, and what one changes the other shows
+    without being asked."""
+    user, box, archive, account, first = ready(ctx)
+    second = Window(ctx, archive.path)
+    count = len(archive.hashes())
+    for app in (first, second):
+        state = app.wait(lambda state: state.one("messages") == str(count), "the archive in both windows")
+    reading = first.state().rows("row")[0]
+    first.click(f"row:{reading[0]}")
+    opened = first.wait(lambda state: state.said("open"), "a message open in the first window").one("open")
+
+    # The second window deletes a message, which rewrites a pack file the
+    # first has been reading from.
+    victim = second.state().rows("row")[3]
+    menu(second, victim[0], 2)
+    second.wait(lambda state: state.said("question"), "the question before deleting")
+    second.click("question-yes")
+    second.wait(lambda state: state.one("messages") == str(count - 1) and state.one("working") == "no",
+                "the list without the message", 30)
+    ctx.check(not second.state().said("problem"), "deleting beside another window works",
+              second.state().said("problem"))
+    ctx.equal(len(archive.hashes()), count - 1, "the archive has one message fewer")
+    state = first.wait(lambda state: state.one("messages") == str(count - 1),
+                       "the first window to show that the message is gone", 20)
+    ctx.check(all(row[2] != victim[2] for row in state.rows("row")), "the first window no longer lists it")
+    ctx.equal(state.one("open") if state.said("open") else "", opened,
+              "the message being read there stays open through the change")
+
+    # The message the first window is reading is deleted in the second.
+    row = next(row for row in second.state().rows("row") if row[2] == reading[2])
+    menu(second, row[0], 2)
+    second.wait(lambda state: state.said("question"), "the question before deleting")
+    second.click("question-yes")
+    second.wait(lambda state: state.one("messages") == str(count - 2) and state.one("working") == "no",
+                "the list without that message", 30)
+    state = first.wait(lambda state: state.one("messages") == str(count - 2) and not state.said("open"),
+                       "the first window to put the deleted message away", 20)
+    count -= 2
+    first.click(f"row:{first.state().rows('row')[1][0]}")
+    state = first.wait(lambda state: state.said("open"), "another message opened in the first window")
+    ctx.check(not state.said("problem"), "and still reads mail after the pack was rewritten", state.said("problem"))
+
+    # New mail: one window syncs, both show it.
+    fill(box, corpus.simple(ctx.seed + 5, 6))
+    sync(first, ctx, "from the first window")
+    first.wait(lambda state: state.one("messages") == str(count + 6), "the new mail in the window that synced")
+    second.wait(lambda state: state.one("messages") == str(count + 6), "the new mail in the other window", 20)
+
+    # Both at once: whichever comes second is told, and nothing is harmed.
+    fill(box, corpus.simple(ctx.seed + 6, 30))
+    second.click("sync")
+    first.click("sync")
+    states = [idle(app, "both syncs to end", 120) for app in (first, second)]
+    told = [state.one("status") for state in states if "in use" in state.one("status")]
+    ctx.check(len(told) <= 1, "at most one of them found the archive in use", [s.one("status") for s in states])
+    ctx.check(all(not state.said("problem") or "in use" in state.one("status") for state in states),
+              "and neither reports anything else", [state.said("problem") for state in states])
+    for app, state in zip((first, second), states):
+        if "sync" in state.said("over"):
+            app.click("sync-hide")
+    sync(first, ctx, "after both")
+    mirror(ctx, archive, account, box, "after two windows worked on it")
+    second.wait(lambda state: state.one("messages") == str(count + 36), "all of it in the other window", 20)
+    sound(ctx, archive)
 
 
 @window_scenario

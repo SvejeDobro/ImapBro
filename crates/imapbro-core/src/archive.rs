@@ -708,6 +708,14 @@ impl Archive {
         Ok(archive)
     }
 
+    /// Whether something has the archive in `dir` open for writing right
+    /// now. Only a moment's truth: by the time it is acted on it may have
+    /// changed, so it is for choosing not to try, never for assuming that
+    /// a try will work.
+    pub fn in_use(dir: impl AsRef<Path>) -> bool {
+        matches!(acquire_lock(dir.as_ref()), Err(ArchiveError::Locked))
+    }
+
     /// Opens an existing archive for reading only.
     ///
     /// This takes no lock, so it works while another process or thread has the
@@ -1571,6 +1579,16 @@ impl Archive {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A number that changes whenever another connection has changed the
+    /// database: another process, or a writer in this one. Something that
+    /// shows the archive compares it with the last it saw to know that
+    /// there is news.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     pub fn stats(&self) -> Result<Stats> {
