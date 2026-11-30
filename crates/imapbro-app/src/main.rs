@@ -855,6 +855,10 @@ struct SyncRow {
     /// Progress within that folder.
     fetched: u64,
     to_fetch: u64,
+    /// Messages that folder holds on the server.
+    in_folder: u64,
+    /// Messages on the server in the folders this sync has been through.
+    checked: u64,
     /// Messages archived for the account in this sync.
     new: u64,
 }
@@ -1026,6 +1030,13 @@ impl MainView {
             driver::say(
                 "sync-row",
                 format!("{}|{:?}|{}", row.label, row.state, row.new),
+            );
+            driver::say(
+                "sync-count",
+                format!(
+                    "{}|{}|{}|{}",
+                    row.label, row.checked, row.in_folder, row.to_fetch
+                ),
             );
         }
         let over = [
@@ -1258,14 +1269,17 @@ impl MainView {
                 folder: SharedString::default(),
                 fetched: 0,
                 to_fetch: 0,
+                in_folder: 0,
+                checked: 0,
                 new: 0,
             })
             .collect();
         // A sync never takes the window: mail can be read and searched
         // while it runs. The band at the bottom says that it does, and a
         // click on it shows how far each account is.
-        let _ = automatic;
-        self.sync_shown = false;
+        // A sync the user starts shows its screen, which can be put away;
+        // one that starts by itself shows only the band.
+        self.sync_shown = !automatic;
         self.sync_summary = None;
         self.sync_only = only;
         self.sync_pausing = false;
@@ -1326,15 +1340,24 @@ impl MainView {
                 folder,
                 fetched,
                 to_fetch,
+                in_folder,
                 ..
             } => {
                 row.folder = folder.into();
                 row.fetched = fetched;
                 row.to_fetch = to_fetch;
+                row.in_folder = in_folder;
             }
-            SyncStep::FolderDone { folder, new, .. } => {
+            SyncStep::FolderDone {
+                folder,
+                new,
+                in_folder,
+                ..
+            } => {
                 row.folder = folder.into();
                 row.new += new;
+                row.checked += in_folder;
+                row.in_folder = 0;
                 row.fetched = 0;
                 row.to_fetch = 0;
             }
@@ -1369,9 +1392,10 @@ impl MainView {
                 SyncState::Waiting => (t!("waiting").to_owned(), muted, 0.),
                 SyncState::Running if row.to_fetch > 0 => (
                     t!(
-                        "{folder} — {fetched} of {total}",
+                        "{folder} — new: {fetched} of {total} · in the folder: {count}",
                         fetched = row.fetched,
                         total = row.to_fetch,
+                        count = row.in_folder,
                         folder = row.folder
                     ),
                     cx.theme().foreground,
@@ -1423,13 +1447,11 @@ impl MainView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(row.label.clone()),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(t!("new messages: {count}", count = row.new)),
-                            ),
+                            .child(div().flex_none().text_xs().text_color(muted).child(t!(
+                                "messages checked: {count} · new: {new}",
+                                count = row.checked,
+                                new = row.new
+                            ))),
                     )
                     .child(
                         Progress::new(SharedString::from(format!("sync-{}", row.account)))
@@ -1495,6 +1517,18 @@ impl MainView {
                         })
                         .disabled(stopping)
                         .on_click(cx.listener(|this, _, _, cx| this.pause_sync(cx))),
+                ))
+                // The sync goes on behind the band at the bottom.
+                .action(driver::named(
+                    "sync-minimize",
+                    Button::new("sync-minimize")
+                        .primary()
+                        .icon(assets::IconName::Minimize2)
+                        .label(t!("Minimize"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_shown = false;
+                            cx.notify();
+                        })),
                 ))
         } else if self.sync_paused {
             frame

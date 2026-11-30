@@ -70,6 +70,8 @@ pub struct FolderReport {
     pub cancelled: bool,
     /// The folder is no longer on the server; `gone` counts what was in it.
     pub left_server: bool,
+    /// Messages the folder holds on the server.
+    pub on_server: u64,
 }
 
 /// How far the download of a folder has got.
@@ -77,6 +79,9 @@ pub struct FolderReport {
 pub struct Progress {
     pub fetched: u64,
     pub to_fetch: u64,
+    /// Messages the folder holds on the server, those already archived
+    /// with the rest.
+    pub in_folder: u64,
 }
 
 /// The result of syncing one folder of an account.
@@ -371,6 +376,8 @@ pub async fn sync_folder(
     } else {
         connection.list_messages().await?
     };
+    let in_folder = remote.len() as u64;
+    report.on_server = in_folder;
     let mut archived = archive.live_locations(folder.id, uidvalidity)?;
 
     // Compare: what is new, what changed, what is gone.
@@ -416,6 +423,7 @@ pub async fn sync_folder(
         progress(Progress {
             fetched: 0,
             to_fetch,
+            in_folder,
         });
     }
     let mut start = 0;
@@ -463,6 +471,7 @@ pub async fn sync_folder(
         progress(Progress {
             fetched: start as u64,
             to_fetch,
+            in_folder,
         });
     }
     Ok(report)

@@ -296,11 +296,14 @@ backslash escapes inside a heredoc do not survive.
   On a dark theme a card is a step lighter than the window
   (`dialog::surface`) and its lines lighter with it (`dialog::edge`): use
   those two inside a screen, not the theme's `background` and `border`.
-- A sync never opens a screen over the window, whoever started it: mail is
-  read and searched while it runs. The bar at the bottom of the window says
-  how far it is; a click on it shows the progress of each account as a
-  screen, whose cross only puts the screen away. When the sync has ended,
-  the line that says how leads to the same screen.
+- A sync the user starts shows the progress of each account as a screen:
+  the folder it is on with how many of its new messages are fetched and how
+  many messages the folder holds on the server, and for the account the
+  messages gone through and the new ones. "Minimize" or the cross puts the
+  screen away and the sync goes on, with mail read and searched meanwhile;
+  the bar at the bottom of the window says how far it is and a click on it
+  brings the screen back. A sync that starts by itself shows only that bar.
+  When a sync has ended, the line that says how leads to the same screen.
 - A sync can be paused, from the band or from its screen, and resumed
   (`pause_sync`, `resume_sync`). Pausing is stopping after the batch under
   way and remembering it: what was fetched is kept, resuming is a sync of

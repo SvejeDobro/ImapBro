@@ -57,9 +57,13 @@ pub enum SyncStep {
         folder: String,
         fetched: u64,
         to_fetch: u64,
+        /// Messages the folder holds on the server.
+        in_folder: u64,
     },
     FolderDone {
         account: i64,
+        /// Messages the folder holds on the server.
+        in_folder: u64,
         folder: String,
         new: u64,
     },
@@ -176,6 +180,7 @@ fn run_sync(
                     folder: name.clone(),
                     fetched: progress.fetched,
                     to_fetch: progress.to_fetch,
+                    in_folder: progress.in_folder,
                 }));
                 send(JobUpdate::Status(t!(
                     "{account} / {folder}: {fetched} of {total}",
@@ -190,6 +195,7 @@ fn run_sync(
                 send(JobUpdate::Sync(SyncStep::FolderDone {
                     account: account_id,
                     folder: name.clone(),
+                    in_folder: report.on_server,
                     new: report.fetched,
                 }));
                 send(JobUpdate::Status(format!("{account_name} / {name}")));

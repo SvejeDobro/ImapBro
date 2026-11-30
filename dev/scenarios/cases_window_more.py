@@ -624,6 +624,8 @@ def window_a_sync_is_paused(ctx: Context):
     server, second, archive, account, other = two_slow_mailboxes(ctx, 150)
     app = Window(ctx, archive.path)
     app.click("sync")
+    app.wait(lambda state: state.has("sync-minimize"), "the sync's screen")
+    app.click("sync-minimize")
     app.wait(lambda state: state.has("job-pause") and " of 150" in state.one("status"), "the first folder under way",
              60)
     app.click("job-pause")
@@ -659,9 +661,8 @@ def window_a_sync_is_paused(ctx: Context):
     for mail in corpus.simple(ctx.seed + 2, 120):
         server.put("INBOX", mail.raw)
     app.click("sync")
-    app.wait(lambda state: state.has("job-bar") and " of 120" in state.one("status"), "a second sync under way", 60)
-    app.click("job-bar")
-    app.wait(lambda state: state.has("sync-pause"), "the screen of the running sync")
+    app.wait(lambda state: state.has("sync-pause") and " of 120" in state.one("status"), "a second sync under way",
+             60)
     app.click("sync-pause")
     state = idle(app, "the sync to pause from the screen", 60)
     ctx.check(state.has("sync-resume") and paused_rows(state), "paused from the screen", state.said("sync-row"))
@@ -669,6 +670,9 @@ def window_a_sync_is_paused(ctx: Context):
     app.click("sync")
     app.wait(lambda state: state.one("working") == "yes", "a sync started by hand")
     state = idle(app, "that sync to end", 120)
+    counts = [count.split("|")[1] for count in state.said("sync-count")]
+    ctx.equal(counts, ["270", "4"], "when it has ended each account says how many messages it went through")
+    app.click("sync-hide")
     ctx.check(not state.has("job-resume") and not paused_rows(state), "a sync started by hand is the paused one "
               "going on: nothing stays paused", state.said("sync-row"))
     mirror(ctx, archive, account, server, "after all of it")
@@ -688,6 +692,8 @@ def window_a_paused_sync_waits(ctx: Context):
              "the interval to be remembered")
     close_screen(app)
     app.click("sync")
+    app.wait(lambda state: state.has("sync-minimize"), "the sync's screen")
+    app.click("sync-minimize")
     app.wait(lambda state: state.has("job-pause") and " of 150" in state.one("status"), "the first folder under way",
              60)
     app.click("job-pause")
@@ -720,8 +726,15 @@ def window_work_is_shown(ctx: Context):
     app = Window(ctx, archive.path)
     ctx.check(not app.state().has("job-bar"), "nothing runs, no band")
     app.click("sync")
-    state = app.wait(lambda state: state.one("working") == "yes" and state.has("job-bar"), "the band")
-    ctx.check("sync" not in state.said("over"), "a sync takes no screen: the window stays free")
+    state = app.wait(lambda state: state.one("working") == "yes" and state.has("sync-minimize"), "the sync's screen")
+    ctx.check("sync" in state.said("over"), "a sync started by hand shows its progress")
+    state = app.wait(lambda state: any(count.endswith("|60|60") for count in state.said("sync-count")),
+                     "the numbers of the folder", 30)
+    ctx.check(True, "the screen says how many messages the folder holds and how many of them are new",
+              state.said("sync-count"))
+    app.click("sync-minimize")
+    state = app.wait(lambda state: "sync" not in state.said("over"), "the screen put away")
+    ctx.check(state.one("working") == "yes" and state.has("job-bar"), "minimized, the sync goes on behind the band")
     # Mail is read while it runs.
     app.wait(lambda state: state.rows("tree"), "the folder column")
     app.fill("search", "from:nitko")
