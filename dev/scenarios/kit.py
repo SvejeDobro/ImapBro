@@ -484,7 +484,9 @@ class Context:
             if variable.startswith("IMAPBRO_"):
                 del self.env[variable]
         self.env.update(IMAPBRO_PASSWORD=SERVER.password, IMAPBRO_NO_OPEN="1", IMAPBRO_LANG="en",
-                        IMAPBRO_SETTINGS=str(out / "settings.json"), NO_COLOR="1")
+                        IMAPBRO_SETTINGS=str(out / "settings.json"), NO_COLOR="1",
+                        # Never the registration with Google this machine may have.
+                        IMAPBRO_GOOGLE_OAUTH=str(out / "no-registration.json"))
 
     def log(self, line: str) -> None:
         self._log.write(f"{time.monotonic() - self._began:8.2f}  {line}\n")
@@ -542,6 +544,17 @@ class Context:
                 # As one string: cmdkey wants the quotes round the name, not
                 # round the whole argument, when the name has a space in it.
                 subprocess.run(f'cmdkey /delete:"{target}"', capture_output=True)
+        # With many scenarios ending at once the store now and then keeps
+        # an entry it was asked to delete; ask again for what is still there.
+        for _ in range(3):
+            listed = subprocess.run("cmdkey /list", capture_output=True, text=True, errors="replace").stdout
+            left = [entry for entry in self.credentials if f"={entry}" in listed]
+            if not left:
+                break
+            time.sleep(0.5)
+            for entry in left:
+                for target in (f"{entry}.{SERVICE}", f"{entry} (OAuth2).{SERVICE}"):
+                    subprocess.run(f'cmdkey /delete:"{target}"', capture_output=True)
         self._log.close()
 
 

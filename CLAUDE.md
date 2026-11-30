@@ -295,6 +295,22 @@ backslash escapes inside a heredoc do not survive.
   puts the screen away, and the sync goes on with the bar at the bottom of
   the window saying how far it is. A sync that starts by itself shows only
   that bar.
+- While a job runs, that bar is a band in the theme's green with a spinner
+  and a moving line, so that work under way is not missed; for a sync a
+  click on it brings the progress screen back. When nothing runs it is a
+  quiet line with how the last job ended.
+- The app keeps a log (`log.rs`): `logs/imapbro.log` beside the settings,
+  with when it started and closed, how every job ended, every problem a
+  job reported as the window showed it, and what a panic said, with a
+  backtrace. After a panic the next start says so and where to read about
+  it; "Error log" in the app's menu shows the file. No message, password or
+  token is ever written there, and nothing sends it anywhere. A new job
+  writes its end and its problems through `jobs::logged` or `log::problem`.
+- Microsoft 365 and Outlook.com take only Microsoft's own sign-in over
+  IMAP, which is for a later version: an account on one of their servers
+  (`oauth::is_microsoft`) is not tried; the form and `account add` say so.
+- The head of the folder column has one button that opens every account's
+  folders, or closes them all when all are open (`toggle_all_accounts`).
 - Colours come from gpui-kit's theme; ours are one accent
   (`theme::ACCENT`, lighter on dark) and light or dark by the user's choice
   or the system's. Change the look only through `theme::set`: it reloads the

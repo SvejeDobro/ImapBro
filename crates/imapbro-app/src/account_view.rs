@@ -749,6 +749,11 @@ impl AccountsView {
                 return;
             }
         };
+        if oauth::is_microsoft(&account.host) {
+            self.problem = Some(t!("Microsoft 365 and Outlook.com mailboxes cannot be added yet. Microsoft accepts only its own sign-in there, which is planned for a later version of ImapBro.").into());
+            cx.notify();
+            return;
+        }
         let typed = self.password.read(cx).value().to_string();
         let editing = self.editing;
         let typed = if self.signs_in(cx) {
@@ -1457,6 +1462,10 @@ impl AccountsView {
             .children((!(editing && signs_in)).then(|| {
                 dialog::field(t!("IMAP server"), Input::new(&self.host).disabled(busy))
             }))
+            .children(
+                oauth::is_microsoft(&self.host.read(cx).value())
+                    .then(|| dialog::hint(t!("Microsoft 365 and Outlook.com mailboxes cannot be added yet. Microsoft accepts only its own sign-in there, which is planned for a later version of ImapBro."), cx)),
+            )
             .children((!(editing && signs_in)).then(|| {
                 dialog::field(
                     t!("Connection security"),

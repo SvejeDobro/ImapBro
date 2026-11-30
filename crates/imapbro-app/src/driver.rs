@@ -265,6 +265,8 @@ mod imp {
         };
         match body["cmd"].as_str().ok_or("no cmd")? {
             "ping" => Ok(json!("pong")),
+            // For the scenario about what a crash leaves behind.
+            "panic" => panic!("the test driver asked for a panic"),
             "state" => {
                 let frame = FRAME.with(Cell::get);
                 let spots: BTreeMap<String, Json> = SPOTS.with(|spots| {

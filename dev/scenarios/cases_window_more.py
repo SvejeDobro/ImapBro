@@ -17,7 +17,7 @@ import corpus
 from cases import ONLY, WINDOW, fill, same_mail, scenario, window_scenario
 from cases_fake import account_on, filled, made_up
 from cases_window import close_screen, idle, open_tree, ready, sync, tree_row
-from kit import Context, mirror, sha256, sound
+from kit import HOOKED, PASSWORD, Context, Failed, mirror, sha256, sound
 from window import Window
 
 
@@ -496,3 +496,198 @@ def window_a_folder_that_may_not_be_opened(ctx: Context):
     state = sync(app, ctx, "once the folder may be opened")
     mirror(ctx, archive, account, server)
     sound(ctx, archive)
+
+
+@window_scenario
+def window_the_error_log(ctx: Context):
+    """What goes wrong is written to the app's log, a crash too, and the
+    next start says so; no password is ever in it."""
+    proxy = ctx.proxy()
+    user, box, archive, account, app = ready(ctx, port=proxy.port)
+    log = ctx.dir / "logs" / "imapbro.log"
+
+    def written() -> str:
+        return log.read_text(encoding="utf-8") if log.exists() else ""
+
+    ctx.check("started, version" in written(), "the log begins when the app starts", written()[-200:])
+    app.choose("app-menu", 2)
+    state = app.wait(lambda state: "error log" in state.one("status").lower(), "where the log is")
+    ctx.check(str(log) in state.one("status"), "the menu says where the log is", state.one("status"))
+
+    fill(box, corpus.simple(ctx.seed + 1, 40))
+    proxy.set(cut_down=300)
+    state = sync(app, ctx, problems=True)
+    shown = state.said("problem")
+    ctx.check(bool(shown), "the broken sync shows a problem")
+    text = written()
+    ctx.check("ERROR  sync:" in text and all(problem.splitlines()[0] in text for problem in shown),
+              "every problem the window showed is in the log", text[-600:])
+    proxy.set()
+    sync(app, ctx)
+    ctx.check(written().count("info   sync:") >= 2, "and how each sync ended", written()[-400:])
+
+    app.may_panic = True
+    try:
+        app.call("panic")
+    except Failed:
+        pass
+    try:
+        app.process.wait(20)
+    except Exception:
+        ctx.check(False, "a panic ends the app")
+    text = written()
+    ctx.check("PANIC  app:" in text and "the test driver asked for a panic" in text,
+              "what the panic said is in the log", text[-500:])
+    ctx.check("driver.rs" in text, "with where it came from", text[-900:])
+    ctx.check(PASSWORD not in text, "the password is nowhere in the log")
+    sound(ctx, archive)
+
+    again = Window(ctx, archive.path)
+    state = again.wait(lambda state: "unexpectedly" in state.one("status"), "a word about the crash")
+    ctx.check(any(str(log) in problem for problem in state.said("problem")), "and where to read about it",
+              state.said("problem"))
+    ctx.equal(int(state.one("messages")), len(archive.hashes()), "the archive is there as it was")
+    again.close()
+    third = Window(ctx, archive.path)
+    time.sleep(1)
+    ctx.check("unexpectedly" not in third.state().one("status"), "the crash is told of once")
+
+
+@window_scenario
+def window_all_accounts_at_once(ctx: Context):
+    """One click shows the folders of every account, another puts them
+    away, and the window remembers."""
+    archive = ctx.archive()
+    for label, name in [("a", "Ured"), ("b", "Kuća"), ("c", "Treći")]:
+        user = ctx.user(label)
+        box = ctx.mailbox(user)
+        box.create("Sent")
+        fill(box, corpus.simple(ctx.seed, 4), ["INBOX", "Sent"])
+        archive.take_all(archive.add_account(user, name))
+    archive.sync()
+    app = Window(ctx, archive.path)
+
+    def folders(state) -> int:
+        return sum(1 for row in state.rows("tree") if row[2] in ("INBOX", "Sent"))
+
+    state = app.wait(lambda state: state.said("tree-all"), "the folder column")
+    if state.one("tree-all") == "open":
+        app.click("tree-all")
+    state = app.wait(lambda state: state.one("tree-all") == "closed" and folders(state) == 0, "every account closed")
+    app.click("tree-all")
+    state = app.wait(lambda state: state.one("tree-all") == "open", "every account open")
+    ctx.equal(folders(state), 6, "one click shows the folders of all three accounts")
+    app.click("tree-all")
+    state = app.wait(lambda state: state.one("tree-all") == "closed", "every account closed again")
+    ctx.equal(folders(state), 0, "another click puts them all away")
+
+    # One opened by hand: not all are open, so the click opens the rest.
+    toggle = next(name for name in state.spots if name.startswith("tree-toggle:"))
+    app.click(toggle)
+    state = app.wait(lambda state: folders(state) == 2, "one account open")
+    ctx.equal(state.one("tree-all"), "closed", "with one account open the button still offers to open all")
+    app.click("tree-all")
+    state = app.wait(lambda state: folders(state) == 6, "all of them")
+    app.click(tree_row(state, "Sent"))
+    app.wait(lambda state: state.one("messages") == "2", "a folder still opens on a click")
+    app.close()
+    again = Window(ctx, archive.path)
+    state = again.wait(lambda state: state.said("tree-all"), "the folder column")
+    ctx.equal((state.one("tree-all"), folders(state)), ("open", 6), "what was open is open after a restart")
+
+
+@window_scenario
+def window_work_is_shown(ctx: Context):
+    """While a sync runs the bar at the bottom says so and brings the
+    progress back when clicked; afterwards it is gone."""
+    server = made_up(ctx, "slow")
+    server.add("INBOX")
+    for mail in corpus.simple(ctx.seed, 60):
+        server.put("INBOX", mail.raw)
+    archive = ctx.archive()
+    account = account_on(ctx, archive, server)
+    app = Window(ctx, archive.path)
+    ctx.check(not app.state().has("job-bar"), "nothing runs, no band")
+    app.click("sync")
+    app.wait(lambda state: "sync" in state.said("over"), "the progress screen")
+    app.click("dialog-close")
+    state = app.wait(lambda state: "sync" not in state.said("over"), "the screen put away")
+    ctx.check(state.one("working") == "yes" and state.has("job-bar"), "the sync goes on, and the band says so",
+              state.one("status"))
+    app.click("job-bar")
+    state = app.wait(lambda state: "sync" in state.said("over"), "the progress screen again")
+    ctx.equal(state.one("working"), "yes", "a click on the band brings the progress back while the sync runs")
+    state = idle(app, "the sync to end", 180)
+    ctx.check(not state.has("job-bar"), "the band goes when the work is done")
+    mirror(ctx, archive, account, server)
+
+
+@window_scenario
+def window_microsoft_is_for_later(ctx: Context):
+    """A mailbox at Microsoft is not tried: the form says it is for a later
+    version, and so does the command line."""
+    archive = ctx.archive()
+    app = Window(ctx, archive.path)
+    app.click("accounts")
+    app.wait(lambda state: state.has("field:E-mail address"), "the form")
+    for address, host in [("netko@outlook.com", None), ("ana@tvrtka.example", "outlook.office365.com")]:
+        app.fill("field:E-mail address", address)
+        if host:
+            app.fill("field:IMAP server", host)
+        state = app.wait(lambda state: any("Microsoft 365" in hint for hint in state.said("hint")),
+                         f"a word about Microsoft for {address}")
+        app.fill("field:Password", "bilo-sto", secret=True)
+        app.click("account-check")
+        state = app.wait(lambda state: state.said("accounts-problem"), "the refusal")
+        ctx.check("later version" in state.one("accounts-problem"), f"{address}: the form says it is for later",
+                  state.one("accounts-problem"))
+        ctx.check(not state.has("account-add"), f"{address}: and goes no further")
+    with archive.db() as db:
+        ctx.equal(db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0], 0, "nothing is added")
+    app.fill("field:E-mail address", "ana@tvrtka.example")
+    app.fill("field:IMAP server", "mail.tvrtka.example")
+    time.sleep(0.4)
+    ctx.check(not any("Microsoft 365" in hint for hint in app.state().said("hint")),
+              "another server is not taken for Microsoft's")
+    ran = archive.run("account", "add", archive.path, "--name", "Posao", "--host", "outlook.office365.com",
+                      "--username", "ana@tvrtka.example", ok=False)
+    ctx.check("cannot be added yet" in ran.text, "the command line says the same", ran.text[-300:])
+
+
+@window_scenario
+def window_gmail_with_an_app_password(ctx: Context):
+    """Without a registration with Google the form asks a Gmail mailbox for
+    an app password, says how to get one, and the account works."""
+    server, mails = gmail(ctx)
+    ctx.env["IMAPBRO_TEST_GMAIL"] = f"127.0.0.1:{server.port}"
+    address = f"sc-app-password-{ctx._stamp}-{ctx.seed}@gmail.com"
+    ctx.credentials.add(f"{address}@imap.gmail.com:993")
+    archive = ctx.archive()
+    archive.program = HOOKED
+    app = Window(ctx, archive.path)
+    app.click("accounts")
+    app.wait(lambda state: state.has("field:E-mail address"), "the form")
+    app.fill("field:E-mail address", address)
+    state = app.wait(lambda state: any("app password" in hint for hint in state.said("hint")),
+                     "a word about app passwords")
+    ctx.check(not state.said("sign-in-method") and state.has("field:Password"),
+              "with no registration there is no sign-in on Google's page, only the password field")
+    app.fill("field:Account name", "Gmail")
+    app.fill("field:Password", "abcd efgh ijkl mnop", secret=True)
+    app.click("account-check")
+    state = app.wait(lambda state: (state.has("account-add") and state.said("account-folder"))
+                     or state.said("accounts-problem"), "the folders to choose", 30)
+    if not ctx.check(state.has("account-add"), "the login with an app password works", state.said("accounts-problem")):
+        return
+    ticks = {row[1]: row[2] for row in state.rows("account-folder")}
+    ctx.equal((ticks.get("All Mail"), ticks.get("Starred"), ticks.get("Spam")), ("ticked", "", ""),
+              "the folders are offered as for any Gmail account")
+    app.click("account-add")
+    app.wait(lambda state: "accounts" not in state.said("over") and "Account added" in state.one("status"),
+             "the account to be added", 30)
+    with archive.db() as db:
+        ctx.equal([tuple(row) for row in db.execute("SELECT host, port, username, auth FROM accounts")],
+                  [("imap.gmail.com", 993, address, "password")], "the account is Gmail's, with a password")
+    sync(app, ctx)
+    mirror(ctx, archive, 1, server)
+    ctx.check(bool(server.sent("LOGIN")) and not server.logins, "it logs in with the password")

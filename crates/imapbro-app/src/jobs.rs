@@ -20,6 +20,15 @@ use imapbro_core::transfer::{
 use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, oauth, restore};
 
 use crate::i18n::t;
+use crate::log;
+
+/// Writes how a job ended to the app's log.
+fn logged<T>(job: &str, done: &Result<T, String>) {
+    match done {
+        Ok(_) => log::note(job, "done"),
+        Err(problem) => log::problem(job, problem),
+    }
+}
 
 /// What a running job tells the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +86,7 @@ pub fn spawn_sync(dir: PathBuf, only: Option<i64>) -> SyncJob {
     let stop = cancel.clone();
     std::thread::spawn(move || {
         let summary = run_sync(dir, only, stop, &sender);
+        log::note("sync", &summary);
         let _ = sender.unbounded_send(JobUpdate::Finished(summary));
     });
     SyncJob { updates, cancel }
@@ -89,6 +99,9 @@ fn run_sync(
     sender: &UnboundedSender<JobUpdate>,
 ) -> String {
     let send = |update| {
+        if let JobUpdate::Problem(problem) = &update {
+            log::problem("sync", problem);
+        }
         let _ = sender.unbounded_send(update);
     };
     let mut archive = match Archive::open(&dir) {
@@ -287,6 +300,9 @@ pub fn spawn_sign_in(
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let done = run_sign_in(&dir, &account, editing, &cancel, &sender);
+        if let SignInStep::Failed(problem) = &done {
+            log::problem("sign-in", problem);
+        }
         let _ = sender.unbounded_send(done);
     });
     receiver
@@ -800,6 +816,7 @@ pub fn spawn_move_archive(dir: PathBuf, destination: PathBuf) -> UnboundedReceiv
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let done = run_move_archive(&dir, &destination, &sender);
+        logged("move the archive", &done);
         if done.is_err() {
             // Whatever was written there is ours and is no use to anyone.
             let _ = Archive::remove_files(&destination);
@@ -860,6 +877,10 @@ pub fn spawn_verify(dir: PathBuf) -> UnboundedReceiver<VerifyStep> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let done = run_verify(&dir, &sender);
+        match &done {
+            Ok(found) => log::note("check the archive", found),
+            Err(problem) => log::problem("check the archive", problem),
+        }
         let _ = sender.unbounded_send(VerifyStep::Done(done));
     });
     receiver
@@ -899,7 +920,9 @@ fn run_verify(dir: &PathBuf, sender: &UnboundedSender<VerifyStep>) -> Result<Str
 pub fn spawn_delete(dir: PathBuf, hashes: Vec<ContentHash>) -> UnboundedReceiver<JobUpdate> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
-        let _ = sender.unbounded_send(JobUpdate::Finished(run_delete(dir, hashes)));
+        let summary = run_delete(dir, hashes);
+        log::note("delete", &summary);
+        let _ = sender.unbounded_send(JobUpdate::Finished(summary));
     });
     receiver
 }
@@ -974,6 +997,7 @@ pub fn spawn_restore(
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let summary = run_restore(dir, request, execute, &sender);
+        log::note(if execute { "restore" } else { "restore plan" }, &summary);
         let _ = sender.unbounded_send(JobUpdate::Finished(summary));
     });
     receiver
@@ -986,6 +1010,9 @@ fn run_restore(
     sender: &UnboundedSender<JobUpdate>,
 ) -> String {
     let send = |update| {
+        if let JobUpdate::Problem(problem) = &update {
+            log::problem("restore", problem);
+        }
         let _ = sender.unbounded_send(update);
     };
     // Planning only reads; the archive is locked just for the real thing.
@@ -1253,6 +1280,7 @@ pub fn spawn_import(
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let done = run_import(&dir, &path, &account, folder, &sender);
+        logged("import", &done);
         let _ = sender.unbounded_send(TransferStep::Done(done));
     });
     receiver
@@ -1319,6 +1347,7 @@ pub fn spawn_export(
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         let done = run_export(&dir, &scope, &destination, mbox, &sender);
+        logged("export", &done);
         let _ = sender.unbounded_send(TransferStep::Done(done));
     });
     receiver
@@ -1411,6 +1440,7 @@ pub fn spawn_export_mailbox(
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         if let Some(done) = run_export_mailbox(&dir, scope, &mailbox, execute, &cancel, &sender) {
+            logged("export to a mailbox", &done);
             let _ = sender.unbounded_send(MailboxStep::Done(done));
         }
     });

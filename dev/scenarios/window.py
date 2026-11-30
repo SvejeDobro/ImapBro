@@ -65,6 +65,8 @@ class Window:
         self.process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
                                         stderr=open(self.errors, "wb"))
         ctx.windows.append(self)
+        # A scenario about a crash says so; anywhere else a panic fails it.
+        self.may_panic = False
         deadline = time.monotonic() + 60
         while not self.info.exists() or not self.info.read_text().strip():
             if self.process.poll() is not None or time.monotonic() > deadline:
@@ -185,5 +187,5 @@ class Window:
             except subprocess.TimeoutExpired:
                 self.process.kill()
         errors = self.stderr()
-        if "panicked" in errors:
+        if "panicked" in errors and not self.may_panic:
             self.ctx.check(False, "the app does not panic", errors.strip()[-500:])

@@ -13,6 +13,7 @@ mod folders;
 mod i18n;
 mod images;
 mod jobs;
+mod log;
 mod log_view;
 mod page;
 mod restore_view;
@@ -39,6 +40,7 @@ use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListSta
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
@@ -1131,6 +1133,16 @@ impl MainView {
             _subscriptions: subscriptions,
         };
         view.last_sync = view.read_last_sync();
+        if log::crashed_last_time() {
+            view.job_status = Some(t!("ImapBro closed unexpectedly the last time it ran.").into());
+            view.job_problems.push(
+                t!(
+                    "What happened is written in {path}",
+                    path = log::file().display()
+                )
+                .into(),
+            );
+        }
         if start.search.is_some() {
             view.refresh_list(cx);
         }
@@ -2791,17 +2803,105 @@ impl MainView {
         let mut bar = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .px_3()
-            .py_1()
             .border_t_1()
             .border_color(cx.theme().border)
-            .text_sm()
-            .child(div().text_color(cx.theme().muted_foreground).child(status));
+            .text_sm();
+        if self.working {
+            // Work under way is not to be missed: a band in the theme's
+            // green, with something that moves.
+            let ink = cx.theme().success_foreground;
+            let hidden = !self.sync_rows.is_empty() && !self.sync_shown;
+            let mut band = div()
+                .id("job-bar")
+                .relative()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .bg(cx.theme().success)
+                .text_color(ink)
+                .font_weight(FontWeight::MEDIUM)
+                .spot("job-bar")
+                .child(Spinner::new().small().color(ink))
+                .child(div().min_w_0().truncate().child(status))
+                .child(
+                    div().absolute().left_0().right_0().bottom_0().child(
+                        Progress::new("job-progress")
+                            .loading(true)
+                            .color(ink)
+                            .h(px(2.)),
+                    ),
+                );
+            if hidden {
+                band = band
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_xs()
+                            .child(t!("Show progress")),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_shown = true;
+                        cx.notify();
+                    }));
+            }
+            bar = bar.child(band);
+        } else {
+            bar = bar.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(status),
+            );
+        }
         for problem in &self.job_problems {
-            bar = bar.child(div().text_color(cx.theme().red).child(problem.clone()));
+            bar = bar.child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_color(cx.theme().red)
+                    .child(problem.clone()),
+            );
         }
         Some(bar)
+    }
+
+    /// Says where the app's log is and, for a person, shows it in its folder.
+    fn show_error_log(&mut self, cx: &mut Context<Self>) {
+        let file = log::file();
+        self.job_problems.clear();
+        self.job_status = Some(t!("The error log is in {path}", path = file.display()).into());
+        if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+            cx.reveal_path(&file);
+        }
+        cx.notify();
+    }
+
+    /// The accounts the folder column lists.
+    fn tree_accounts(&self) -> BTreeSet<i64> {
+        self.tree_rows
+            .values()
+            .filter_map(|row| row.account.map(|(id, _)| id))
+            .collect()
+    }
+
+    /// Shows the folders of every account, or of none if all are shown.
+    fn toggle_all_accounts(&mut self, cx: &mut Context<Self>) {
+        let accounts = self.tree_accounts();
+        if accounts.is_subset(&self.expanded) {
+            self.expanded.clear();
+        } else {
+            self.expanded = accounts;
+        }
+        let mut settings = Settings::load();
+        settings.archive(&self.dir).expanded_accounts = self.expanded.clone();
+        settings.save();
+        self.reload_folders(cx);
+        cx.notify();
     }
 
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3310,6 +3410,40 @@ impl Render for MainView {
         if let Some(page) = &self.page {
             page.set_visible(web, cx);
         }
+        // Above the folders: one click opens every account, or closes them.
+        let accounts = self.tree_accounts();
+        let tree_head = (!accounts.is_empty()).then(|| {
+            let all_open = accounts.is_subset(&self.expanded);
+            driver::say("tree-all", if all_open { "open" } else { "closed" });
+            let (icon, label) = if all_open {
+                (assets::IconName::ChevronsDownUp, t!("Collapse all"))
+            } else {
+                (assets::IconName::ChevronsUpDown, t!("Expand all"))
+            };
+            div()
+                .flex_none()
+                .h(px(32.))
+                .pl_3()
+                .pr_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("Accounts and folders")),
+                )
+                .child(driver::named(
+                    "tree-all",
+                    Button::new("tree-all")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(icon))
+                        .tooltip(label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_all_accounts(cx))),
+                ))
+        });
         let view = cx.entity().downgrade();
         let rows = self.tree_rows.clone();
         let folders = tree(&self.tree, move |ix, entry, selected, _, cx| {
@@ -3603,12 +3737,24 @@ impl Render for MainView {
                                     let view = cx.entity().downgrade();
                                     move |menu, _, _| {
                                         let log = view.clone();
+                                        let errors = view.clone();
                                         let about = view.clone();
                                         menu.item(
                                             PopupMenuItem::new(t!("Sync log"))
                                                 .icon(Icon::new(assets::IconName::ScrollText))
                                                 .on_click(move |_, _, cx| {
                                                     log.update(cx, |this, cx| this.open_log(cx))
+                                                        .ok();
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(t!("Error log"))
+                                                .icon(Icon::new(assets::IconName::TriangleAlert))
+                                                .on_click(move |_, _, cx| {
+                                                    errors
+                                                        .update(cx, |this, cx| {
+                                                            this.show_error_log(cx)
+                                                        })
                                                         .ok();
                                                 }),
                                         )
@@ -3769,6 +3915,7 @@ impl Render for MainView {
                                         .flex_col()
                                         .text_sm()
                                         .bg(cx.theme().secondary.opacity(0.45))
+                                        .children(tree_head)
                                         .child(div().flex_1().min_h_0().p_1().child(folders))
                                         // When the archive was last brought
                                         // up to date, under the folders it
@@ -4065,6 +4212,7 @@ fn remember_window(window: &Window) {
 }
 
 fn main() {
+    log::start();
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
     let settings = Settings::load();
     i18n::choose_language(settings.language.as_deref());
@@ -4104,6 +4252,7 @@ fn main() {
         opened_window.expect("failed to open the window");
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
+                log::note("app", "closed");
                 cx.quit();
             }
         })

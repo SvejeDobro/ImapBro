@@ -115,6 +115,25 @@ impl Provider {
     }
 }
 
+/// Whether `host` is a server of Microsoft 365 or Outlook.com. Those take
+/// no password over IMAP, only Microsoft's own sign-in, which this program
+/// does not have yet; whoever adds an account says so instead of trying.
+pub fn is_microsoft(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    [
+        "office365.com",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "msn.com",
+    ]
+    .iter()
+    .any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
 /// This program's registration with a provider. For a desktop program the
 /// "secret" is not one: it ships with the program. What protects the user is
 /// that the code only ever goes to this machine.
@@ -551,6 +570,28 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn the_servers_of_microsoft_are_known_and_no_others() {
+        for host in [
+            "outlook.office365.com",
+            "Outlook.Office365.com.",
+            "imap-mail.outlook.com",
+            "mail.hotmail.com",
+            "outlook.com",
+        ] {
+            assert!(is_microsoft(host), "{host}");
+        }
+        for host in [
+            "imap.gmail.com",
+            "mail.example.com",
+            "notoutlook.com",
+            "outlook.com.example.org",
+            "",
+        ] {
+            assert!(!is_microsoft(host), "{host}");
+        }
+    }
 
     /// A token endpoint that answers one request with `answer` and hands
     /// the form it was sent to the test.

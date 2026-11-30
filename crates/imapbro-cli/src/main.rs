@@ -605,6 +605,12 @@ async fn account_add(
             account.port
         );
     }
+    if oauth::is_microsoft(&account.host) {
+        bail!(
+            "Microsoft 365 and Outlook.com mailboxes cannot be added yet: Microsoft accepts only \
+             its own sign-in there, which is planned for a later version"
+        );
+    }
     if account.security == Security::Plain {
         eprintln!(
             "warning: the connection is not encrypted; the password and all mail travel in the clear"

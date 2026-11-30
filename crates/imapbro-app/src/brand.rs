@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{App, Image, ImageFormat, ImageSource, Img, Styled as _, img, px};
 
 /// Where the app's help lives.
-pub const HELP_URL: &str = "http://imapbro.com/help";
+pub const HELP_URL: &str = "https://imapbro.com/help";
 
 /// How tall the window's title bar is: a fifth taller than the component's
 /// own, so the mark has room.

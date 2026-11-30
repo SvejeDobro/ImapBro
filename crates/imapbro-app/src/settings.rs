@@ -119,6 +119,12 @@ fn settings_path() -> PathBuf {
     base.join("ImapBro").join("settings.json")
 }
 
+/// The folder the settings are in; the app's other files are beside them.
+pub fn dir() -> PathBuf {
+    let path = settings_path();
+    path.parent().map(PathBuf::from).unwrap_or(path)
+}
+
 /// Where the web view that shows messages keeps its own files.
 pub fn web_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os(SETTINGS_VARIABLE) {
