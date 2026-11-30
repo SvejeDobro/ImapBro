@@ -343,7 +343,13 @@ pub async fn sync_account(
             progress(&folder, update)
         })
         .await;
+        // The archive itself failing (a full disk, say) is no folder's
+        // fault, and the next folder would meet the same: the sync ends.
+        let archive_failed = matches!(result, Err(SyncError::Archive(_)));
         outcomes.push(FolderOutcome { folder, result });
+        if archive_failed {
+            break;
+        }
     }
     Ok(outcomes)
 }

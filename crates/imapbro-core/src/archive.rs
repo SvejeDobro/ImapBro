@@ -622,6 +622,10 @@ pub struct Archive {
     pub(crate) packs: PackStore,
     pub(crate) db: Connection,
     replay: ReplayReport,
+    /// A commit put records into the packs and failed before the database
+    /// had them: the database is behind the packs, as after a crash, and
+    /// must catch up before anything else is committed.
+    behind: bool,
     // Held for the lifetime of a writable archive; the OS releases it on
     // close. A read-only archive holds none.
     _lock: Option<File>,
@@ -682,8 +686,24 @@ impl Archive {
             packs,
             db,
             replay: ReplayReport::default(),
+            behind: false,
             _lock: Some(lock),
         };
+        // A database that cannot grow, for tests of a full disk.
+        #[cfg(feature = "test-hooks")]
+        if let Some(pages) = std::env::var("IMAPBRO_TEST_DB_PAGES")
+            .ok()
+            .and_then(|pages| pages.parse::<i64>().ok())
+        {
+            let now: i64 = archive
+                .db
+                .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            let _: i64 = archive.db.query_row(
+                &format!("PRAGMA max_page_count = {}", now + pages),
+                [],
+                |row| row.get(0),
+            )?;
+        }
         archive.replay = archive.replay_packs()?;
         Ok(archive)
     }
@@ -720,6 +740,7 @@ impl Archive {
             packs: PackStore::open_read_only(&packs_dir)?,
             db,
             replay: ReplayReport::default(),
+            behind: false,
             _lock: None,
         })
     }
@@ -826,6 +847,20 @@ impl Archive {
         if self.is_read_only() {
             return Err(ArchiveError::ReadOnly);
         }
+        // An earlier commit left records in the packs that the database
+        // has not seen (the disk was full, say). Writing the place of this
+        // commit over that would hide them from the database for good.
+        if self.behind {
+            self.replay_packs()?;
+            self.behind = false;
+        }
+        // From the first record appended until the database has it, a
+        // failure leaves the database behind.
+        self.behind = true;
+        self.commit_inner(batch)
+    }
+
+    fn commit_inner(&mut self, batch: Batch) -> Result<()> {
         let mut stored = Vec::new();
         let mut in_batch = HashSet::new();
         for (hash, raw) in &batch.messages {
@@ -863,7 +898,11 @@ impl Archive {
             self.packs.sync()?;
             set_replay_state(&tx, last.location.pack_id, last.end_offset())?;
             tx.commit()?;
+        } else {
+            drop(tx);
         }
+        // The database has all that went into the packs.
+        self.behind = false;
         match rejected {
             Some(error) => Err(error.into()),
             None => Ok(()),
@@ -3157,6 +3196,82 @@ mod tests {
         ));
         let rebuilt = Archive::rebuild(dir.path()).unwrap();
         assert_eq!(snapshot(&rebuilt), older);
+    }
+
+    #[test]
+    fn a_commit_the_database_had_no_room_for_is_caught_up_before_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let seen = |hash, uid| Event::LocationSeen {
+            folder_id: inbox,
+            uidvalidity: 7,
+            uid,
+            hash,
+            flags: Vec::new(),
+            internal_date: None,
+            at: 200,
+        };
+        // The database cannot grow by a page; the packs can.
+        let pages: i64 = archive
+            .db
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let limit = |archive: &Archive, pages: i64| {
+            let _: i64 = archive
+                .db
+                .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+        };
+        limit(&archive, pages);
+        let mut lost = Batch::new();
+        let mut hashes = Vec::new();
+        for number in 0..400u32 {
+            let hash = lost.add_message(
+                format!(
+                    "Subject: {number}
+
+bez mjesta"
+                )
+                .into_bytes(),
+            );
+            lost.push(seen(hash, number + 1));
+            hashes.push(hash);
+        }
+        let error = archive.commit(lost).unwrap_err();
+        assert!(crate::disk_full(&error), "{error:?}");
+
+        // Room again. What the failed commit left in the packs must not
+        // drop out of the database's sight when the next one succeeds.
+        limit(&archive, 1 << 30);
+        let mut next = Batch::new();
+        let later = next.add_message(
+            b"Subject: kasnije
+
+ima mjesta"
+                .to_vec(),
+        );
+        next.push(seen(later, 1000));
+        archive.commit(next).unwrap();
+        assert!(archive.has_message(&later).unwrap());
+        let known = hashes
+            .iter()
+            .filter(|hash| archive.has_message(hash).unwrap())
+            .count();
+        let in_packs = archive
+            .packs()
+            .scan(1)
+            .unwrap()
+            .filter(|record| matches!(record, Ok(info) if info.kind == RecordKind::Message))
+            .count();
+        assert_eq!(known + 1, in_packs, "every message in the packs is known");
+
+        // And the database says the same as one rebuilt from the packs.
+        let messages = archive.stats().unwrap().messages;
+        drop(archive);
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(rebuilt.stats().unwrap().messages, messages);
     }
 
     #[test]

@@ -228,6 +228,16 @@ fn run_sync(
             }
             text
         }
+        // What the system says of a full disk is in the log; the window
+        // says what happened and what to do.
+        Err(error) if imapbro_core::disk_full(&error) => {
+            log::problem("sync", &error_chain(&error));
+            t!(
+                "The disk with the archive is full, so the sync stopped. What was archived \
+                 before is safe. Free some space and sync again."
+            )
+            .to_owned()
+        }
         Err(error) => t!(
             "The sync was interrupted: {error}",
             error = error_chain(&error)

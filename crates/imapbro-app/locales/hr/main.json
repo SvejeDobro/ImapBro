@@ -115,6 +115,7 @@
   "The attachment cannot be read from the archive.": "Privitak nije moguće pročitati iz arhive.",
   "The copy is at {path}, but it cannot be opened ({error}); the archive stays where it was.": "Kopija je na {path}, ali je nije moguće otvoriti ({error}); arhiva ostaje gdje je bila.",
   "The decision cannot be saved: {error}": "Odluku nije moguće spremiti: {error}",
+  "The disk with the archive is full, so the sync stopped. What was archived before is safe. Free some space and sync again.": "Disk s arhivom je pun pa je sinkronizacija stala. Ono što je ranije arhivirano je sigurno. Oslobodite prostor i sinkronizirajte ponovno.",
   "The error log is in {path}": "Dnevnik grešaka je u {path}",
   "The message cannot be prepared for printing: {error}": "Poruku nije moguće pripremiti za ispis: {error}",
   "The message cannot be read from the archive": "Poruku nije moguće pročitati iz arhive",

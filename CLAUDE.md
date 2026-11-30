@@ -173,6 +173,21 @@ backslash escapes inside a heredoc do not survive.
   generate ids, or replay stops being deterministic.
 - Write order: append to pack, `sync`, then commit to SQLite. The database
   stores how far into the packs it has got and catches up on open.
+- A commit that fails after it put records into the packs (the disk was
+  full, the database could not grow) leaves the database behind the packs,
+  as a crash would. The archive remembers that (`Archive::behind`) and the
+  next commit first replays what the database has not seen; otherwise its
+  own place in the packs would be written over the gap and hide those
+  records for good. A sync ends at the first failure of the archive
+  itself: that is no folder's fault and the next folder would meet it too.
+- A full disk is told apart from other failures (`imapbro_core::disk_full`:
+  the system's refusal of a write, or SQLite's `SQLITE_FULL`). `error_chain`
+  says so in plain words, the command line adds what to do, and the app's
+  sync ends with a sentence of its own. With the `test-hooks` feature
+  `IMAPBRO_TEST_DISK_BYTES` lets the packs take that many bytes more and
+  then refuses, part of a record written, and `IMAPBRO_TEST_DB_PAGES` lets
+  the database grow by that many pages; the scenarios `the_disk_fills_up`,
+  `the_database_cannot_grow` and `window_the_disk_fills_up` use them.
 - Schema changes are new entries in `archive::MIGRATIONS`; shipped entries and
   shipped `Event` variants are never edited.
 - Search is SQLite FTS5 inside `archive.db` (`search` module), not tantivy:

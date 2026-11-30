@@ -620,6 +620,22 @@ def mirror(ctx: Context, archive: Archive, account: int, box: Mailbox, what: str
     ctx.check(not missing or only is not None, f"every folder of the server is known{label}", missing)
 
 
+@contextlib.contextmanager
+def full_disk(ctx: Context, packs: int | None = None, database: int | None = None):
+    """While this holds, the program (built with its test hooks) runs as on
+    a disk with room for `packs` more bytes of records, or a database that
+    can grow by `database` pages."""
+    if packs is not None:
+        ctx.env["IMAPBRO_TEST_DISK_BYTES"] = str(packs)
+    if database is not None:
+        ctx.env["IMAPBRO_TEST_DB_PAGES"] = str(database)
+    try:
+        yield
+    finally:
+        ctx.env.pop("IMAPBRO_TEST_DISK_BYTES", None)
+        ctx.env.pop("IMAPBRO_TEST_DB_PAGES", None)
+
+
 def sound(ctx: Context, archive: Archive, what: str = "") -> None:
     """`verify` finds nothing wrong."""
     ran = archive.run("verify", archive.path, ok=None)

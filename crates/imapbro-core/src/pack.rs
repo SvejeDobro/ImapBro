@@ -350,6 +350,43 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> PackError + '_ {
     }
 }
 
+/// Writes a record at the end of a pack file.
+fn write_record(file: &mut File, record: &[u8]) -> io::Result<()> {
+    // A disk that fills up takes part of a record and refuses the rest.
+    #[cfg(feature = "test-hooks")]
+    if let Some(fits) = full_disk::fits(record.len()) {
+        file.write_all(&record[..fits])?;
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    file.write_all(record)
+}
+
+/// A disk that runs out of room, for tests: with `IMAPBRO_TEST_DISK_BYTES`
+/// set, the records of this process fit until that many bytes are written,
+/// and from then on nothing does.
+#[cfg(feature = "test-hooks")]
+mod full_disk {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+
+    static ROOM: OnceLock<Option<Mutex<usize>>> = OnceLock::new();
+
+    /// `None` if a record of `len` bytes fits; else how much of it does.
+    pub fn fits(len: usize) -> Option<usize> {
+        let room = ROOM.get_or_init(|| {
+            let bytes = std::env::var("IMAPBRO_TEST_DISK_BYTES").ok()?;
+            Some(Mutex::new(bytes.parse().ok()?))
+        });
+        let mut room = room.as_ref()?.lock().ok()?;
+        if len <= *room {
+            *room -= len;
+            None
+        } else {
+            Some(std::mem::take(&mut *room))
+        }
+    }
+}
+
 fn pack_file_name(pack_id: u32) -> String {
     format!("{pack_id:06}.pack")
 }
@@ -511,7 +548,7 @@ impl PackStore {
             pack_id: active.id,
             offset: active.len,
         };
-        if let Err(source) = active.file.write_all(&record) {
+        if let Err(source) = write_record(&mut active.file, &record) {
             // Drop whatever part of the record made it out, so the next append
             // does not land behind garbage. If this fails too, `open` cleans up.
             let _ = active.file.set_len(active.len);

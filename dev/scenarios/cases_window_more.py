@@ -17,7 +17,7 @@ import corpus
 from cases import ONLY, WINDOW, fill, same_mail, scenario, window_scenario
 from cases_fake import account_on, filled, made_up
 from cases_window import close_screen, idle, open_tree, ready, sync, tree_row
-from kit import HOOKED, PASSWORD, Context, Failed, mirror, sha256, sound
+from kit import HOOKED, PASSWORD, Context, Failed, full_disk, mirror, sha256, sound
 from window import Window
 
 
@@ -594,6 +594,36 @@ def window_all_accounts_at_once(ctx: Context):
     again = Window(ctx, archive.path)
     state = again.wait(lambda state: state.said("tree-all"), "the folder column")
     ctx.equal((state.one("tree-all"), folders(state)), ("open", 6), "what was open is open after a restart")
+
+
+@window_scenario
+def window_the_disk_fills_up(ctx: Context):
+    """The disk fills up while the app syncs: the window says so in plain
+    words, goes on showing what it has, and nothing archived is harmed."""
+    server = made_up(ctx)
+    server.add("INBOX")
+    for mail in corpus.simple(ctx.seed, 12):
+        server.put("INBOX", mail.raw)
+    archive = ctx.archive()
+    account = account_on(ctx, archive, server)
+    archive.sync()
+    for mail in corpus.simple(ctx.seed + 1, 40):
+        server.put("INBOX", mail.raw)
+    with full_disk(ctx, packs=1500):
+        app = Window(ctx, archive.path)
+    state = sync(app, ctx)
+    ctx.check("disk with the archive is full" in state.one("status"), "the window says that the disk is full",
+              state.one("status"))
+    ctx.equal(state.one("messages"), "12", "and goes on showing what was archived before")
+    log = (ctx.dir / "logs" / "imapbro.log").read_text(encoding="utf-8")
+    ctx.check("ERROR  sync:" in log and "000001.pack" in log, "what the system said is in the log", log[-400:])
+    app.fill("search", "from:nitko")
+    app.key("enter")
+    app.wait(lambda state: state.one("messages") == "0", "a search after the failed sync")
+    app.close()
+    sound(ctx, archive, "after the disk filled up under the app")
+    archive.sync()
+    mirror(ctx, archive, account, server, "with room again")
 
 
 def two_slow_mailboxes(ctx: Context, count: int):

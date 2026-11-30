@@ -15,7 +15,7 @@ from collections import Counter
 
 import corpus
 import kit
-from kit import Context, HOST, mirror, mutf7, sha256, sound
+from kit import HOOKED, Context, HOST, full_disk, mirror, mutf7, sha256, sound
 
 SCENARIOS: list[tuple[str, bool, object]] = []
 
@@ -837,6 +837,81 @@ def a_large_mailbox(ctx: Context):
               f"{ran.seconds:.1f} s, {ran.out.strip()}")
     sound(ctx, archive)
     ctx.equal(len(archive.hashes()), 20000, "all of them are archived")
+
+
+def packs_size(archive) -> int:
+    return sum(path.stat().st_size for path in (archive.path / "packs").iterdir())
+
+
+@scenario
+def the_disk_fills_up(ctx: Context):
+    """A disk that fills up in the middle of a sync, again and again and at
+    different points: the sync says so and stops, the archive stays sound
+    each time, and with room again the sync finishes as if nothing had
+    happened, storing nothing twice."""
+    user = ctx.user()
+    box = ctx.mailbox(user)
+    mails = corpus.build(ctx.seed, 60, ["plain", "rich", "emoji", "unicode_filename", "no_message_id"])
+    box.create("Arhiva")
+    fill(box, mails, folders=("INBOX", "INBOX", "Arhiva"))
+
+    clean = ctx.archive("clean")
+    account = clean.add_account(user)
+    clean.take_all(account)
+    clean.sync()
+    whole = packs_size(clean)
+
+    archive = ctx.archive()
+    archive.program = HOOKED
+    account = archive.add_account(user)
+    archive.take_all(account)
+    before = 0
+    # Room for a message or two, then for a fifth of the mail at a time.
+    for room in (2_000, whole // 5, whole // 5, whole // 5, whole // 8):
+        with full_disk(ctx, packs=room):
+            ran = archive.run("sync", archive.path, ok=False)
+        ctx.check("The disk is full" in ran.text, f"with room for {room} bytes the sync says the disk is full",
+                  ran.text.strip()[-300:])
+        ctx.check("panicked" not in ran.text, "and does not fall over")
+        sound(ctx, archive, f"after the disk filled up at {room} bytes")
+        held = len(archive.hashes())
+        ctx.check(before <= held <= 60, "what was archived before stays", f"{before} then {held}")
+        before = held
+        ran = archive.run("search", archive.path, "--count", ok=None)
+        ctx.check(ran.code == 0, "and the archive can be read", ran.text.strip()[-200:])
+    archive.sync()
+    mirror(ctx, archive, account, box, "with room again")
+    ctx.check(packs_size(archive) < whole * 1.15, "what the failed syncs left was not stored a second time",
+              f"{packs_size(archive)} bytes against {whole}")
+    archive.run("rebuild", archive.path)
+    mirror(ctx, archive, account, box, "from the packs alone")
+    sound(ctx, archive)
+
+
+@scenario
+def the_database_cannot_grow(ctx: Context):
+    """The same for the database: when it has no room, the sync stops and
+    says so, and what the packs already hold is not lost to the database."""
+    user = ctx.user()
+    box = ctx.mailbox(user)
+    mails = corpus.build(ctx.seed, 60, ["plain", "rich", "emoji", "unicode_filename"])
+    box.create("Arhiva")
+    fill(box, mails, folders=("INBOX", "Arhiva"))
+    archive = ctx.archive()
+    archive.program = HOOKED
+    account = archive.add_account(user)
+    archive.take_all(account)
+    for pages in (0, 1, 3):
+        with full_disk(ctx, database=pages):
+            ran = archive.run("sync", archive.path, ok=False)
+        ctx.check("The disk is full" in ran.text, f"with {pages} more pages the sync says the disk is full",
+                  ran.text.strip()[-300:])
+        sound(ctx, archive, f"after the database filled up at {pages} pages")
+    archive.sync()
+    mirror(ctx, archive, account, box, "with room again")
+    archive.run("rebuild", archive.path)
+    mirror(ctx, archive, account, box, "from the packs alone")
+    sound(ctx, archive)
 
 
 @scenario

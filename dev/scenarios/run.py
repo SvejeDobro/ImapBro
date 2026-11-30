@@ -71,9 +71,11 @@ def main() -> int:
         return 2
     if not arguments.no_build:
         builds = [["cargo", "build", "-q", "-p", "imapbro-cli"]]
-        if any(name in WINDOW for name, _ in chosen):
-            # The app with its test driver, apart from the ordinary build.
-            # The command line beside it lets a scenario stand in for Google.
+        # The app with its test driver, apart from the ordinary build. The
+        # command line beside it has the test hooks: a scenario can stand
+        # in for Google with it, or fill the disk. Scenarios of either
+        # kind are not all window scenarios, so it is always built.
+        if True:
             builds.append(["cargo", "build", "-q", "-p", "imapbro-app", "-p", "imapbro-cli", "--features",
                            "imapbro-app/test-driver,imapbro-cli/test-hooks", "--target-dir", "target/driver"])
         for build in builds:

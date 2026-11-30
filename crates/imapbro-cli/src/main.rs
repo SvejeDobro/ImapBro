@@ -358,6 +358,11 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
+            if error.chain().any(imapbro_core::disk_full) {
+                eprintln!(
+                    "The disk is full. What was archived before is safe; free some space and                      run the command again."
+                );
+            }
             ExitCode::from(2)
         }
     }
