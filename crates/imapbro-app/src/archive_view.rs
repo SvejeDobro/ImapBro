@@ -16,7 +16,7 @@ use gpui_kit::{
 use imapbro_core::archive::Stats;
 
 use crate::dialog::{self, Width};
-use crate::driver;
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 use crate::jobs::{self, MoveStep, VerifyStep};
 use crate::{NO_OPEN_VARIABLE, SharedArchive, readable_size};
@@ -294,6 +294,12 @@ impl Render for ArchiveView {
             if let Some(note) = &self.note {
                 driver::say("archive-note", note);
             }
+            if let Some((text, good)) = &self.verified {
+                driver::say(
+                    "archive-verified",
+                    format!("{}|{text}", if *good { "good" } else { "bad" }),
+                );
+            }
         }
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
@@ -378,6 +384,7 @@ impl Render for ArchiveView {
                     .child(
                         div()
                             .flex_1()
+                            .spot("move-to")
                             .child(Input::new(&self.destination).disabled(busy)),
                     )
                     .child(driver::named(
@@ -497,7 +504,12 @@ impl Render for ArchiveView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.other).disabled(busy)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .spot("other-path")
+                            .child(Input::new(&self.other).disabled(busy)),
+                    )
                     .child(driver::named(
                         "other-pick",
                         Button::new("other-pick")

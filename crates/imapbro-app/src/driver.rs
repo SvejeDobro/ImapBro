@@ -251,7 +251,18 @@ mod imp {
     }
 
     fn handle(body: &Json, window: &mut Window, cx: &mut App) -> Result<Json, String> {
-        let modifiers = Modifiers::default();
+        // Keys held while the pointer does something: `"mods": ["ctrl"]`.
+        let held = |name: &str| {
+            body["mods"]
+                .as_array()
+                .is_some_and(|mods| mods.iter().any(|held| held.as_str() == Some(name)))
+        };
+        let modifiers = Modifiers {
+            control: held("ctrl"),
+            shift: held("shift"),
+            alt: held("alt"),
+            ..Modifiers::default()
+        };
         match body["cmd"].as_str().ok_or("no cmd")? {
             "ping" => Ok(json!("pong")),
             "state" => {
@@ -368,7 +379,7 @@ mod imp {
                     let key = character.to_string();
                     window.dispatch_keystroke(
                         Keystroke {
-                            modifiers,
+                            modifiers: Modifiers::default(),
                             key: key.to_lowercase(),
                             key_char: Some(key),
                         },

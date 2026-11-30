@@ -125,12 +125,25 @@ class Window:
             time.sleep(0.1)
 
     def click(self, target: str, at: tuple[float, float] | None = None, right: bool = False,
-              count: int = 1, timeout: float = 10) -> None:
+              count: int = 1, timeout: float = 10, mods: tuple[str, ...] = ()) -> None:
+        """Clicks what a view named `target`; `mods` are keys held meanwhile
+        ("ctrl", "shift")."""
         self.wait(lambda state: state.has(target), f"something to click named {target!r}", timeout)
-        self.ctx.log(f"window: click {target}")
+        self.ctx.log(f"window: {'+'.join([*mods, 'right click' if right else 'click'])} {target}")
         extra = {"at": list(at)} if at else {}
-        self.call("mouse", op="click", target=target, button="right" if right else "left", count=count, **extra)
+        self.call("mouse", op="click", target=target, button="right" if right else "left", count=count,
+                  mods=list(mods), **extra)
         time.sleep(0.15)
+
+    def choose(self, target: str, steps: int) -> None:
+        """Opens the menu or the list that `target` drops down and takes
+        the entry `steps` arrow keys down."""
+        self.click(target)
+        time.sleep(0.4)
+        for _ in range(steps):
+            self.key("down")
+        self.key("enter")
+        time.sleep(0.3)
 
     def wheel(self, target: str, lines: float) -> None:
         self.call("mouse", op="wheel", target=target, lines=lines)

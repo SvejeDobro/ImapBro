@@ -320,7 +320,8 @@ impl Render for SearchView {
             .child(dialog::field(t!("Attachment name"), Input::new(&self.file)))
             .child(dialog::field(
                 "",
-                div().h(px(32.)).flex().items_center().child(
+                div().h(px(32.)).flex().items_center().child(driver::named(
+                    "search-has-attachment",
                     Checkbox::new("search-has-attachment")
                         .label(t!("Only messages with an attachment"))
                         .checked(self.has_attachment)
@@ -328,7 +329,7 @@ impl Render for SearchView {
                             this.has_attachment = *checked;
                             cx.notify();
                         })),
-                ),
+                )),
             ))
             .child(dialog::field(t!("Date from"), dates))
             .child(dialog::hint(

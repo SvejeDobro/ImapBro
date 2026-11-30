@@ -598,6 +598,8 @@ pub fn group_row(
 
 /// A figure with its name over it, one of a row of them.
 pub fn tile(label: impl Into<SharedString>, value: impl Into<SharedString>, cx: &App) -> Div {
+    let (label, value) = (label.into(), value.into());
+    driver::say("tile", format!("{label}|{value}"));
     div()
         .flex_1()
         .min_w_0()
@@ -615,7 +617,7 @@ pub fn tile(label: impl Into<SharedString>, value: impl Into<SharedString>, cx: 
                 .truncate()
                 .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(value.into()),
+                .child(value),
         )
 }
 

@@ -117,6 +117,14 @@ impl LogView {
                 .get(&run.account_id)
                 .cloned()
                 .unwrap_or_else(|| t!("account {id}", id = run.account_id).into());
+            crate::driver::say(
+                "log-run",
+                format!(
+                    "{name}|{}|{}|{text}",
+                    run.fetched,
+                    if good { "good" } else { "bad" }
+                ),
+            );
             table = table.child(
                 div()
                     .flex()

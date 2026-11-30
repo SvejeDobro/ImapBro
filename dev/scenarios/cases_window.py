@@ -430,3 +430,371 @@ def window_an_account_is_changed_and_removed(ctx: Context):
     listed = subprocess.run(["cmdkey", "/list"], capture_output=True, text=True, errors="replace").stdout
     ctx.check(user not in listed, "its password left the credential store")
     sound(ctx, archive)
+
+
+def close_screen(app: Window) -> None:
+    app.click("dialog-close")
+    app.wait(lambda state: not state.said("dialog"), "the screen to close")
+
+
+@window_scenario
+def window_marked_messages(ctx: Context):
+    """Several messages are marked with Ctrl and Shift, exported and deleted
+    together."""
+    user, box, archive, account, app = ready(ctx)
+    before = archive.hashes()
+    rows = app.state().rows("row")
+    app.click("row:1")
+    app.click("row:3", mods=("ctrl",))
+    app.click("row:5", mods=("ctrl",))
+    state = app.wait(lambda state: state.one("marked") == "3", "three marked messages")
+    app.click("row:3", mods=("ctrl",))
+    app.wait(lambda state: state.one("marked") == "2", "a second Ctrl-click to take the mark away")
+    app.click("row:2")
+    app.click("row:6", mods=("shift",))
+    app.wait(lambda state: state.one("marked") == "5", "Shift to mark the rows between")
+    subjects = [rows[index][2] for index in range(2, 7)]
+
+    out = ctx.dir / "oznacene"
+    menu(app, "4", 1)
+    state = app.wait(lambda state: "transfer" in state.said("over"), "the export screen for the marked messages")
+    ctx.check("5" in state.one("export-what"), "the export is of the marked messages", state.one("export-what"))
+    app.fill("field:Destination folder", str(out))
+    app.click("export-go")
+    time.sleep(0.4)
+    app.wait(lambda state: state.one("transfer-busy") == "no" and state.said("exported"), "the export to end", 60)
+    ctx.equal(len(list(out.rglob("*.eml"))), 5, "five files are written")
+    app.click("transfer-cancel")
+    app.wait(lambda state: "transfer" not in state.said("over"), "the export screen to close")
+
+    app.click("row:2")
+    app.click("row:6", mods=("shift",))
+    app.wait(lambda state: state.one("marked") == "5", "the five marked again")
+    menu(app, "4", 2)
+    state = app.wait(lambda state: state.said("question"), "the question before deleting")
+    ctx.check("5" in state.one("question-about"), "the question says how many", state.one("question-about"))
+    app.click("question-yes")
+    state = app.wait(lambda state: int(state.one("messages")) == len(before) - 5 and state.one("working") == "no",
+                     "the list without the five", 30)
+    left = {row[2] for row in state.rows("row")}
+    ctx.check(not left & set(subjects) or len(set(subjects)) < 5, "none of the five is listed", left & set(subjects))
+    ctx.equal(len(archive.hashes()), len(before) - 5, "the archive has five fewer")
+    ctx.equal(state.one("marked"), "0", "nothing stays marked")
+    sync(app, ctx)
+    ctx.equal(len(archive.hashes()), len(before) - 5, "a sync does not bring them back")
+    sound(ctx, archive)
+
+
+@window_scenario
+def window_export_to_a_mailbox(ctx: Context):
+    """Mail is sent to a mailbox that is not an account, once, and the
+    destination can be remembered without its password leaving the store."""
+    user, box, archive, account, app = ready(ctx, mails=corpus.build(ctx.seed, 24, ["plain", "rich", "no_message_id"]))
+    other = ctx.user("b")
+    target = ctx.mailbox(other)
+    state_before = (archive.hashes(), archive.locations(account))
+    app.click("transfer")
+    app.click("tab:Export mail")
+    app.click("export-format:IMAP mailbox")
+    app.fill("field:E-mail address", other)
+    app.fill("field:Password", PASSWORD, secret=True)
+    app.fill("field:IMAP server", HOST)
+    app.fill("mailbox-port", "31993")
+    app.click("mailbox-remember")
+    ctx.credentials.add(f"{other}@{HOST}:31993")
+    app.click("mailbox-plan")
+    state = app.wait(lambda state: (state.said("mailbox-plan") or state.said("mailbox-note")
+                                    or any("fingerprint" in hint for hint in state.said("hint")))
+                     and state.one("transfer-busy") == "no", "a plan, or the certificate question", 60)
+    if not state.said("mailbox-plan"):
+        app.click("mailbox-plan")
+        state = app.wait(lambda state: state.said("mailbox-plan") and state.one("transfer-busy") == "no", "a plan", 60)
+    ctx.equal(sum(len(m) for m in target.snapshot().values()), 0, "a plan sends nothing")
+    app.click("mailbox-go")
+    time.sleep(0.5)
+    state = app.wait(lambda state: state.one("transfer-busy") == "no" and state.said("mailbox-outcome"),
+                     "the export to end", 120)
+    ctx.check(not state.said("transfer-problem"), "the export reports no problem", state.said("transfer-problem"))
+    want, got = box.snapshot(), target.snapshot()
+    for folder in ("INBOX", "Sent"):
+        ctx.equal(sorted(s.hash for s in got.get(folder, {}).values()), sorted(s.hash for s in want[folder].values()),
+                  f"{folder} of the mailbox holds the same mail")
+    app.click("mailbox-plan")
+    time.sleep(0.5)
+    state = app.wait(lambda state: state.one("transfer-busy") == "no" and state.said("mailbox-plan"), "a second plan", 60)
+    ctx.check(not state.has("mailbox-go"), "a second plan has nothing to send", state.said("mailbox-plan"))
+    ctx.equal((archive.hashes(), archive.locations(account)), state_before, "the archive is as it was")
+    settings = (ctx.dir / "settings.json").read_text(encoding="utf-8")
+    ctx.check(other in settings, "the destination is remembered in the settings")
+    ctx.check(PASSWORD not in settings, "and its password is not in them")
+
+
+@window_scenario
+def window_the_archive_moves(ctx: Context):
+    """The archive is moved to another folder and the window goes with it."""
+    user, box, archive, account, app = ready(ctx)
+    held = archive.hashes()
+    new = ctx.dir / "novo mjesto" / "arhiva"
+    app.click("archive")
+    app.wait(lambda state: state.one("dialog") == "Archive", "the archive screen")
+    app.fill("move-to", str(new))
+    app.click("move-ask")
+    app.click("move-go")
+    time.sleep(0.5)
+    app.wait(lambda state: not state.said("archive-busy") and (new / "archive.db").exists()
+             and not (archive.path / "archive.db").exists(), "the move to end", 120)
+    state = app.state()
+    ctx.check(not state.said("archive-problem"), "the move reports no problem", state.said("archive-problem"))
+    moved = ctx.archive_at(new)
+    ctx.equal(moved.hashes(), held, "the archive in the new place holds the same messages")
+    ctx.check(not archive.path.exists() or not any(archive.path.iterdir()), "the old place is empty")
+    if state.said("dialog"):
+        close_screen(app)
+    fill(box, corpus.simple(ctx.seed + 4, 3))
+    sync(app, ctx, "after the move")
+    mirror(ctx, moved, account, box, "in the new place")
+    sound(ctx, moved)
+
+    app.click("archive")
+    app.fill("move-to", str(new))
+    app.click("move-ask")
+    state = app.wait(lambda state: state.said("archive-problem") or state.has("move-go"), "an answer about that place")
+    ctx.check(bool(state.said("archive-problem")), "moving the archive onto itself is refused", state.raw["said"])
+
+
+@window_scenario
+def window_another_archive(ctx: Context):
+    """The window makes a new archive elsewhere and comes back to the first."""
+    user, box, archive, account, app = ready(ctx)
+    count = len(archive.hashes())
+    other = ctx.dir / "druga arhiva"
+    app.click("archive")
+    app.fill("other-path", str(other))
+    app.click("other-create")
+    state = app.wait(lambda state: state.one("messages") == "0" and state.said("archive-note"),
+                     "the new, empty archive", 30)
+    ctx.check(str(other) in state.one("archive-note"), "the screen says which archive is open now",
+              state.one("archive-note"))
+    ctx.check((other / "archive.db").exists(), "the new archive is made")
+    app.fill("other-path", str(other))
+    app.click("other-create")
+    state = app.wait(lambda state: state.said("archive-problem"), "a word about the archive that is there")
+    ctx.check(bool(state.one("archive-problem")), "an archive is not made over another")
+    app.fill("other-path", str(archive.path))
+    app.click("other-open")
+    app.wait(lambda state: state.one("messages") == str(count), "the first archive again", 30)
+    close_screen(app)
+    app.close()
+    again = Window(ctx)
+    state = again.wait(lambda state: state.one("screen") == "archive", "the archive opened last")
+    ctx.equal(state.one("messages"), str(count), "a new window opens the archive that was open last")
+
+
+@window_scenario
+def window_integrity_check(ctx: Context):
+    """The check on the archive screen passes on a sound archive and fails
+    on one whose pack was changed."""
+    user, box, archive, account, app = ready(ctx)
+    app.click("archive")
+    app.click("archive-verify")
+    state = app.wait(lambda state: state.said("archive-verified"), "the check to end", 60)
+    ctx.check(state.one("archive-verified").startswith("good"), "a sound archive passes", state.one("archive-verified"))
+    app.close()
+    pack = max((archive.path / "packs").iterdir(), key=lambda p: p.stat().st_size)
+    data = bytearray(pack.read_bytes())
+    data[len(data) // 2] ^= 0x5A
+    pack.write_bytes(bytes(data))
+    again = Window(ctx, archive.path)
+    again.click("archive")
+    again.click("archive-verify")
+    state = again.wait(lambda state: state.said("archive-verified"), "the check to end", 60)
+    ctx.check(state.one("archive-verified").startswith("bad"), "a changed pack is reported",
+              state.one("archive-verified"))
+
+
+@window_scenario
+def window_advanced_search(ctx: Context):
+    """The search form writes the query, and the query finds what the
+    command line finds."""
+    mails = corpus.build(ctx.seed, len(corpus.KINDS))
+    user, box, archive, account, app = ready(ctx, mails=mails, folders=("INBOX",))
+
+    def count(*query: str) -> str:
+        return archive.run("search", archive.path, "--count", *query).out.strip().splitlines()[-1]
+
+    app.click("advanced-search")
+    app.fill("field:From", "zeljka")
+    app.click("search-has-attachment")
+    app.click("search-go")
+    state = app.wait(lambda state: "from:" in state.one("search") and not state.said("dialog"), "the query in the box")
+    ctx.check("has:attachment" in state.one("search"), "the form writes both conditions", state.one("search"))
+    ctx.equal(state.one("messages"), count(*state.one("search").split()), "the list has what the command line finds")
+
+    # The form is filled in from what the box holds.
+    app.click("advanced-search")
+    app.wait(lambda state: state.one("dialog") == "Advanced search", "the form again")
+    app.click("search-clear")
+    state = app.wait(lambda state: state.one("search") == "" and not state.said("dialog"), "an empty search box")
+    ctx.equal(state.one("messages"), str(len(archive.hashes())), "clearing the form lists everything")
+    app.click("advanced-search")
+    app.fill("field:Subject", "čestitka")
+    app.click("search-go")
+    state = app.wait(lambda state: "subject:" in state.one("search") and "from:" not in state.one("search"),
+                     "the new query")
+    ctx.equal(state.one("messages"), count(*state.one("search").split()), "a word with diacritics finds the same")
+    ctx.check(int(state.one("messages")) >= 1, "and finds something", state.one("messages"))
+
+    for odd in ['"', "from:", "a OR OR b", "("]:
+        app.fill("search", odd)
+        app.key("enter")
+        time.sleep(0.4)
+        state = app.state()
+        ctx.check(app.alive() and (state.said("search-problem") or state.one("messages").isdigit()),
+                  f"the query {odd!r} is answered or refused in words", state.raw["said"])
+    app.fill("search", "")
+    app.key("enter")
+    app.wait(lambda state: state.one("messages") == str(len(archive.hashes())), "everything again")
+
+
+@window_scenario
+def window_saved_searches(ctx: Context):
+    """A search is saved, used again and forgotten."""
+    user, box, archive, account, app = ready(ctx)
+    settings = ctx.dir / "settings.json"
+    app.fill("search", "has:attachment")
+    app.key("enter")
+    found = app.wait(lambda state: state.one("search") == "has:attachment", "the search").one("messages")
+    app.click("row:0")
+    app.choose("saved-searches", 1)
+    app.wait(lambda state: "has:attachment" in settings.read_text(encoding="utf-8"), "the search to be saved")
+    app.fill("search", "")
+    app.key("enter")
+    app.wait(lambda state: state.one("messages") == str(len(archive.hashes())), "everything again")
+    app.click("row:0")
+    app.choose("saved-searches", 2)
+    state = app.wait(lambda state: state.one("search") == "has:attachment", "the saved search in the box")
+    ctx.equal(state.one("messages"), found, "the saved search finds the same")
+    app.click("row:0")
+    app.choose("saved-searches", 1)
+    app.wait(lambda state: "has:attachment" not in settings.read_text(encoding="utf-8"), "the search to be forgotten")
+
+
+@window_scenario
+def window_sync_log(ctx: Context):
+    """The log lists every sync, the failed ones as failed."""
+    proxy = ctx.proxy()
+    user, box, archive, account, app = ready(ctx, port=proxy.port)
+    fill(box, corpus.simple(ctx.seed + 1, 40))
+    proxy.set(cut_down=300)
+    sync(app, ctx, problems=True)
+    proxy.set()
+    time.sleep(1.1)
+    sync(app, ctx)
+    app.choose("app-menu", 1)
+    state = app.wait(lambda state: state.one("dialog") == "Sync log", "the log")
+    runs = state.rows("log-run")
+    ctx.equal([run[2] for run in runs[:3]], ["good", "bad", "good"], "newest first: good, failed, the first one")
+    ctx.equal(runs[0][1], "40", "the good one says how many it fetched")
+    ctx.check("Failed" in runs[1][3], "the failed one says so", runs[1])
+
+
+@window_scenario
+def window_syncs_when_it_starts(ctx: Context):
+    """With the switch on, the app syncs by itself when it opens."""
+    user, box, archive, account, app = ready(ctx)
+    app.click("settings")
+    app.click("setting:Also sync when the app starts")
+    app.wait(lambda state: '"sync_on_start": true' in (ctx.dir / "settings.json").read_text(encoding="utf-8"),
+             "the switch to be remembered")
+    close_screen(app)
+    app.close()
+    fill(box, corpus.simple(ctx.seed + 1, 7))
+    again = Window(ctx, archive.path)
+    again.wait(lambda state: int(state.one("messages")) == len(archive.hashes()) and state.one("working") == "no"
+               and len(archive.hashes()) == sum(len(m) for m in box.snapshot().values()), "the new mail, by itself", 60)
+    ctx.check("sync" not in again.state().said("over"), "a sync nobody asked for shows no screen")
+    mirror(ctx, archive, account, box)
+
+
+@window_scenario
+def window_restore_another_way(ctx: Context):
+    """Restore into another account, below a folder, with mail that was
+    deleted on the server."""
+    user, box, archive, account, app = ready(ctx)
+    app.close()
+    before = box.snapshot()
+    box.expunge("INBOX", sorted(before["INBOX"])[:4])
+    archive.sync()
+    other = ctx.user("b")
+    target = ctx.mailbox(other)
+    archive.add_account(other, "Novi")
+    app = Window(ctx, archive.path)
+    app.click("restore")
+    app.click("destination:Novi")
+    app.click("card:Everything, including mail deleted on the server")
+    app.fill("restore-into", "Vraćeno")
+    state = app.state()
+    sent = state.find("restore-folder", 1, "Sent")
+    app.click(f"restore-tick:{sent[0]}")
+    app.wait(lambda state: state.find("restore-folder", 1, "Sent")[2] == "", "the tick to go")
+    app.click("plan")
+    app.wait(lambda state: state.said("restore-plan") and state.has("run"), "a plan to run", 60)
+    app.click("run")
+    time.sleep(0.5)
+    state = app.wait(lambda state: state.one("restore-working") == "no", "the restore to end", 120)
+    ctx.check(not state.said("restore-problem"), "the restore reports no problem", state.said("restore-problem"))
+    got = {folder: sorted(s.hash for s in messages.values()) for folder, messages in target.snapshot().items()
+           if messages}
+    ctx.equal(got, {mutf7("Vraćeno/INBOX"): sorted(s.hash for s in before["INBOX"].values())},
+              "the other account has the Inbox below the folder, deleted mail included, and nothing else")
+    ctx.equal(box.snapshot(), {**before, "INBOX": box.messages("INBOX")}, "the source mailbox is untouched")
+
+
+@window_scenario
+def window_folder_ticks(ctx: Context):
+    """A folder unticked on the accounts screen is no longer downloaded."""
+    user, box, archive, account, app = ready(ctx)
+    had = len(archive.locations(account)["Sent"]["rows"])
+    app.click("accounts")
+    app.click("account:Ured")
+    state = app.wait(lambda state: state.said("account-folder"), "the folders")
+    app.click("tick:" + state.find("account-folder", 1, "Sent")[0])
+    app.click("save-folders")
+    app.wait(lambda state: not archive.locations(account)["Sent"]["selected"], "the choice to be saved")
+    close_screen(app)
+    fill(box, corpus.simple(ctx.seed + 1, 6), ["INBOX", "Sent"])
+    sync(app, ctx)
+    ctx.equal(len(archive.locations(account)["Sent"]["rows"]), had, "the unticked folder gets nothing new")
+    mirror(ctx, archive, account, box, only={"INBOX"})
+    ctx.equal(len(archive.locations(account)["INBOX"]["rows"]), len(box.messages("INBOX")), "the ticked one does")
+
+
+@window_scenario
+def window_import_an_mbox(ctx: Context):
+    """An mbox file is imported into a local account, once."""
+    user, box, archive, account, app = ready(ctx)
+    app.close()
+    out = ctx.dir / "mbox"
+    archive.run("export", archive.path, out, "--mbox", "--folder", "INBOX", "--account", account)
+    file = next(p for p in out.rglob("*") if p.is_file())
+    second = ctx.archive("second")
+    app = Window(ctx, second.path)
+    for attempt in ("first", "second"):
+        app.click("transfer")
+        app.fill("field:Folder or file", str(file))
+        app.fill("field:Into account", "Stara pošta")
+        app.fill("field:Folder name", "Iz datoteke")
+        app.click("import-go")
+        time.sleep(0.4)
+        state = app.wait(lambda state: state.one("transfer-busy") == "no" and state.said("imported"),
+                         "the import to end", 60)
+        ctx.check(not state.said("transfer-problem"), f"the {attempt} import reports no problem",
+                  state.said("transfer-problem"))
+        ctx.equal(len(second.hashes()), len(box.messages("INBOX")), f"after the {attempt} import: the Inbox's messages")
+        if app.state().has("transfer-cancel"):
+            app.click("transfer-cancel")
+        app.wait(lambda state: "transfer" not in state.said("over"), "the screen to close")
+    state = open_tree(app)
+    ctx.check(any(row[2] == "Iz datoteke" for row in state.rows("tree")), "the folder is in the folder column",
+              state.rows("tree"))
+    sound(ctx, second)

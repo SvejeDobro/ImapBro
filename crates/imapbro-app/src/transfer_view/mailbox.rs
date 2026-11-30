@@ -25,7 +25,7 @@ use imapbro_core::archive::Security;
 use super::{Busy, TransferView};
 use crate::dialog;
 use crate::discover;
-use crate::driver;
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 use crate::jobs::{self, Mailbox, MailboxRow, MailboxStep, TransferSummary};
 use crate::readable_size;
@@ -773,6 +773,7 @@ impl TransferView {
                     .child(
                         div()
                             .w(px(80.))
+                            .spot("mailbox-port")
                             .child(Input::new(&form.port).disabled(busy)),
                     ),
             ))
@@ -793,7 +794,8 @@ impl TransferView {
                     .items_center()
                     .gap_3()
                     .min_h(px(32.))
-                    .child(
+                    .child(driver::named(
+                        "mailbox-remember",
                         Checkbox::new("mailbox-remember")
                             .label(t!("Remember this destination"))
                             .checked(form.remember)
@@ -802,7 +804,7 @@ impl TransferView {
                                 this.mailbox.remember = *checked;
                                 cx.notify();
                             })),
-                    )
+                    ))
                     .children(form.remember.then(|| {
                         div()
                             .flex_1()

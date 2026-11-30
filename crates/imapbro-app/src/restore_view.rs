@@ -447,8 +447,12 @@ impl RestoreView {
             if is_chosen {
                 name = name.font_weight(FontWeight::MEDIUM);
             }
+            if is_chosen {
+                driver::say(prefix, &account.name);
+            }
             let mut row = self
                 .tree_row(SharedString::from(format!("{prefix}-{id}")), 0, cx)
+                .spot(format!("{prefix}:{}", account.name))
                 .child(mark)
                 .child(avatar::account(&account.name, &account.username, 20.))
                 .child(name);
@@ -505,7 +509,8 @@ impl RestoreView {
                             }
                         ),
                     );
-                    row = row.spot(format!("restore-folder:{index}")).child(
+                    row = row.child(driver::named(
+                        format!("restore-tick:{index}"),
                         Checkbox::new(SharedString::from(format!("folder-{index}")))
                             .checked(self.chosen.contains(&folder.path))
                             .disabled(self.working)
@@ -517,7 +522,7 @@ impl RestoreView {
                                 }
                                 this.changed(cx);
                             })),
-                    );
+                    ));
                 } else {
                     // A level that only groups folders has nothing to tick.
                     row = row.child(div().w(px(16.)).flex_none());
@@ -610,6 +615,7 @@ impl RestoreView {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .spot(format!("restore-to:{index}"))
                         .child(Input::new(&field.input).disabled(self.working)),
                 ),
                 None => destination.child(row.destination.clone()),
@@ -738,7 +744,7 @@ impl Render for RestoreView {
                 t!("The messages that were on the server at the end of the chosen day."),
             ));
         if self.scope == ScopeChoice::At {
-            scopes = scopes.child(Input::new(&self.at));
+            scopes = scopes.child(div().spot("restore-at").child(Input::new(&self.at)));
         }
 
         let wher = div()
@@ -766,7 +772,7 @@ impl Render for RestoreView {
             .child(scopes)
             .child(
                 dialog::section(t!("Restore into a subfolder (optional)"))
-                    .child(Input::new(&self.into))
+                    .child(div().spot("restore-into").child(Input::new(&self.into)))
                     .child(dialog::hint(
                         t!(
                             "Leave empty to restore into the original folders. A folder entered here receives all restored folders as subfolders."
