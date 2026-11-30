@@ -187,7 +187,6 @@ def a_mailbox_that_keeps_changing(ctx: Context):
     archive.sync()
     ever = set(archive.hashes())
     made = 0
-    complained = False
 
     for round_number in range(1, 13):
         ctx.log(f"--- round {round_number}")
@@ -226,23 +225,13 @@ def a_mailbox_that_keeps_changing(ctx: Context):
                 box.imap.unselect()
                 ctx.log(f"server: copy within {folder}")
         archive.take_all(account)  # new folders are approved, as the user would
-        ran = archive.sync(ok=None)
+        archive.sync()
         mirror(ctx, archive, account, box, f"round {round_number}")
         now = archive.hashes()
         ctx.check(ever <= now, f"nothing archived earlier is lost (round {round_number})", f"{len(ever - now)} gone")
         ever |= now
-        there = set(box.folders())
-        left = [path for path, entry in archive.locations(account).items() if entry["selected"] and path not in there]
-        ctx.equal(archive.last_run(account).get("failed_folders"), len(left),
-                  f"only folders that left the server fail (round {round_number})")
-        ctx.check("Outcome {" not in ran.text and "Some(" not in ran.text,
-                  f"what the server refused is told in its own words (round {round_number})",
-                  [line.strip()[:160] for line in ran.err.splitlines() if "error" in line][:2])
-        ctx.equal(ran.code != 0, bool(left), f"the sync fails only if a folder did (round {round_number})")
-        complained = complained or bool(left)
-    if complained:
-        ctx.known(False, "a folder that left the server stops being an error at every sync",
-                  "it stays selected, and each sync fails on it and ends with a non-zero code")
+        ctx.equal(archive.last_run(account).get("failed_folders"), 0,
+                  f"no folder fails, whatever happened to it on the server (round {round_number})")
     sound(ctx, archive)
     archive.run("rebuild", archive.path)
     ctx.check(ever <= archive.hashes(), "a rebuild still has all of it")
@@ -352,15 +341,8 @@ def restore_what_was_lost(ctx: Context):
         uids = sorted(before[folder])
         box.expunge(folder, rng.sample(uids, len(uids) // 2))
     archive.run("restore", archive.path, "--from", account)
-    back = box.snapshot()
-    for folder in ("INBOX", "Sent"):
-        ctx.equal(set(multiset(back)[folder]), set(multiset(before)[folder]),
-                  f"{folder}: after a loss nobody synced, a restore brings every message back")
-        ctx.check(all(n <= multiset(before)[folder][h] for h, n in multiset(back)[folder].items()),
-                  f"{folder}: and none of them twice")
-    if multiset(back)["INBOX"] != multiset(before)["INBOX"]:
-        ctx.known(False, "a message the folder held twice comes back twice",
-                  "one copy stayed on the server, so the other was taken as being there")
+    same_mail(ctx, before, box.snapshot(), "after a loss nobody synced, a restore brings the folder back, "
+              "a message it held twice twice")
 
     # The loss is synced first: the default restore is the state at the last
     # sync, so only --include-deleted brings the mail back.
@@ -373,11 +355,11 @@ def restore_what_was_lost(ctx: Context):
     archive.run("restore", archive.path, "--from", account, "--include-deleted")
     ctx.equal(set(multiset(box.snapshot())["INBOX"]), set(multiset(before)["INBOX"]),
               "--include-deleted brings back mail whose deletion was synced")
+    once = multiset(box.snapshot())["INBOX"]
+    ctx.check(all(once[h] <= multiset(before)["INBOX"][h] for h in once), "and none of it more often than it was",
+              {h[:8]: n for h, n in once.items() if n > multiset(before)["INBOX"][h]})
     archive.run("restore", archive.path, "--from", account, "--include-deleted")
-    counts = multiset(box.snapshot())["INBOX"]
-    ctx.check(all(counts[h] <= multiset(before)["INBOX"][h] for h in counts),
-              "repeating --include-deleted duplicates nothing",
-              {h[:8]: n for h, n in counts.items() if n > multiset(before)["INBOX"][h]})
+    ctx.equal(multiset(box.snapshot())["INBOX"], once, "repeating --include-deleted adds nothing")
 
     # A folder deleted whole.
     box.delete_folder("Sent")
@@ -477,8 +459,9 @@ def export_to_a_mailbox(ctx: Context):
     without_id = {sha256(mail.raw) for mail in mails if mail.message_id is None}
     doubled = {h for counts in got.values() for h, n in counts.items() if n > 1}
     ctx.check(not (doubled - without_id), "mail with a Message-ID is not sent twice", len(doubled - without_id))
-    ctx.known(not (doubled & without_id), "mail without a Message-ID is not sent twice either",
+    ctx.check(not (doubled & without_id), "mail without a Message-ID is not sent twice either",
               f"{len(doubled & without_id)} messages doubled")
+    same_mail(ctx, before, got and target_box.snapshot(), "after a second export the mailbox holds the same mail")
     ctx.equal((archive.hashes(), archive.locations(account)), state, "the archive is as it was")
     archive.run("export-imap", archive.path, *where, "--into", "Kopija/2026", "--folder", "Sent", "--account", account)
     ctx.equal(multiset(target_box.snapshot()).get("Kopija/2026/Sent"), multiset(before)["Sent"],
@@ -682,8 +665,8 @@ def a_restore_is_interrupted(ctx: Context):
         ctx.log(f"restore cut after {cut} bytes ended with {ran.code}")
         doubled |= {h for f, c in multiset(target_box.snapshot()).items() for h, n in c.items()
                     if n > multiset(before)[f][h]}
-        ctx.check(not (doubled - without_id), f"no mail with a Message-ID is doubled after a restore cut at {cut}",
-                  len(doubled - without_id))
+        ctx.check(not doubled, f"nothing is there twice after a restore cut at {cut}",
+                  f"{len(doubled)}, of them without a Message-ID {len(doubled & without_id)}")
     proxy.set()
     for number in range(4):
         process = archive.start("restore", archive.path, "--from", source, "--to", target)
@@ -692,15 +675,7 @@ def a_restore_is_interrupted(ctx: Context):
         process.wait()
         sound(ctx, archive, f"after restore kill {number + 1}")
     archive.run("restore", archive.path, "--from", source, "--to", target)
-    after = target_box.snapshot()
-    for folder in ("INBOX", "Sent"):
-        ctx.equal(set(multiset(after)[folder]), set(multiset(before)[folder]),
-                  f"{folder}: after the interruptions every message is there")
-    doubled = {h for f, c in multiset(after).items() for h, n in c.items() if n > multiset(before)[f][h]}
-    ctx.check(not (doubled - without_id), "no mail with a Message-ID is there twice", len(doubled - without_id))
-    if doubled:
-        ctx.known(False, "no mail without a Message-ID is there twice either",
-                  f"{len(doubled)} doubled: the server took the message, the answer never arrived")
+    same_mail(ctx, before, target_box.snapshot(), "after the interruptions the mailbox holds the same mail, once")
 
 
 @scenario
@@ -831,3 +806,51 @@ def a_large_mailbox(ctx: Context):
               f"{ran.seconds:.1f} s, {ran.out.strip()}")
     sound(ctx, archive)
     ctx.equal(len(archive.hashes()), 20000, "all of them are archived")
+
+
+@scenario
+def a_folder_leaves_the_server(ctx: Context):
+    """A folder deleted or renamed on the server is no error; its mail stays
+    and can be put back."""
+    user = ctx.user()
+    box = ctx.mailbox(user)
+    for name in ("Projekt", "Stari naziv"):
+        box.create(name)
+    fill(box, corpus.simple(ctx.seed, 18), ["INBOX", "Projekt", "Stari naziv"])
+    archive = ctx.archive()
+    account = archive.add_account(user)
+    archive.take_all(account)
+    archive.sync()
+    before = box.snapshot()
+    stored = archive.hashes()
+
+    box.delete_folder("Projekt")
+    box.rename("Stari naziv", "Novi naziv")
+    ran = archive.sync()
+    ctx.check(ran.text.count("no longer on the server") == 2, "the sync says once which folders left", ran.text[-400:])
+    ctx.equal(archive.hashes(), stored, "everything archived stays")
+    mirror(ctx, archive, account, box, "after the folders left")
+    ran = archive.sync()
+    ctx.check("no longer on the server" not in ran.text and ran.code == 0, "the next sync has nothing to say about it",
+              ran.text[-300:])
+    info = archive.run("info", archive.path).out
+    ctx.check(info.count("no longer on the server") == 2, "info marks the folders that left", info)
+
+    # The renamed folder is a new one to decide about; approving it stores
+    # nothing twice.
+    entry = archive.locations(account).get("Novi naziv")
+    ctx.check(entry is not None and not entry["selected"], "the new name waits for a decision", entry)
+    archive.run("select", archive.path, account, "Novi naziv")
+    archive.sync()
+    ctx.equal(archive.hashes(), stored, "mail under the new name is the mail already stored")
+    mirror(ctx, archive, account, box, "after approving the new name")
+
+    # The default restore is the state at the last sync: the folder is gone.
+    archive.run("restore", archive.path, "--from", account)
+    ctx.check("Projekt" not in box.folders(), "a restore of the last synced state does not bring the folder back")
+    archive.run("restore", archive.path, "--from", account, "--include-deleted", "--folder", "Projekt")
+    same_mail(ctx, before, box.snapshot(), "--include-deleted puts the folder back with its mail", folders={"Projekt"})
+    archive.sync()
+    mirror(ctx, archive, account, box, "after the folder came back")
+    ctx.equal(archive.hashes(), stored, "and nothing is stored twice")
+    sound(ctx, archive)

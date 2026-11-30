@@ -822,7 +822,7 @@ fn pending_folders(archive: &Archive) -> Vec<PendingFolder> {
     let mut pending = Vec::new();
     for account in archive.accounts().unwrap_or_default() {
         for folder in archive.folders(account.id).unwrap_or_default() {
-            if !folder.decided {
+            if !folder.decided && folder.gone_at.is_none() {
                 pending.push(PendingFolder {
                     id: folder.id,
                     label: format!(
@@ -3108,7 +3108,7 @@ fn account_folders(archive: &Archive, account: i64) -> Vec<FolderNode> {
                 .unwrap_or(0);
             // A folder that is neither archived nor has anything in the
             // archive would only be clutter.
-            (messages > 0 || folder.selected).then(|| FolderInfo {
+            (messages > 0 || (folder.selected && folder.gone_at.is_none())).then(|| FolderInfo {
                 id: folder.id,
                 shown: imap::display_name(&folder.path),
                 path: folder.path,

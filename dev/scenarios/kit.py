@@ -360,9 +360,11 @@ class Archive:
     def locations(self, account: int) -> dict[str, list[dict]]:
         """Per folder path, what the archive knows of it."""
         with self.db() as db:
-            folders = {row[0]: {"path": row[1], "selected": row[2], "uidvalidity": row[3], "rows": []}
+            folders = {row[0]: {"path": row[1], "selected": row[2], "uidvalidity": row[3], "gone": row[4],
+                                "rows": []}
                        for row in db.execute(
-                           "SELECT id, path, selected, uidvalidity FROM folders WHERE account_id = ?", (account,))}
+                           "SELECT id, path, selected, uidvalidity, gone_at FROM folders WHERE account_id = ?",
+                           (account,))}
             for folder, validity, uid, digest, flags, date, gone in db.execute(
                     "SELECT folder_id, uidvalidity, uid, hex(message_hash), flags, internal_date, gone_at "
                     "FROM locations WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?)", (account,)):
@@ -377,7 +379,7 @@ class Archive:
     def last_run(self, account: int) -> dict:
         with self.db() as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM sync_runs WHERE account_id = ? ORDER BY started_at DESC, finished_at DESC",
+            row = db.execute("SELECT * FROM sync_log WHERE account_id = ? ORDER BY id DESC",
                              (account,)).fetchone()
             return dict(row) if row else {}
 
@@ -482,7 +484,16 @@ def mirror(ctx: Context, archive: Archive, account: int, box: Mailbox, what: str
     known = archive.locations(account)
     label = f" ({what})" if what else ""
     for path, entry in sorted(known.items()):
-        if not entry["selected"] or path not in server or (only is not None and path not in only):
+        if only is not None and path not in only:
+            continue
+        ctx.equal(entry["gone"] is not None, path not in server,
+                  f"{path}: the archive knows whether the server still has the folder{label}")
+        if path not in server:
+            live = [row["uid"] for row in entry["rows"] if row["gone"] is None]
+            ctx.check(not live, f"{path}: mail of a folder that left the server is marked as gone from it{label}",
+                      live[:10])
+            continue
+        if not entry["selected"]:
             continue
         live = {row["uid"]: row for row in entry["rows"]
                 if row["gone"] is None and row["uidvalidity"] == entry["uidvalidity"]}

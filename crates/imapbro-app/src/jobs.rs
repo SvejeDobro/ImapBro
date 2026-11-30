@@ -758,20 +758,12 @@ fn run_refresh_folders(dir: PathBuf, account: i64) -> Result<usize, String> {
     let known = archive
         .folders(account.id)
         .map_err(|error| error_chain(&error))?;
-    let mut new = 0;
-    for folder in &listed {
-        if !known.iter().any(|known| known.path == folder.name) {
-            new += 1;
-        }
-        archive
-            .see_folder(
-                account.id,
-                &folder.name,
-                folder.delimiter.as_deref(),
-                folder.special_use,
-            )
-            .map_err(|error| error_chain(&error))?;
-    }
+    let new = listed
+        .iter()
+        .filter(|folder| !known.iter().any(|known| known.path == folder.name))
+        .count();
+    // Also marks the folders the server no longer has.
+    sync::record_folders(&mut archive, account.id, &listed).map_err(|error| error_chain(&error))?;
     Ok(new)
 }
 
@@ -1388,8 +1380,6 @@ pub struct MailboxRow {
     pub to_send: u64,
     pub bytes: u64,
     pub already_there: u64,
-    /// Messages that are sent although they may be there: nothing tells.
-    pub without_id: u64,
 }
 
 /// What an export to a mailbox has to say while it runs.
@@ -1526,7 +1516,6 @@ fn run_export_mailbox(
                 to_send: folder.messages.len() as u64,
                 bytes: folder.bytes(),
                 already_there: folder.already_there,
-                without_id: folder.without_id,
             })
             .collect();
         let total: u64 = rows.iter().map(|row| row.to_send).sum();

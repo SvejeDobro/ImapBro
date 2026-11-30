@@ -88,6 +88,9 @@ pub struct AccountsView {
     saved: BTreeSet<i64>,
     /// Folders of the account nobody has decided about yet.
     undecided: BTreeSet<i64>,
+    /// Folders that are no longer on the server. They are listed for the
+    /// mail archived from them and have nothing to tick.
+    gone: BTreeSet<i64>,
     name: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
@@ -261,6 +264,7 @@ impl AccountsView {
             ticked: BTreeSet::new(),
             saved: BTreeSet::new(),
             undecided: BTreeSet::new(),
+            gone: BTreeSet::new(),
             name,
             username,
             password,
@@ -311,7 +315,12 @@ impl AccountsView {
             .collect();
         self.undecided = folders
             .iter()
-            .filter(|folder| !folder.decided)
+            .filter(|folder| !folder.decided && folder.gone_at.is_none())
+            .map(|folder| folder.id)
+            .collect();
+        self.gone = folders
+            .iter()
+            .filter(|folder| folder.gone_at.is_some())
             .map(|folder| folder.id)
             .collect();
         if !keep_ticks {
@@ -321,18 +330,23 @@ impl AccountsView {
         self.nodes = folders::arrange(
             folders
                 .into_iter()
-                .map(|folder| FolderInfo {
-                    id: folder.id,
-                    messages: archive
+                .filter_map(|folder| {
+                    let messages = archive
                         .count(&Query {
                             folder: Some(folder.id),
                             ..Query::default()
                         })
-                        .unwrap_or(0),
-                    shown: imap::display_name(&folder.path),
-                    path: folder.path,
-                    delimiter: folder.delimiter,
-                    special_use: folder.special_use,
+                        .unwrap_or(0);
+                    // A folder that left the server with nothing archived
+                    // from it has nothing to show.
+                    (folder.gone_at.is_none() || messages > 0).then(|| FolderInfo {
+                        id: folder.id,
+                        messages,
+                        shown: imap::display_name(&folder.path),
+                        path: folder.path,
+                        delimiter: folder.delimiter,
+                        special_use: folder.special_use,
+                    })
                 })
                 .collect(),
         );
@@ -960,6 +974,8 @@ impl AccountsView {
                 // The folders of a local account are only listed: there is
                 // no sync for a tick to switch on or off.
                 _ if !ticks => row,
+                // Nor is there one for a folder the server no longer has.
+                Some(id) if self.gone.contains(&id) => row.child(div().w(px(16.)).flex_none()),
                 Some(id) => row.child(
                     Checkbox::new(SharedString::from(format!("tick-{index}")))
                         .checked(self.ticked.contains(&id))
@@ -983,6 +999,15 @@ impl AccountsView {
                         .bg(cx.theme().yellow.opacity(0.25))
                         .text_xs()
                         .child(t!("new")),
+                );
+            }
+            if node.id.is_some_and(|id| self.gone.contains(&id)) {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("not on the server")),
                 );
             }
             row.child(div().flex_none().child(if node.messages > 0 {

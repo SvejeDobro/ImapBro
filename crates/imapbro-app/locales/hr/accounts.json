@@ -88,6 +88,7 @@
   "messages only in this account: {count}": "poruka samo u ovom računu: {count}",
   "name@example.com": "ime@primjer.hr",
   "new": "nova",
+  "not on the server": "nema je na poslužitelju",
   "no encryption": "bez šifriranja",
   "{ticked} of {total}": "{ticked} od {total}"
 }

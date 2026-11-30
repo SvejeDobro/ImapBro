@@ -167,6 +167,33 @@ const MIGRATIONS: &[&str] = &[
         hash BLOB PRIMARY KEY
     ) WITHOUT ROWID;
 ",
+    "
+    -- When a sync found that the folder is no longer on the server. The
+    -- folder and what was archived from it stay.
+    ALTER TABLE folders ADD COLUMN gone_at INTEGER;
+
+    -- The log of syncs had one line per account and second, so a sync that
+    -- began in the same second as another took its line. Every sync has a
+    -- line of its own now, in the order they ended.
+    CREATE TABLE sync_log (
+        id             INTEGER PRIMARY KEY,
+        account_id     INTEGER NOT NULL,
+        started_at     INTEGER NOT NULL,
+        finished_at    INTEGER NOT NULL,
+        fetched        INTEGER NOT NULL,
+        flags_changed  INTEGER NOT NULL,
+        gone           INTEGER NOT NULL,
+        failed_folders INTEGER NOT NULL,
+        cancelled      INTEGER NOT NULL,
+        error          TEXT
+    );
+    INSERT INTO sync_log (account_id, started_at, finished_at, fetched, flags_changed, gone,
+                          failed_folders, cancelled, error)
+        SELECT account_id, started_at, finished_at, fetched, flags_changed, gone,
+               failed_folders, cancelled, error
+        FROM sync_runs ORDER BY finished_at, started_at, account_id;
+    DROP TABLE sync_runs;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -394,6 +421,11 @@ pub enum Event {
         cancelled: bool,
         error: Option<String>,
     },
+    /// A sync found that the folder is no longer on the server: deleted
+    /// there, or renamed, which looks the same. Every message in it is gone
+    /// from the server with it, and stays archived. A later `FolderSeen`
+    /// means the server has a folder of that name again.
+    FolderGone { folder_id: i64, at: i64 },
 }
 
 #[derive(Serialize)]
@@ -491,6 +523,9 @@ pub struct Folder {
     pub uidvalidity: Option<u32>,
     /// Highest UID archived under the current UIDVALIDITY.
     pub last_uid: u32,
+    /// When a sync found the folder missing from the server; `None` while
+    /// the server has it. What was archived from it stays either way.
+    pub gone_at: Option<i64>,
 }
 
 /// One place a message is or was: a UID in a folder.
@@ -1052,7 +1087,7 @@ impl Archive {
         let known = self
             .db
             .query_row(
-                "SELECT id, delimiter, special_use FROM folders
+                "SELECT id, delimiter, special_use, gone_at FROM folders
                  WHERE account_id = ?1 AND path = ?2",
                 params![account_id, path],
                 |row| {
@@ -1060,12 +1095,14 @@ impl Archive {
                         row.get::<_, i64>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
                     ))
                 },
             )
             .optional()?;
         let id = match known {
-            Some((id, known_delimiter, known_special_use))
+            // A folder that had left the server is said to be back.
+            Some((id, known_delimiter, known_special_use, None))
                 if known_delimiter.as_deref() == delimiter
                     && known_special_use.as_deref() == special_use =>
             {
@@ -1084,6 +1121,21 @@ impl Archive {
         });
         self.commit(batch)?;
         Ok(id)
+    }
+
+    /// Records that a folder is no longer on the server, and with it every
+    /// message that was in it. Returns how many messages that was. Nothing
+    /// leaves the archive.
+    pub fn folder_left_server(&mut self, folder_id: i64, at: i64) -> Result<u64> {
+        let live: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM locations WHERE folder_id = ?1 AND gone_at IS NULL",
+            [folder_id],
+            |row| row.get(0),
+        )?;
+        let mut batch = Batch::new();
+        batch.push(Event::FolderGone { folder_id, at });
+        self.commit(batch)?;
+        Ok(live as u64)
     }
 
     /// Remembers a server certificate to trust for an account, or with
@@ -1116,7 +1168,7 @@ impl Archive {
         let mut statement = self.db.prepare(
             "SELECT account_id, started_at, finished_at, fetched, flags_changed, gone,
                     failed_folders, cancelled, error
-             FROM sync_runs ORDER BY started_at DESC, account_id DESC LIMIT ?1",
+             FROM sync_log ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
             Ok(SyncRun {
@@ -1230,6 +1282,22 @@ impl Archive {
     /// The messages of a folder that fall in `scope`, each once, oldest
     /// first. Messages whose content was lost to disk damage are left out.
     pub fn restorable(&self, folder_id: i64, scope: Scope) -> Result<Vec<RestoreItem>> {
+        let mut seen = HashSet::new();
+        let mut items = self.copies(folder_id, scope)?;
+        // Of several copies the newest tells the flags; they are oldest
+        // first, so the last of each is kept.
+        items.reverse();
+        items.retain(|item| seen.insert(item.hash));
+        items.reverse();
+        Ok(items)
+    }
+
+    /// The messages of a folder that fall in `scope`, oldest first, each as
+    /// many times as the folder held it at once: a message the folder had
+    /// twice is here twice. With `Scope::Everything`, a message that is no
+    /// longer in the folder is here once, however many places it has been
+    /// seen in over time, and not at all if the folder still has it.
+    pub fn copies(&self, folder_id: i64, scope: Scope) -> Result<Vec<RestoreItem>> {
         let (condition, at) = match scope {
             Scope::Current => ("l.gone_at IS NULL AND ?2 = ?2", 0),
             Scope::At(at) => (
@@ -1238,27 +1306,32 @@ impl Archive {
             ),
             Scope::Everything => ("?2 = ?2", 0),
         };
-        // Of several locations of one message, the newest tells its flags.
+        // What is in the folder comes first, then what has left it, the
+        // newest place first: of the places a message has left, only the
+        // newest counts, and none if the folder has the message.
         let mut statement = self.db.prepare(&format!(
-            "SELECT l.message_hash, l.flags, l.internal_date, m.size
+            "SELECT l.message_hash, l.flags, l.internal_date, m.size, l.gone_at IS NULL
              FROM locations l JOIN messages m ON m.hash = l.message_hash
              WHERE l.folder_id = ?1 AND {condition}
-             ORDER BY l.uidvalidity DESC, l.uid DESC"
+             ORDER BY l.gone_at IS NULL DESC, l.uidvalidity DESC, l.uid DESC"
         ))?;
         let rows = statement.query_map(params![folder_id, at], |row| {
             let flags: String = row.get(1)?;
-            Ok(RestoreItem {
+            let item = RestoreItem {
                 hash: ContentHash::from_bytes(row.get(0)?),
                 flags: flags.split_whitespace().map(str::to_owned).collect(),
                 internal_date: row.get(2)?,
                 size: row.get::<_, i64>(3)? as u64,
-            })
+            };
+            Ok((item, row.get::<_, bool>(4)?))
         })?;
+        let everything = matches!(scope, Scope::Everything);
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         for row in rows {
-            let item = row?;
-            if seen.insert(item.hash) {
+            let (item, in_folder) = row?;
+            let first = seen.insert(item.hash);
+            if first || (in_folder || !everything) {
                 items.push(item);
             }
         }
@@ -1417,7 +1490,7 @@ impl Archive {
     pub fn folders(&self, account_id: i64) -> Result<Vec<Folder>> {
         let mut statement = self.db.prepare(
             "SELECT id, account_id, path, delimiter, special_use, selected, uidvalidity, last_uid,
-                    decided
+                    decided, gone_at
              FROM folders WHERE account_id = ?1 ORDER BY path",
         )?;
         let rows = statement.query_map([account_id], |row| {
@@ -1431,6 +1504,7 @@ impl Archive {
                 uidvalidity: row.get(6)?,
                 last_uid: row.get(7)?,
                 decided: row.get(8)?,
+                gone_at: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1668,7 +1742,8 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                  ON CONFLICT (id) DO UPDATE SET
                     path = excluded.path,
                     delimiter = excluded.delimiter,
-                    special_use = excluded.special_use",
+                    special_use = excluded.special_use,
+                    gone_at = NULL",
                 params![id, account_id, path, delimiter, special_use],
             )?;
         }
@@ -1847,7 +1922,7 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
             )?;
             db.execute("DELETE FROM folders WHERE account_id = ?1", [id])?;
             db.execute("DELETE FROM restores WHERE account_id = ?1", [id])?;
-            db.execute("DELETE FROM sync_runs WHERE account_id = ?1", [id])?;
+            db.execute("DELETE FROM sync_log WHERE account_id = ?1", [id])?;
             db.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         }
         Event::SyncFinished {
@@ -1862,7 +1937,7 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
             error,
         } => {
             db.execute(
-                "INSERT OR REPLACE INTO sync_runs
+                "INSERT INTO sync_log
                     (account_id, started_at, finished_at, fetched, flags_changed, gone,
                      failed_folders, cancelled, error)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1877,6 +1952,16 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                     cancelled,
                     error
                 ],
+            )?;
+        }
+        Event::FolderGone { folder_id, at } => {
+            db.execute(
+                "UPDATE locations SET gone_at = ?2 WHERE folder_id = ?1 AND gone_at IS NULL",
+                params![folder_id, at],
+            )?;
+            db.execute(
+                "UPDATE folders SET gone_at = ?2 WHERE id = ?1",
+                params![folder_id, at],
             )?;
         }
     }
@@ -2676,6 +2761,186 @@ mod tests {
 
         let rebuilt = Archive::rebuild(dir.path()).unwrap();
         assert_eq!(rebuilt.sync_runs(10).unwrap(), log);
+    }
+
+    #[test]
+    fn a_folder_gives_back_as_many_copies_of_a_message_as_it_held_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, _) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        let c = batch.add_message(b"Subject: treca\r\n\r\nc\r\n".to_vec());
+        // A was in the folder at two places, one after the other, and has
+        // left both. B is in it twice. C left it once and is in it again.
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(seen(inbox, 2, a, &[], 300));
+        batch.push(seen(inbox, 3, b, &[], 200));
+        batch.push(seen(inbox, 4, b, &["\\Seen"], 200));
+        batch.push(seen(inbox, 5, c, &[], 200));
+        batch.push(seen(inbox, 6, c, &[], 400));
+        for (uid, at) in [(1, 250), (2, 350), (5, 350)] {
+            batch.push(Event::LocationGone {
+                folder_id: inbox,
+                uidvalidity: 7,
+                uid,
+                at,
+            });
+        }
+        archive.commit(batch).unwrap();
+
+        let hashes = |items: Vec<RestoreItem>| -> Vec<ContentHash> {
+            items.into_iter().map(|item| item.hash).collect()
+        };
+        assert_eq!(
+            hashes(archive.copies(inbox, Scope::Current).unwrap()),
+            vec![b, b, c]
+        );
+        assert_eq!(
+            hashes(archive.copies(inbox, Scope::Everything).unwrap()),
+            vec![a, b, b, c]
+        );
+        assert_eq!(
+            hashes(archive.copies(inbox, Scope::At(220)).unwrap()),
+            vec![a, b, b, c]
+        );
+        assert_eq!(
+            hashes(archive.restorable(inbox, Scope::Everything).unwrap()),
+            vec![a, b, c]
+        );
+        // Of two copies, the newer place tells the flags.
+        let current = archive.restorable(inbox, Scope::Current).unwrap();
+        assert_eq!(current[0].flags, vec!["\\Seen".to_owned()]);
+    }
+
+    #[test]
+    fn syncs_that_began_in_the_same_second_each_keep_their_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, _, _) = archive_with_folders(dir.path());
+        let run = |fetched| SyncRun {
+            account_id: 1,
+            started_at: 100,
+            finished_at: 100,
+            fetched,
+            ..SyncRun::default()
+        };
+        for fetched in [5, 0, 3] {
+            archive.record_sync(&run(fetched)).unwrap();
+        }
+        let log = vec![run(3), run(0), run(5)];
+        assert_eq!(archive.sync_runs(10).unwrap(), log);
+        drop(archive);
+        assert_eq!(
+            Archive::rebuild(dir.path()).unwrap().sync_runs(10).unwrap(),
+            log
+        );
+    }
+
+    #[test]
+    fn the_sync_log_of_an_older_archive_is_carried_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        // The schema as it was before the log got a line per sync.
+        let old = MIGRATIONS
+            .iter()
+            .position(|migration| migration.contains("CREATE TABLE sync_log"))
+            .unwrap();
+        let db = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..old] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.pragma_update(None, "user_version", old as i64).unwrap();
+        db.execute_batch(
+            "INSERT INTO sync_runs VALUES (1, 200, 230, 4, 0, 0, 0, 0, NULL);
+             INSERT INTO sync_runs VALUES (1, 100, 130, 7, 2, 1, 1, 0, 'nije išlo');
+             INSERT INTO sync_runs VALUES (2, 100, 110, 1, 0, 0, 0, 1, NULL);",
+        )
+        .unwrap();
+        drop(db);
+
+        let db = open_db(&path).unwrap();
+        let rows: Vec<(i64, i64, i64, Option<String>)> = db
+            .prepare("SELECT account_id, started_at, fetched, error FROM sync_log ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (2, 100, 1, None),
+                (1, 100, 7, Some("nije išlo".to_owned())),
+                (1, 200, 4, None),
+            ]
+        );
+        let gone_at: Option<i64> = db
+            .query_row("SELECT MAX(gone_at) FROM folders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(gone_at, None);
+    }
+
+    #[test]
+    fn a_folder_that_left_the_server_keeps_its_mail_and_can_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, inbox, sent) = archive_with_folders(dir.path());
+        let mut batch = Batch::new();
+        let a = batch.add_message(MESSAGE_A.to_vec());
+        let b = batch.add_message(MESSAGE_B.to_vec());
+        batch.push(seen(sent, 1, a, &[], 200));
+        batch.push(seen(sent, 2, b, &["\\Seen"], 200));
+        batch.push(seen(inbox, 1, a, &[], 200));
+        batch.push(Event::LocationGone {
+            folder_id: sent,
+            uidvalidity: 7,
+            uid: 2,
+            at: 300,
+        });
+        archive.commit(batch).unwrap();
+
+        // Only what was still there leaves with the folder.
+        assert_eq!(archive.folder_left_server(sent, 500).unwrap(), 1);
+        let folder = |archive: &Archive, id: i64| {
+            archive
+                .folders(1)
+                .unwrap()
+                .into_iter()
+                .find(|folder| folder.id == id)
+                .unwrap()
+        };
+        assert_eq!(folder(&archive, sent).gone_at, Some(500));
+        assert!(folder(&archive, sent).selected);
+        assert_eq!(folder(&archive, inbox).gone_at, None);
+        let gone: Vec<Option<i64>> = archive
+            .locations(sent)
+            .unwrap()
+            .iter()
+            .map(|location| location.gone_at)
+            .collect();
+        assert_eq!(gone, vec![Some(500), Some(300)]);
+        assert_eq!(archive.locations(inbox).unwrap()[0].gone_at, None);
+        assert_eq!(archive.read_message(&b).unwrap(), MESSAGE_B);
+
+        let folders = archive.folders(1).unwrap();
+        let locations = archive.locations(sent).unwrap();
+        drop(archive);
+        let mut archive = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(archive.folders(1).unwrap(), folders);
+        assert_eq!(archive.locations(sent).unwrap(), locations);
+
+        // The server has a folder of that name again: the same folder, with
+        // nothing in it until a sync looks.
+        let again = archive
+            .see_folder(1, "Poslano", Some("/"), Some("\\Sent"))
+            .unwrap();
+        assert_eq!(again, sent);
+        assert_eq!(folder(&archive, sent).gone_at, None);
+        assert_eq!(archive.locations(sent).unwrap(), locations);
+        drop(archive);
+        let archive = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(folder(&archive, sent).gone_at, None);
     }
 
     #[test]

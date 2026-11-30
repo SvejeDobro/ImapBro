@@ -550,10 +550,15 @@ fn info(dir: &Path) -> Result<ExitCode> {
         );
         for folder in archive.folders(account.id)? {
             println!(
-                "  [{}] {}  (folder {})",
+                "  [{}] {}  (folder {}{})",
                 folder_mark(folder.selected, folder.decided),
                 imap::display_name(&folder.path),
-                folder.id
+                folder.id,
+                if folder.gone_at.is_some() {
+                    ", no longer on the server"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -751,14 +756,7 @@ async fn folders(dir: &Path, account_id: i64, certificates: CertificateCheck) ->
     let mut connection = connect(&account, certificates).await?;
 
     let listed = connection.list_folders().await?;
-    for folder in listed.iter().filter(|folder| folder.selectable) {
-        archive.see_folder(
-            account.id,
-            &folder.name,
-            folder.delimiter.as_deref(),
-            folder.special_use,
-        )?;
-    }
+    let left = sync::record_folders(&mut archive, account.id, &listed)?;
     let known = archive.folders(account.id)?;
     for folder in &listed {
         if !folder.selectable {
@@ -775,6 +773,12 @@ async fn folders(dir: &Path, account_id: i64, certificates: CertificateCheck) ->
             .map(|role| format!("  ({role})"))
             .unwrap_or_default();
         println!("[{mark}] {count:>6}  {}{role}", folder.display_name);
+    }
+    for (folder, messages) in left {
+        println!(
+            "{} is no longer on the server; what was archived from it stays ({messages} messages).",
+            imap::display_name(&folder.path)
+        );
     }
     let _ = connection.logout().await;
     Ok(ExitCode::SUCCESS)
@@ -866,6 +870,11 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
                 imap::display_name(&folder.path),
                 progress.fetched,
                 progress.to_fetch
+            ),
+            Update::FolderFinished { folder, report } if report.left_server => println!(
+                "  {}: no longer on the server; what was archived from it stays ({} messages)",
+                imap::display_name(&folder.path),
+                report.gone
             ),
             Update::FolderFinished { folder, report } => {
                 let rescanned = if report.uidvalidity_changed {
@@ -1309,16 +1318,8 @@ fn export_imap(
             println!("The archive has no messages for this selection.");
         }
         for folder in &plan.folders {
-            let unsure = if folder.without_id > 0 {
-                format!(
-                    ", {} without a Message-ID that may be there twice",
-                    folder.without_id
-                )
-            } else {
-                String::new()
-            };
             println!(
-                "{} -> {}{}: {} to send ({} bytes), {} already there{unsure}",
+                "{} -> {}{}: {} to send ({} bytes), {} already there",
                 folder.source,
                 imap::display_name(&folder.destination),
                 if folder.destination_exists {

@@ -2,7 +2,6 @@
 
 pub mod mutf7;
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io;
 use std::pin::Pin;
@@ -594,10 +593,11 @@ impl Connection {
         }
     }
 
-    /// Message-IDs of the given messages of the open folder. Messages without
-    /// one contribute nothing.
-    pub async fn message_ids(&mut self, uids: &[u32]) -> Result<HashSet<String>> {
-        let mut ids = HashSet::new();
+    /// The Message-ID of each of the given messages of the open folder, or
+    /// `None` for a message that has none. A message that is no longer
+    /// there is left out.
+    pub async fn message_ids(&mut self, uids: &[u32]) -> Result<Vec<(u32, Option<String>)>> {
+        let mut ids = Vec::new();
         for chunk in uids.chunks(500) {
             let fetches: Vec<Fetch> = self
                 .session
@@ -611,7 +611,7 @@ impl Connection {
             ids.extend(
                 fetches
                     .iter()
-                    .filter_map(|fetch| message_id(fetch.header()?)),
+                    .filter_map(|fetch| Some((fetch.uid?, fetch.header().and_then(message_id)))),
             );
         }
         Ok(ids)

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::archive::{Account, ArchiveError, Batch, Event, Folder, SyncRun, now};
-use crate::imap::{Connection, ImapError, Login, RemoteMessage, Server};
+use crate::imap::{Connection, ImapError, Login, RemoteMessage, Server, ServerFolder};
 use crate::search::IndexProgress;
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +68,8 @@ pub struct FolderReport {
     pub vanished: u64,
     /// The sync was told to stop before the folder was finished.
     pub cancelled: bool,
+    /// The folder is no longer on the server; `gone` counts what was in it.
+    pub left_server: bool,
 }
 
 /// How far the download of a folder has got.
@@ -252,17 +254,57 @@ pub async fn sync_archive(
     for account in archive.accounts()? {
         if only.is_none_or(|id| id == account.id) {
             let folders = archive.folders(account.id)?;
-            summary.undecided_folders +=
-                folders.iter().filter(|folder| !folder.decided).count() as u64;
+            summary.undecided_folders += folders
+                .iter()
+                .filter(|folder| !folder.decided && folder.gone_at.is_none())
+                .count() as u64;
         }
     }
     Ok(summary)
 }
 
+/// Brings the archive's list of an account's folders in step with what the
+/// server lists: folders it did not know are recorded (and stay undecided),
+/// and folders the server no longer has are marked as gone from it, with
+/// the mail that was in them. Returns the folders that have just left, each
+/// with the number of messages that left with it.
+///
+/// A folder renamed on the server is, to IMAP, one that left and another
+/// that appeared.
+pub fn record_folders(
+    archive: &mut Archive,
+    account_id: i64,
+    listed: &[ServerFolder],
+) -> Result<Vec<(Folder, u64)>, ArchiveError> {
+    for folder in listed.iter().filter(|folder| folder.selectable) {
+        archive.see_folder(
+            account_id,
+            &folder.name,
+            folder.delimiter.as_deref(),
+            folder.special_use,
+        )?;
+    }
+    let at = now();
+    let mut left = Vec::new();
+    for mut folder in archive.folders(account_id)? {
+        let there = listed
+            .iter()
+            .any(|listed| listed.selectable && listed.name == folder.path);
+        if !there && folder.gone_at.is_none() {
+            let messages = archive.folder_left_server(folder.id, at)?;
+            folder.gone_at = Some(at);
+            left.push((folder, messages));
+        }
+    }
+    Ok(left)
+}
+
 /// Syncs every selected folder of an account.
 ///
-/// The folder list is refreshed from the server first. A folder that fails
-/// does not stop the others; its error is in its outcome.
+/// The folder list is refreshed from the server first. A folder that is no
+/// longer there is not a failure: it is marked as gone from the server and
+/// reported once, when that is found. A folder that fails does not stop the
+/// others; its error is in its outcome.
 pub async fn sync_account(
     archive: &mut Archive,
     connection: &mut Connection,
@@ -270,20 +312,23 @@ pub async fn sync_account(
     options: &SyncOptions,
     progress: &mut dyn FnMut(&Folder, Progress),
 ) -> Result<Vec<FolderOutcome>, SyncError> {
-    for listed in connection.list_folders().await? {
-        if listed.selectable {
-            archive.see_folder(
-                account_id,
-                &listed.name,
-                listed.delimiter.as_deref(),
-                listed.special_use,
-            )?;
+    let listed = connection.list_folders().await?;
+    let mut outcomes = Vec::new();
+    for (folder, messages) in record_folders(archive, account_id, &listed)? {
+        if folder.selected {
+            let report = FolderReport {
+                gone: messages,
+                left_server: true,
+                ..FolderReport::default()
+            };
+            outcomes.push(FolderOutcome {
+                folder,
+                result: Ok(report),
+            });
         }
     }
-
-    let mut outcomes = Vec::new();
     for folder in archive.folders(account_id)? {
-        if !folder.selected {
+        if !folder.selected || folder.gone_at.is_some() {
             continue;
         }
         if options.cancelled() {
@@ -821,6 +866,97 @@ mod dovecot_tests {
         assert_eq!(stats.messages, 1);
         assert_eq!(stats.locations, 2);
         assert!(fixture.archive.packs().verify().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn a_folder_that_left_the_server_is_no_failure_and_is_archived_again_if_it_returns() {
+        let mut fixture = Fixture::new("sync-folder-gone").await;
+        fixture.connection.create_folder("Projekt").await.unwrap();
+        fixture.connection.create_folder("Nikad").await.unwrap();
+        let (one, two) = (message("prva u projektu"), message("druga u projektu"));
+        fixture.append("Projekt", &[], &one).await;
+        fixture.append("Projekt", &["\\Seen"], &two).await;
+        fixture.append("INBOX", &[], &message("u sandučiću")).await;
+        fixture.select(&["INBOX", "Projekt"]).await;
+        let sync = async |fixture: &mut Fixture| {
+            sync_account(
+                &mut fixture.archive,
+                &mut fixture.connection,
+                fixture.account,
+                &SyncOptions::default(),
+                &mut |_, _| {},
+            )
+            .await
+            .unwrap()
+        };
+        sync(&mut fixture).await;
+        let project = fixture.folder("Projekt");
+        let before = fixture.archive.locations(project.id).unwrap();
+        assert_eq!(before.len(), 2);
+
+        // The server drops a connection whose open folder is deleted.
+        fixture.connection.examine("INBOX").await.unwrap();
+        for name in ["Projekt", "Nikad"] {
+            fixture.connection.session.delete(name).await.unwrap();
+        }
+        let outcomes = sync(&mut fixture).await;
+        let left: Vec<(&str, FolderReport)> = outcomes
+            .iter()
+            .filter_map(|outcome| {
+                let report = *outcome.result.as_ref().unwrap();
+                report
+                    .left_server
+                    .then_some((outcome.folder.path.as_str(), report))
+            })
+            .collect();
+        // Said once, for the folder that was archived; the other only stops
+        // waiting for a decision.
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].0, left[0].1.gone), ("Projekt", 2));
+        assert!(fixture.folder("Projekt").gone_at.is_some());
+        assert!(fixture.folder("Nikad").gone_at.is_some());
+        assert!(
+            fixture
+                .archive
+                .locations(project.id)
+                .unwrap()
+                .iter()
+                .all(|location| location.gone_at.is_some())
+        );
+        assert_eq!(fixture.archive.stats().unwrap().messages, 3);
+
+        // The next sync has nothing to say about it.
+        let outcomes = sync(&mut fixture).await;
+        let synced: Vec<&str> = outcomes
+            .iter()
+            .map(|outcome| outcome.folder.path.as_str())
+            .collect();
+        assert_eq!(synced, vec!["INBOX"]);
+
+        // A folder of that name is made again: it is the archived folder,
+        // and what is in it now is archived without asking again.
+        fixture.connection.create_folder("Projekt").await.unwrap();
+        fixture.append("Projekt", &[], &one).await;
+        let outcomes = sync(&mut fixture).await;
+        let report = outcomes
+            .iter()
+            .find(|outcome| outcome.folder.path == "Projekt")
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!((report.fetched, report.left_server), (1, false));
+        assert_eq!(fixture.folder("Projekt").gone_at, None);
+        let live = fixture
+            .archive
+            .locations(project.id)
+            .unwrap()
+            .iter()
+            .filter(|location| location.gone_at.is_none())
+            .count();
+        assert_eq!(live, 1);
+        assert_eq!(fixture.archive.stats().unwrap().messages, 3);
     }
 
     #[tokio::test]

@@ -147,14 +147,30 @@ backslash escapes inside a heredoc do not survive.
   CONDSTORE/QRESYNC may later make the listing cheaper but never replaces it.
 - Folders are opened with EXAMINE and messages fetched with `BODY.PEEK[]`; a
   sync must not change anything on the server.
+- A connection that stays silent for five minutes while something is awaited
+  is given up (`imap::Watched`), so a server that went away without closing
+  it cannot hold a sync or a restore for ever.
+- A folder the server no longer lists has left it (`Event::FolderGone`,
+  `sync::record_folders`): deleted there, or renamed, which to IMAP is one
+  folder gone and another appeared. That is not a failed sync. The folder
+  keeps its mail, its locations are marked gone as for mail deleted on the
+  server, a sync says so once and then passes it by, and it stops waiting
+  for a decision. If the server lists the name again it is the same folder,
+  archived or not as it was. The new name of a renamed folder is a new
+  folder for the user to approve; its mail is stored once either way.
 - A message deleted on the server stays in the archive. Locations carry
   `first_seen_at` / `gone_at` so restore can target a point in time; the
   default restore is the state at the last sync.
 - Restore is planned, then executed; the plan is the dry run. A message is
   already in a destination folder if the restore log put it at a UID that still
-  exists, if a sync saw it at a UID that still exists, or (for mail the archive
-  knows nothing about) if the Message-ID matches. Never trust the log alone:
-  the user may have deleted what was restored.
+  exists, if a sync saw it at a UID that still exists, or, for mail the archive
+  knows nothing about, if the Message-ID matches or, where there is none, the
+  bytes do (compared only for messages of the same size). Never trust the log
+  alone: the user may have deleted what was restored. Each message at the
+  destination answers for one wanted message (`restore::Held`), the one with
+  its flags first: a folder that held a message twice gets it back twice
+  (`Archive::copies`), and two messages with one Message-ID both arrive. An
+  export to a mailbox follows the same rules.
 - Restore appends oldest first, keeps flags and INTERNALDATE, drops `\Deleted`,
   and maps folders by explicit mapping, then SPECIAL-USE role, then name
   (translating separator and the `INBOX.` prefix).
@@ -262,7 +278,8 @@ backslash escapes inside a heredoc do not survive.
   sends only the address's domain: to the domain's own autoconfig, to
   Mozilla's provider list, and as connection attempts to `imap.`/`mail.`.
 - Every sync of an account ends with `Event::SyncFinished`, well or badly;
-  the `sync_runs` table is the log the app shows (`log_view.rs`). It is a
+  the `sync_log` table, a line per sync, is the log the app shows
+  (`log_view.rs`). It is a
   record for the user only: nothing reads it to decide anything.
 - Moving an archive (`jobs::spawn_move_archive`) never works on the original:
   `Archive::copy_to` copies the packs and writes the database with `VACUUM

@@ -32,7 +32,6 @@
   "Last export: {time}. {result}": "Zadnji izvoz: {time}. {result}",
   "Leave empty to use the saved password.": "Ostavite prazno za spremljenu lozinku.",
   "Marked messages ({count})": "Označene poruke ({count})",
-  "Messages without a Message-ID: {count}. Nothing tells whether the mailbox already has them, so they are sent and may be there twice.": "Poruka bez zaglavlja Message-ID: {count}. Ne može se znati ima li ih sandučić već, pa se šalju i mogu se tamo naći dvaput.",
   "New destination": "Novo odredište",
   "No password is saved for this mailbox; enter it.": "Za ovaj sandučić nema spremljene lozinke; upišite je.",
   "No server was found for that address. Enter it by hand; it is usually in the mail provider's instructions.": "Za tu adresu nije pronađen poslužitelj. Upišite ga ručno; obično je u uputama pružatelja pošte.",

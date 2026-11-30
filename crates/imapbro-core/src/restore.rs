@@ -9,7 +9,11 @@
 //!
 //! - restore put it there before and the UID it got then still exists, or
 //! - the archive saw it there during a sync and that UID still exists, or
-//! - a message nobody told the archive about has the same Message-ID.
+//! - a message nobody told the archive about has the same Message-ID, or
+//! - such a message has no Message-ID and is the same, byte for byte.
+//!
+//! Each message the destination holds answers for one message to restore:
+//! a folder that held the same message twice gets it back twice.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +24,196 @@ use crate::{Archive, ContentHash};
 
 /// Messages appended between two commits of the restore log.
 const LOG_EVERY: usize = 25;
+/// Messages downloaded at once to compare them by content.
+const COMPARE_AT_ONCE: usize = 20;
+
+/// What a destination folder holds, as far as that can be told: the
+/// messages the archive knows by their UID, and of the others the
+/// Message-IDs. Others without a Message-ID are compared by content, once
+/// it is known that a message of their size is wanted.
+#[derive(Debug, Default)]
+struct Held {
+    /// For each message known to be there, the flags of each copy.
+    hashes: HashMap<ContentHash, Vec<Vec<String>>>,
+    /// The same for each Message-ID of the messages nothing explains.
+    ids: HashMap<String, Vec<Vec<String>>>,
+    /// UID and size of messages that nothing explains and that have no
+    /// Message-ID.
+    nameless: Vec<(u32, u32)>,
+}
+
+impl Held {
+    /// Looks at the folder that is open. `explained` says which message the
+    /// archive knows to be at which UID.
+    async fn look(
+        connection: &mut Connection,
+        explained: &HashMap<u32, ContentHash>,
+    ) -> Result<Self, ImapError> {
+        let mut held = Self::default();
+        let mut strangers = HashMap::new();
+        let mut unexplained = Vec::new();
+        for message in connection.list_messages().await? {
+            match explained.get(&message.uid) {
+                Some(hash) => held
+                    .hashes
+                    .entry(*hash)
+                    .or_default()
+                    .push(lasting(&message.flags)),
+                None => {
+                    unexplained.push(message.uid);
+                    strangers.insert(message.uid, message);
+                }
+            }
+        }
+        for (uid, id) in connection.message_ids(&unexplained).await? {
+            let Some(message) = strangers.get(&uid) else {
+                continue;
+            };
+            match id {
+                Some(id) => held
+                    .ids
+                    .entry(id)
+                    .or_default()
+                    .push(lasting(&message.flags)),
+                None => held.nameless.push((uid, message.size)),
+            }
+        }
+        Ok(held)
+    }
+
+    /// Whether the folder has messages that can only be told by reading
+    /// what is to be sent.
+    fn has_strangers(&self) -> bool {
+        !self.ids.is_empty() || !self.nameless.is_empty()
+    }
+
+    /// Downloads the messages without a Message-ID whose size is one of
+    /// `sizes`, so that they can be told by what they are.
+    async fn compare_by_content(
+        &mut self,
+        connection: &mut Connection,
+        sizes: &HashSet<u64>,
+    ) -> Result<(), ImapError> {
+        let (alike, other): (Vec<_>, Vec<_>) = std::mem::take(&mut self.nameless)
+            .into_iter()
+            .partition(|(_, size)| sizes.contains(&u64::from(*size)));
+        self.nameless = other;
+        let uids: Vec<u32> = alike.iter().map(|(uid, _)| *uid).collect();
+        for chunk in uids.chunks(COMPARE_AT_ONCE) {
+            for message in connection.fetch_messages(chunk).await? {
+                self.hashes
+                    .entry(ContentHash::of(&message.raw))
+                    .or_default()
+                    .push(lasting(&message.flags));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the folder holds a copy of this message with these flags; if
+    /// so, that copy is spoken for and does not answer for another.
+    fn take_alike(&mut self, hash: &ContentHash, id: Option<&str>, flags: &[String]) -> bool {
+        let flags = lasting(flags);
+        let take = |copies: Option<&mut Vec<Vec<String>>>| {
+            let Some(copies) = copies else {
+                return false;
+            };
+            match copies.iter().position(|copy| *copy == flags) {
+                Some(index) => {
+                    copies.swap_remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        take(self.hashes.get_mut(hash)) || id.is_some_and(|id| take(self.ids.get_mut(id)))
+    }
+
+    /// Whether the folder holds this message, whatever its flags; if so,
+    /// that copy is spoken for and does not answer for another.
+    fn take(&mut self, hash: &ContentHash, id: Option<&str>) -> bool {
+        if self
+            .hashes
+            .get_mut(hash)
+            .is_some_and(|copies| copies.pop().is_some())
+        {
+            return true;
+        }
+        id.and_then(|id| self.ids.get_mut(id))
+            .is_some_and(|copies| copies.pop().is_some())
+    }
+}
+
+/// The flags that a restore carries over, in one order.
+fn lasting(flags: &[String]) -> Vec<String> {
+    let mut flags: Vec<String> = flags
+        .iter()
+        .filter(|flag| !matches!(flag.as_str(), "\\Deleted" | "\\Recent"))
+        .cloned()
+        .collect();
+    flags.sort();
+    flags
+}
+
+/// Sorts the messages wanted in a destination folder into those to send and
+/// the number that are there already. `sent_here` are the messages other
+/// source folders already send to that folder; what is sent is added to it.
+async fn settle(
+    archive: &Archive,
+    connection: &mut Connection,
+    mut held: Held,
+    items: Vec<RestoreItem>,
+    sent_here: &mut HashSet<ContentHash>,
+) -> Result<(Vec<RestoreItem>, u64), ImapError> {
+    // The Message-IDs of what is wanted matter only if the folder holds
+    // something the archive cannot place.
+    let ids: Vec<Option<String>> = if held.has_strangers() {
+        items
+            .iter()
+            .map(|item| {
+                archive
+                    .read_message(&item.hash)
+                    .ok()
+                    .and_then(|raw| imap::message_id(&raw))
+            })
+            .collect()
+    } else {
+        vec![None; items.len()]
+    };
+    if !held.nameless.is_empty() {
+        let sizes: HashSet<u64> = items
+            .iter()
+            .zip(&ids)
+            .filter(|(_, id)| id.is_none())
+            .map(|(item, _)| item.size)
+            .collect();
+        held.compare_by_content(connection, &sizes).await?;
+    }
+
+    let sent_before = sent_here.clone();
+    // Where the folder holds a message more than once, each copy there
+    // answers first for the wanted copy that has its flags, so that the
+    // one sent is the one that is missing.
+    let alike: Vec<bool> = items
+        .iter()
+        .zip(&ids)
+        .map(|(item, id)| {
+            !sent_before.contains(&item.hash)
+                && held.take_alike(&item.hash, id.as_deref(), &item.flags)
+        })
+        .collect();
+    let mut messages = Vec::new();
+    let mut already_there = 0;
+    for ((item, id), alike) in items.into_iter().zip(ids).zip(alike) {
+        if alike || sent_before.contains(&item.hash) || held.take(&item.hash, id.as_deref()) {
+            already_there += 1;
+        } else {
+            sent_here.insert(item.hash);
+            messages.push(item);
+        }
+    }
+    Ok((messages, already_there))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreError {
@@ -274,7 +468,7 @@ pub async fn plan(
         if !request.folders.is_empty() && !named {
             continue;
         }
-        let items = archive.restorable(source.id, request.scope)?;
+        let items = archive.copies(source.id, request.scope)?;
         if items.is_empty() && !named {
             continue;
         }
@@ -291,62 +485,28 @@ pub async fn plan(
             .find(|folder| folder.selectable && same_folder(&folder.name, &wanted));
         let destination = existing.map_or(wanted, |folder| folder.name.clone());
 
-        let mut present: HashSet<ContentHash> = HashSet::new();
-        let mut foreign_ids: HashSet<String> = HashSet::new();
+        let mut held = Held::default();
         if existing.is_some() {
             let mailbox = connection.examine(&destination).await?;
             let uidvalidity = mailbox.uid_validity;
-            let uids: Vec<u32> = if mailbox.exists == 0 {
-                Vec::new()
-            } else {
-                connection
-                    .list_messages()
-                    .await?
-                    .iter()
-                    .map(|message| message.uid)
-                    .collect()
-            };
-            let mut explained =
-                archive.restored_by_uid(request.destination_account, &destination, uidvalidity)?;
-            let synced_folder = synced.iter().find(|folder| {
-                folder.path == destination && folder.uidvalidity == Some(uidvalidity)
-            });
-            if let Some(folder) = synced_folder {
-                explained.extend(archive.hashes_by_uid(folder.id, uidvalidity)?);
-            }
-            let mut unexplained = Vec::new();
-            for uid in uids {
-                match explained.get(&uid) {
-                    Some(hash) => {
-                        present.insert(*hash);
-                    }
-                    None => unexplained.push(uid),
+            if mailbox.exists > 0 {
+                let mut explained = archive.restored_by_uid(
+                    request.destination_account,
+                    &destination,
+                    uidvalidity,
+                )?;
+                let synced_folder = synced.iter().find(|folder| {
+                    folder.path == destination && folder.uidvalidity == Some(uidvalidity)
+                });
+                if let Some(folder) = synced_folder {
+                    explained.extend(archive.hashes_by_uid(folder.id, uidvalidity)?);
                 }
-            }
-            if !unexplained.is_empty() {
-                foreign_ids = connection.message_ids(&unexplained).await?;
+                held = Held::look(connection, &explained).await?;
             }
         }
 
-        let taken = planned.entry(destination.clone()).or_default();
-        let mut messages = Vec::new();
-        let mut already_there = 0;
-        for item in items {
-            let there = present.contains(&item.hash)
-                || taken.contains(&item.hash)
-                || (!foreign_ids.is_empty()
-                    && archive
-                        .read_message(&item.hash)
-                        .ok()
-                        .and_then(|raw| imap::message_id(&raw))
-                        .is_some_and(|id| foreign_ids.contains(&id)));
-            if there {
-                already_there += 1;
-            } else {
-                taken.insert(item.hash);
-                messages.push(item);
-            }
-        }
+        let sent_here = planned.entry(destination.clone()).or_default();
+        let (messages, already_there) = settle(archive, connection, held, items, sent_here).await?;
         folders.push(FolderPlan {
             source,
             destination,
@@ -539,10 +699,6 @@ pub struct ExportFolder {
     pub messages: Vec<RestoreItem>,
     /// Messages the destination folder already holds.
     pub already_there: u64,
-    /// Of `messages`, those without a Message-ID. The destination folder has
-    /// mail in it, and without that header there is no telling whether one
-    /// of these is among it; they are sent, and may be there twice then.
-    pub without_id: u64,
 }
 
 impl ExportFolder {
@@ -622,7 +778,7 @@ pub async fn plan_export(
                     }
                     // What the archive holds, mail since deleted on the
                     // server included, as the export to files has it.
-                    let items = archive.restorable(folder.id, Scope::Everything)?;
+                    let items = archive.copies(folder.id, Scope::Everything)?;
                     if !items.is_empty() {
                         chosen.push((account, source_layout.clone(), folder, items));
                     }
@@ -664,49 +820,21 @@ pub async fn plan_export(
             .find(|folder| folder.selectable && same_folder(&folder.name, &wanted));
         let destination = existing.map_or(wanted, |folder| folder.name.clone());
 
-        let mut there: HashSet<String> = HashSet::new();
+        // The archive knows nothing of this mailbox: everything in the
+        // folder is told by its Message-ID, or else by what it is.
+        let mut held = Held::default();
         if existing.is_some() && connection.examine(&destination).await?.exists > 0 {
-            let uids: Vec<u32> = connection
-                .list_messages()
-                .await?
-                .iter()
-                .map(|message| message.uid)
-                .collect();
-            there = connection.message_ids(&uids).await?;
+            held = Held::look(connection, &HashMap::new()).await?;
         }
 
-        let taken = planned.entry(destination.clone()).or_default();
-        let mut messages = Vec::new();
-        let mut already_there = 0;
-        let mut without_id = 0;
-        for item in items {
-            if !taken.insert(item.hash) {
-                // Another source folder already sends it here.
-                already_there += 1;
-            } else if there.is_empty() {
-                messages.push(item);
-            } else {
-                let id = archive
-                    .read_message(&item.hash)
-                    .ok()
-                    .and_then(|raw| imap::message_id(&raw));
-                match id {
-                    Some(id) if there.contains(&id) => already_there += 1,
-                    Some(_) => messages.push(item),
-                    None => {
-                        without_id += 1;
-                        messages.push(item);
-                    }
-                }
-            }
-        }
+        let sent_here = planned.entry(destination.clone()).or_default();
+        let (messages, already_there) = settle(archive, connection, held, items, sent_here).await?;
         folders.push(ExportFolder {
             source,
             destination,
             destination_exists: existing.is_some(),
             messages,
             already_there,
-            without_id,
         });
     }
 
@@ -841,6 +969,7 @@ mod tests {
             decided: true,
             uidvalidity: Some(1),
             last_uid: 0,
+            gone_at: None,
         }
     }
 
@@ -1412,6 +1541,101 @@ mod dovecot_tests {
             plan(&fixture.archive, &mut fixture.destination, &unknown).await,
             Err(RestoreError::UnknownFolder(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the Dovecot test container"]
+    async fn each_message_at_the_destination_answers_for_one_and_is_told_by_content_without_an_id()
+    {
+        let mut fixture = Fixture::new("restore-copies").await;
+        let twin = message("dvaput u mapi");
+        // Two messages without a Message-ID, of the same size.
+        let nameless = b"From: a@example.com\r\nSubject: bez oznake\r\n\r\nprva\r\n".to_vec();
+        let other_nameless = b"From: a@example.com\r\nSubject: bez oznake\r\n\r\ndruga\r\n";
+        let other_nameless = other_nameless[..other_nameless.len() - 3].to_vec();
+        let other_nameless = [other_nameless.as_slice(), b"\r\n"].concat();
+        assert_eq!(nameless.len(), other_nameless.len());
+        // Two versions of a draft: the same Message-ID, different text.
+        let version = |text: &str| {
+            format!("Subject: skica\r\nMessage-ID: <skica@example.com>\r\n\r\n{text}\r\n")
+                .into_bytes()
+        };
+        let (first, second) = (version("prva verzija"), version("druga verzija"));
+        fixture.put("INBOX", &["\\Flagged"], &twin).await;
+        for raw in [&twin, &nameless, &other_nameless, &first, &second] {
+            fixture.put("INBOX", &[], raw).await;
+        }
+        fixture.archive_source().await;
+        // The destination got one of each kind some other way.
+        for raw in [&twin, &nameless, &first] {
+            fixture
+                .destination
+                .append("INBOX", &[], None, raw)
+                .await
+                .unwrap();
+        }
+
+        let request = fixture.request();
+        let plan = fixture.plan(&request).await;
+        let inbox = &plan.folders[0];
+        assert_eq!((inbox.messages.len(), inbox.already_there), (3, 3));
+        let export = ExportRequest {
+            scope: ExportScope::Account(fixture.source_account),
+            into: None,
+        };
+        let exported = plan_export(&fixture.archive, &mut fixture.destination, &export)
+            .await
+            .unwrap();
+        let there = &exported.folders[0];
+        assert_eq!((there.messages.len(), there.already_there), (3, 3));
+
+        assert_eq!(fixture.restore(&request).await["INBOX"], 3);
+        // Of the two copies it is the flagged one that was missing.
+        let twin_hash = ContentHash::of(&twin);
+        let mut twin_flags: Vec<Vec<String>> = fixture
+            .contents("INBOX")
+            .await
+            .into_iter()
+            .filter(|(hash, _, _)| *hash == twin_hash)
+            .map(|(_, flags, _)| flags)
+            .collect();
+        twin_flags.sort();
+        assert_eq!(twin_flags, vec![vec![], vec!["\\Flagged".to_owned()]]);
+        let mut now_there: Vec<ContentHash> = fixture
+            .contents("INBOX")
+            .await
+            .into_iter()
+            .map(|(hash, _, _)| hash)
+            .collect();
+        now_there.sort_by_key(|hash| *hash.as_bytes());
+        let mut wanted: Vec<ContentHash> =
+            [&twin, &twin, &nameless, &other_nameless, &first, &second]
+                .into_iter()
+                .map(|raw| ContentHash::of(raw))
+                .collect();
+        wanted.sort_by_key(|hash| *hash.as_bytes());
+        assert_eq!(now_there, wanted);
+
+        // Nothing is left to do, by the restore log or, for an export,
+        // without it.
+        let again = fixture.plan(&request).await;
+        assert_eq!(
+            (
+                again.folders[0].messages.len(),
+                again.folders[0].already_there
+            ),
+            (0, 6)
+        );
+        let again = plan_export(&fixture.archive, &mut fixture.destination, &export)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                again.folders[0].messages.len(),
+                again.folders[0].already_there
+            ),
+            (0, 6)
+        );
     }
 
     #[tokio::test]

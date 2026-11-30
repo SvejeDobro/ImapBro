@@ -575,7 +575,6 @@ impl TransferView {
     fn render_mailbox_plan(&self, rows: &[MailboxRow], cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let total: u64 = rows.iter().map(|row| row.to_send).sum();
-        let unsure: u64 = rows.iter().map(|row| row.without_id).sum();
         let mut table = div()
             .flex()
             .flex_col()
@@ -644,16 +643,6 @@ impl TransferView {
                 block = block.child(div().text_sm().text_color(muted).child(t!(
                     "Everything is already in the mailbox; there is nothing to export."
                 )));
-            }
-            if unsure > 0 {
-                block = block.child(dialog::hint(
-                    t!(
-                        "Messages without a Message-ID: {count}. Nothing tells whether the \
-                         mailbox already has them, so they are sent and may be there twice.",
-                        count = unsure
-                    ),
-                    cx,
-                ));
             }
             block = block.child(table);
         }
