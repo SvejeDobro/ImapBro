@@ -42,6 +42,7 @@ use crate::SharedArchive;
 use crate::avatar;
 use crate::dialog::{self, Width};
 use crate::discover::{self, Found};
+use crate::driver::{self, Spot as _};
 use crate::folders::{self, FolderInfo, FolderNode};
 use crate::i18n::t;
 use crate::jobs::{self, CheckOutcome, Secret, SignInStep};
@@ -963,6 +964,20 @@ impl AccountsView {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
         let rows = self.nodes.iter().enumerate().map(|(index, node)| {
+            if cfg!(feature = "test-driver") {
+                let has = |set: &BTreeSet<i64>| node.id.is_some_and(|id| set.contains(&id));
+                driver::say(
+                    "account-folder",
+                    format!(
+                        "{index}|{}|{}|{}|{}|{}",
+                        node.name,
+                        if has(&self.ticked) { "ticked" } else { "" },
+                        if has(&self.undecided) { "new" } else { "" },
+                        if has(&self.gone) { "gone" } else { "" },
+                        node.messages
+                    ),
+                );
+            }
             let mut row = div()
                 .flex()
                 .items_center()
@@ -976,14 +991,15 @@ impl AccountsView {
                 _ if !ticks => row,
                 // Nor is there one for a folder the server no longer has.
                 Some(id) if self.gone.contains(&id) => row.child(div().w(px(16.)).flex_none()),
-                Some(id) => row.child(
+                Some(id) => row.child(driver::named(
+                    format!("tick:{index}"),
                     Checkbox::new(SharedString::from(format!("tick-{index}")))
                         .checked(self.ticked.contains(&id))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, ticked: &bool, _, cx| {
                             this.tick(id, *ticked, cx)
                         })),
-                ),
+                )),
                 // A level that only groups folders has nothing to tick.
                 None => row.child(div().w(px(16.)).flex_none()),
             };
@@ -1107,6 +1123,12 @@ impl AccountsView {
     /// What is running, what went wrong or what was done, in full, at the
     /// foot of a pane; nothing while there is nothing to say.
     fn render_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match (self.busy, &self.problem, &self.note) {
+            (Some(busy), ..) => driver::say("accounts-busy", busy),
+            (None, Some(problem), _) => driver::say("accounts-problem", problem),
+            (None, None, Some(note)) => driver::say("accounts-note", note),
+            (None, None, None) => {}
+        }
         let (text, colour) = match (self.busy, &self.problem, &self.note) {
             (Some(busy), ..) => (busy.into(), cx.theme().muted_foreground),
             (None, Some(problem), _) => (problem.clone(), cx.theme().red),
@@ -1191,7 +1213,8 @@ impl AccountsView {
                     ),
             );
         if !account.is_local() {
-            head = head.child(
+            head = head.child(driver::named(
+                "account-edit",
                 Button::new("account-edit")
                     .outline()
                     .icon(Icon::new(IconName::Pencil))
@@ -1201,9 +1224,10 @@ impl AccountsView {
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.edit_account(id, window, cx)),
                     ),
-            );
+            ));
         }
-        head.child(
+        head.child(driver::named(
+            "account-remove",
             Button::new("account-remove")
                 .outline()
                 .icon(Icon::new(IconName::Trash).text_color(red))
@@ -1211,7 +1235,7 @@ impl AccountsView {
                 .text_color(red)
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, _, cx| this.ask_remove(id, cx))),
-        )
+        ))
         .into_any_element()
     }
 
@@ -1379,7 +1403,7 @@ impl AccountsView {
                             .child(Input::new(&self.username).disabled(busy || editing)),
                     )
                     .children((!editing).then(|| {
-                        Button::new("discover")
+                        driver::named("discover", Button::new("discover")
                             .outline()
                             .icon(Icon::new(IconName::Search))
                             .label(t!("Find server"))
@@ -1389,7 +1413,7 @@ impl AccountsView {
                                  usual names"
                             ))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.discover(window, cx))))
                     })),
             ))
             .children(method.map(|method| dialog::field(t!("Sign in"), div().flex().child(method))))
@@ -1402,14 +1426,14 @@ impl AccountsView {
                         .gap_3()
                         .child(div().text_sm().child(t!("On Google's page")))
                         .child(
-                            Button::new("sign-in-again")
+                            driver::named("sign-in-again", Button::new("sign-in-again")
                                 .outline()
                                 .label(t!("Sign in again…"))
                                 .tooltip(t!(
                                     "For when Google no longer accepts the saved sign-in: after a changed password or a withdrawn permission"
                                 ))
                                 .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))),
                         ),
                 )
             }))
@@ -1445,6 +1469,7 @@ impl AccountsView {
                         .child(
                             div()
                                 .w(px(80.))
+                                .spot("port")
                                 .child(Input::new(&self.port).disabled(busy)),
                         ),
                 )
@@ -1548,6 +1573,7 @@ impl Render for AccountsView {
             let id = account.id;
             let mut row = div()
                 .id(SharedString::from(format!("account-{id}")))
+                .spot(format!("account:{}", account.name))
                 .p_2()
                 .flex()
                 .items_center()
@@ -1623,7 +1649,8 @@ impl Render for AccountsView {
                     .border_color(dialog::edge(cx))
                     .bg(cx.theme().secondary.opacity(0.45))
                     .child(accounts)
-                    .child(
+                    .child(driver::named(
+                        "account-new",
                         Button::new("account-new")
                             .outline()
                             .icon(Icon::new(IconName::Plus))
@@ -1632,7 +1659,7 @@ impl Render for AccountsView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.show_form(window, cx)),
                             ),
-                    ),
+                    )),
             )
             .child(div().flex_1().min_w_0().p(px(dialog::PADDING)).child(pane));
 
@@ -1649,19 +1676,21 @@ impl Render for AccountsView {
                         "A folder without a tick is no longer downloaded; messages already \
                          archived from it stay in the archive."
                     ))
-                    .action(
+                    .action(driver::named(
+                        "save-folders",
                         Button::new("save-folders")
                             .primary()
                             .label(t!("Save"))
                             .disabled(busy || !self.unsaved())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    );
+                    ));
             }
             Pane::Account(_) => {}
             Pane::Form if self.signing_in.is_some() => {
                 // The one thing left to do while the browser has the user.
                 let cancel = self.signing_in.clone();
-                frame = frame.action(
+                frame = frame.action(driver::named(
+                    "sign-in-cancel",
                     Button::new("sign-in-cancel")
                         .outline()
                         .label(t!("Cancel the sign-in"))
@@ -1670,7 +1699,7 @@ impl Render for AccountsView {
                                 cancel.store(true, Ordering::Relaxed);
                             }
                         })),
-                );
+                ));
             }
             Pane::Form => {
                 let editing = self.editing.is_some();
@@ -1682,7 +1711,8 @@ impl Render for AccountsView {
                     (false, true) => t!("Check the login and save"),
                 };
                 if let Some(id) = self.editing {
-                    frame = frame.action(
+                    frame = frame.action(driver::named(
+                        "edit-cancel",
                         Button::new("edit-cancel")
                             .outline()
                             .label(t!("Cancel"))
@@ -1690,19 +1720,21 @@ impl Render for AccountsView {
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.select_account(id, cx)),
                             ),
-                    );
+                    ));
                 }
-                frame = frame.action(
+                frame = frame.action(driver::named(
+                    "account-check",
                     Button::new("account-check")
                         .primary()
                         .label(go)
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.go(cx))),
-                );
+                ));
             }
             Pane::NewFolders => {
                 frame = frame
-                    .action(
+                    .action(driver::named(
+                        "account-back",
                         Button::new("account-back")
                             .outline()
                             .label(t!("Back"))
@@ -1712,14 +1744,15 @@ impl Render for AccountsView {
                                 this.checked = None;
                                 cx.notify();
                             })),
-                    )
-                    .action(
+                    ))
+                    .action(driver::named(
+                        "account-add",
                         Button::new("account-add")
                             .primary()
                             .label(t!("Add account"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
-                    );
+                    ));
             }
         }
 

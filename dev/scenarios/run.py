@@ -27,7 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import kit  # noqa: E402
-from cases import SCENARIOS  # noqa: E402
+from cases import SCENARIOS, WINDOW  # noqa: E402
+import cases_window  # noqa: E402,F401  (adds its scenarios to the list)
 
 OUT = kit.ROOT / "target" / "scenarios"
 
@@ -40,12 +41,15 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=1, help="run with this many seeds in a row")
     parser.add_argument("--slow", action="store_true", help="also the slow scenarios")
+    parser.add_argument("--no-window", action="store_true", help="leave out the scenarios that open the app")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--no-build", action="store_true")
     arguments = parser.parse_args()
 
     chosen = [(name, function) for name, slow, function in SCENARIOS
               if (any(word in name for word in arguments.words) if arguments.words else (arguments.slow or not slow))]
+    if arguments.no_window:
+        chosen = [(name, function) for name, function in chosen if name not in WINDOW]
     if arguments.list:
         for name, slow, function in SCENARIOS:
             print(f"{name}{'  (slow)' if slow else ''}\n    {' '.join(function.__doc__.split())}")
@@ -59,10 +63,15 @@ def main() -> int:
         print("The test server is not running: docker compose -f dev/docker-compose.yml up -d")
         return 2
     if not arguments.no_build:
-        built = subprocess.run(["cargo", "build", "-q", "-p", "imapbro-cli"], cwd=kit.ROOT)
-        if built.returncode != 0:
-            print("The program does not build.")
-            return 2
+        builds = [["cargo", "build", "-q", "-p", "imapbro-cli"]]
+        if any(name in WINDOW for name, _ in chosen):
+            # The app with its test driver, apart from the ordinary build.
+            builds.append(["cargo", "build", "-q", "-p", "imapbro-app", "--features", "test-driver",
+                           "--target-dir", "target/driver"])
+        for build in builds:
+            if subprocess.run(build, cwd=kit.ROOT).returncode != 0:
+                print("The program does not build.")
+                return 2
 
     runs = [(name, function, seed) for seed in range(arguments.seed, arguments.seed + arguments.repeat)
             for name, function in chosen]

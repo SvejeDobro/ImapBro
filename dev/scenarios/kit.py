@@ -419,6 +419,7 @@ class Context:
         self.counter = 0
         self._mailboxes: list[Mailbox] = []
         self._proxies: list[Proxy] = []
+        self.windows: list = []
         self._stamp = f"{int(time.time()) % 100000:05d}{os.getpid() % 1000:03d}"
         self.env = dict(os.environ)
         for variable in list(self.env):
@@ -458,12 +459,18 @@ class Context:
     def archive(self, label: str = "archive") -> Archive:
         return Archive(self, self.dir / label).init()
 
+    def archive_at(self, path: Path) -> Archive:
+        """An archive something else made, to look into."""
+        return Archive(self, path)
+
     def proxy(self) -> Proxy:
         proxy = Proxy()
         self._proxies.append(proxy)
         return proxy
 
     def finish(self) -> None:
+        for window in self.windows:
+            window.close()
         for box in self._mailboxes:
             box.close()
         for proxy in self._proxies:

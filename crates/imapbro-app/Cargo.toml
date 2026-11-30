@@ -9,6 +9,11 @@ publish.workspace = true
 name = "imapbro-app"
 path = "src/main.rs"
 
+[features]
+# The test driver (src/driver.rs): a script works the window by name. Never
+# in a release.
+test-driver = []
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 futures = "0.3.34"

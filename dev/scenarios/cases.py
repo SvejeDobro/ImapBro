@@ -25,6 +25,15 @@ def scenario(function=None, *, slow: bool = False):
     return register(function) if function else register
 
 
+def window_scenario(function):
+    """A scenario that works the app's window; its name says so."""
+    WINDOW.add(function.__name__)
+    return scenario(function)
+
+
+WINDOW: set[str] = set()
+
+
 def fill(box, mails, folders=("INBOX",), flags=("", "\\Seen", "\\Seen \\Answered", "\\Flagged", "\\Draft")):
     """Appends the mails round the folders; returns those the server took."""
     taken = []

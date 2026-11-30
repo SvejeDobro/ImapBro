@@ -13,6 +13,7 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 
 pub enum WelcomeEvent {
@@ -159,16 +160,23 @@ impl Render for Welcome {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.path)))
                     .child(
+                        div()
+                            .flex_1()
+                            .spot("welcome-path")
+                            .child(Input::new(&self.path)),
+                    )
+                    .child(driver::named(
+                        "welcome-pick",
                         Button::new("welcome-pick")
                             .outline()
                             .icon(Icon::new(IconName::FolderOpen))
                             .label(t!("Choose…"))
                             .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
-                    ),
+                    )),
             );
         if let Some(problem) = &self.problem {
+            driver::say("welcome-problem", problem);
             card = card.child(
                 div()
                     .text_sm()
@@ -181,26 +189,29 @@ impl Render for Welcome {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
+                .child(driver::named(
+                    "welcome-help",
                     Button::new("welcome-help")
                         .ghost()
                         .icon(Icon::new(IconName::CircleQuestionMark))
                         .label(t!("Help"))
                         .on_click(|_, _, cx| crate::brand::open_help(cx)),
-                )
+                ))
                 .child(div().flex_1())
-                .child(
+                .child(driver::named(
+                    "welcome-open",
                     Button::new("welcome-open")
                         .outline()
                         .label(t!("Open the archive in this folder"))
                         .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
-                )
-                .child(
+                ))
+                .child(driver::named(
+                    "welcome-create",
                     Button::new("welcome-create")
                         .primary()
                         .label(t!("Create a new archive here"))
                         .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
-                ),
+                )),
         );
 
         div()

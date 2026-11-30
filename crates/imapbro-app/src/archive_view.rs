@@ -16,6 +16,7 @@ use gpui_kit::{
 use imapbro_core::archive::Stats;
 
 use crate::dialog::{self, Width};
+use crate::driver;
 use crate::i18n::t;
 use crate::jobs::{self, MoveStep, VerifyStep};
 use crate::{NO_OPEN_VARIABLE, SharedArchive, readable_size};
@@ -283,6 +284,17 @@ impl ArchiveView {
 
 impl Render for ArchiveView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(feature = "test-driver") {
+            if let Some(busy) = &self.busy {
+                driver::say("archive-busy", format!("{busy:?}"));
+            }
+            if let Some(problem) = &self.problem {
+                driver::say("archive-problem", problem);
+            }
+            if let Some(note) = &self.note {
+                driver::say("archive-note", note);
+            }
+        }
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
         let number = |value: Option<u64>| value.map_or("—".to_owned(), |value| value.to_string());
@@ -312,7 +324,8 @@ impl Render for ArchiveView {
                             .child(self.dir.display().to_string()),
                     ),
             )
-            .child(
+            .child(driver::named(
+                "archive-reveal",
                 Button::new("archive-reveal")
                     .outline()
                     .label(t!("Open folder"))
@@ -321,7 +334,7 @@ impl Render for ArchiveView {
                             cx.open_with_system(&dir);
                         }
                     }),
-            );
+            ));
 
         let tiles = div()
             .flex()
@@ -367,7 +380,8 @@ impl Render for ArchiveView {
                             .flex_1()
                             .child(Input::new(&self.destination).disabled(busy)),
                     )
-                    .child(
+                    .child(driver::named(
+                        "move-pick",
                         Button::new("move-pick")
                             .outline()
                             .label(t!("Choose…"))
@@ -375,14 +389,15 @@ impl Render for ArchiveView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick_folder(this.destination.clone(), window, cx)
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "move-ask",
                         Button::new("move-ask")
                             .outline()
                             .label(t!("Move"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
-                    ),
+                    )),
             );
         if let Some(destination) = &self.confirming {
             moving = moving.child(
@@ -401,7 +416,8 @@ impl Render for ArchiveView {
                         destination = destination.display(),
                         old = self.dir.display()
                     )))
-                    .child(
+                    .child(driver::named(
+                        "move-cancel",
                         Button::new("move-cancel")
                             .outline()
                             .label(t!("Cancel"))
@@ -409,13 +425,14 @@ impl Render for ArchiveView {
                                 this.confirming = None;
                                 cx.notify();
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "move-go",
                         Button::new("move-go")
                             .primary()
                             .label(t!("Yes, move"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_move(cx))),
-                    ),
+                    )),
             );
         }
         match &self.busy {
@@ -481,7 +498,8 @@ impl Render for ArchiveView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.other).disabled(busy)))
-                    .child(
+                    .child(driver::named(
+                        "other-pick",
                         Button::new("other-pick")
                             .outline()
                             .label(t!("Choose…"))
@@ -489,21 +507,23 @@ impl Render for ArchiveView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick_folder(this.other.clone(), window, cx)
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "other-open",
                         Button::new("other-open")
                             .outline()
                             .label(t!("Open"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(false, cx))),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "other-create",
                         Button::new("other-create")
                             .outline()
                             .label(t!("Create new"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(true, cx))),
-                    ),
+                    )),
             );
 
         let maintenance = dialog::section(t!("Maintenance"))
@@ -517,12 +537,15 @@ impl Render for ArchiveView {
                         )
                         .into(),
                     ),
-                    Button::new("archive-verify")
-                        .outline()
-                        .icon(Icon::new(IconName::ShieldCheck))
-                        .label(t!("Check"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.verify(cx))),
+                    driver::named(
+                        "archive-verify",
+                        Button::new("archive-verify")
+                            .outline()
+                            .icon(Icon::new(IconName::ShieldCheck))
+                            .label(t!("Check"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.verify(cx))),
+                    ),
                     true,
                     cx,
                 )),

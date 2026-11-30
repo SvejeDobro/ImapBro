@@ -8,6 +8,7 @@ mod avatar;
 mod brand;
 mod dialog;
 mod discover;
+mod driver;
 mod folders;
 mod i18n;
 mod images;
@@ -23,6 +24,7 @@ mod transfer_view;
 mod welcome;
 mod when;
 
+use driver::Spot as _;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -380,6 +382,7 @@ impl ListDelegate for Messages {
             Some(subject) if !subject.trim().is_empty() => subject.to_owned(),
             _ => t!("(no subject)").to_owned(),
         };
+        driver::say("row", format!("{flat}|{sender}|{subject}"));
         let mut second = div().flex().items_center().gap_2().child(if row.unread {
             // Unread on the server at the last sync: darker and heavier, like
             // a mail program shows it.
@@ -447,6 +450,7 @@ impl ListDelegate for Messages {
                         .flex()
                         .items_center()
                         .gap(px(10.))
+                        .spot(format!("row:{flat}"))
                         .w_full()
                         .h_full()
                         .child(avatar::sender(
@@ -942,6 +946,62 @@ struct MainView {
 }
 
 impl MainView {
+    /// Tells the test driver what the window shows.
+    fn report(&self, cx: &App) {
+        if !cfg!(feature = "test-driver") {
+            return;
+        }
+        let list = self.list.read(cx).delegate();
+        driver::say("working", if self.working { "yes" } else { "no" });
+        driver::say("search", self.search.read(cx).value());
+        driver::say("messages", list.total.to_string());
+        driver::say("marked", list.marked.len().to_string());
+        if let Some(selected) = list.selected {
+            driver::say("selected", selected.to_string());
+        }
+        if let Some(status) = &self.job_status {
+            driver::say("status", status);
+        }
+        for problem in &self.job_problems {
+            driver::say("problem", problem);
+        }
+        if let Some(problem) = &self.problem {
+            driver::say("search-problem", problem);
+        }
+        if let Some(preview) = &self.preview {
+            driver::say("open", &preview.subject);
+            driver::say("open-from", &preview.from);
+            driver::say("open-remote-images", preview.remote_images.to_string());
+            for (name, _) in &preview.attachments {
+                driver::say("open-file", name);
+            }
+        }
+        for folder in &self.pending {
+            driver::say("pending", &folder.label);
+        }
+        for row in &self.sync_rows {
+            driver::say(
+                "sync-row",
+                format!("{}|{:?}|{}", row.label, row.state, row.new),
+            );
+        }
+        let over = [
+            ("sync", self.sync_shown),
+            ("restore", self.restore.is_some()),
+            ("accounts", self.account_form.is_some()),
+            ("archive", self.archive_view.is_some()),
+            ("settings", self.settings_view.is_some()),
+            ("log", self.log_view.is_some()),
+            ("search", self.search_view.is_some()),
+            ("about", self.about),
+            ("transfer", self.transfer.is_some()),
+            ("delete", self.confirm_delete.is_some()),
+        ];
+        for (name, _) in over.iter().filter(|(_, open)| *open) {
+            driver::say("over", name);
+        }
+    }
+
     fn new(
         archive: Archive,
         dir: PathBuf,
@@ -1303,7 +1363,8 @@ impl MainView {
             total = self.sync_rows.len()
         ));
         Some(if self.working {
-            frame.action(
+            frame.action(driver::named(
+                "sync-cancel",
                 Button::new("sync-cancel")
                     .outline()
                     .label(if stopping {
@@ -1318,9 +1379,10 @@ impl MainView {
                         }
                         cx.notify();
                     })),
-            )
+            ))
         } else {
-            frame.action(
+            frame.action(driver::named(
+                "sync-hide",
                 Button::new("sync-hide")
                     .primary()
                     .label(t!("Close"))
@@ -1328,7 +1390,7 @@ impl MainView {
                         this.sync_shown = false;
                         cx.notify();
                     })),
-            )
+            ))
         })
     }
 
@@ -1439,8 +1501,9 @@ impl MainView {
                                     version = env!("CARGO_PKG_VERSION")
                                 )),
                         )
-                        .child(
-                            div().pt_3().child(
+                        .child(div().pt_3().child(
+                            driver::named(
+                                "about-close",
                                 Button::new("about-close").label(t!("Close")).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.about = false;
@@ -1448,7 +1511,7 @@ impl MainView {
                                     }),
                                 ),
                             ),
-                        ),
+                        )),
                 ),
         )
     }
@@ -1829,7 +1892,8 @@ impl MainView {
                          approve them.",
                         count = self.pending.len()
                     )))
-                    .child(
+                    .child(driver::named(
+                        "approve-all",
                         Button::new("approve-all")
                             .small()
                             .primary()
@@ -1838,8 +1902,9 @@ impl MainView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decide(all.clone(), true, cx)
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "decline-all",
                         Button::new("decline-all")
                             .small()
                             .label(t!("Archive none"))
@@ -1847,7 +1912,7 @@ impl MainView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decide(decline_all.clone(), false, cx)
                             })),
-                    ),
+                    )),
             );
         for folder in self.pending.iter().take(PENDING_SHOWN) {
             let id = folder.id;
@@ -2002,7 +2067,8 @@ impl MainView {
                     cx.notify();
                 }),
             )
-            .child(
+            .child(driver::named(
+                "saved-searches",
                 Button::new("saved-searches")
                     .ghost()
                     .icon(Icon::new(assets::IconName::Bookmark))
@@ -2058,7 +2124,7 @@ impl MainView {
                         }
                         menu
                     }),
-            )
+            ))
     }
 
     /// Runs the query in the search box, within the place chosen in the tree.
@@ -2751,15 +2817,17 @@ impl MainView {
         );
         if preview.hash.is_some() {
             title = title
-                .child(
+                .child(driver::named(
+                    "save-eml",
                     Button::new("save-eml")
                         .small()
                         .ghost()
                         .icon(Icon::new(assets::IconName::Save))
                         .label(t!("Save as EML"))
                         .on_click(cx.listener(|this, _, _, cx| this.save_message(cx))),
-                )
-                .child(
+                ))
+                .child(driver::named(
+                    "print",
                     Button::new("print")
                         .small()
                         .ghost()
@@ -2769,7 +2837,7 @@ impl MainView {
                             "Opens the message in the browser, to print it from there"
                         ))
                         .on_click(cx.listener(|this, _, _, cx| this.print_message(cx))),
-                );
+                ));
         }
         header = header.child(title);
 
@@ -2968,14 +3036,15 @@ impl MainView {
                              your privacy.",
                             count = preview.remote_images
                         ))
-                        .child(
+                        .child(driver::named(
+                            "remote-images",
                             Button::new("remote-images")
                                 .small()
                                 .label(t!("Load images"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.fetch_remote_images(cx)),
                                 ),
-                        );
+                        ));
                 }
                 header = header.child(note);
             }
@@ -3204,6 +3273,7 @@ fn tree_items(
 
 impl Render for MainView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.report(cx);
         let web = self.shows_page();
         if let Some(page) = &self.page {
             page.set_visible(web, cx);
@@ -3216,6 +3286,18 @@ impl Render for MainView {
             let row = rows.get(&id);
             let muted = cx.theme().muted_foreground;
             let icon = row.map_or(assets::IconName::Folder, |row| row.icon);
+            if cfg!(feature = "test-driver") {
+                driver::say(
+                    "tree",
+                    format!(
+                        "{ix}|{}|{}|{}|{}",
+                        row.map_or(0, |row| row.depth),
+                        entry.item().label,
+                        row.and_then(|row| row.messages).unwrap_or(0),
+                        if selected { "selected" } else { "" }
+                    ),
+                );
+            }
             // A size under the list item's own 16 px.
             let mut name = div()
                 .flex_1()
@@ -3238,6 +3320,7 @@ impl Render for MainView {
                     let toggler = view.clone();
                     div()
                         .id(SharedString::from(format!("toggle-{account}")))
+                        .spot(format!("tree-toggle:{ix}"))
                         .flex_none()
                         .size(px(16.))
                         .flex()
@@ -3311,7 +3394,7 @@ impl Render for MainView {
                 .py_0()
                 .h(px(28.))
                 .pl(px(4. + 14. * row.map_or(0, |row| row.depth) as f32))
-                .child(line)
+                .child(line.spot(format!("tree:{ix}")))
                 .on_click(move |_, _, cx| {
                     let place = Place::from_tree_id(&id);
                     view.update(cx, |this, cx| this.select_place(place, cx))
@@ -3466,7 +3549,8 @@ impl Render for MainView {
                     // The mark is the app's own menu. Like the cog, it
                     // occludes so that Windows leaves it its clicks.
                     .child(
-                        div().flex_none().occlude().child(
+                        div().flex_none().occlude().child(driver::named(
+                            "app-menu",
                             Button::new("app-menu")
                                 .ghost()
                                 .small()
@@ -3517,13 +3601,14 @@ impl Render for MainView {
                                         )
                                     }
                                 }),
-                        ),
+                        )),
                     )
                     // On the right, before the window's own buttons.
                     .child(
                         // Occluding takes it out of the area that drags the
                         // window, where Windows would keep the click.
-                        div().flex_none().pr_1().occlude().child(
+                        div().flex_none().pr_1().occlude().child(driver::named(
+                            "settings",
                             Button::new("settings")
                                 .ghost()
                                 .small()
@@ -3532,7 +3617,7 @@ impl Render for MainView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx)
                                 })),
-                        ),
+                        )),
                     ),
             )
             .child(
@@ -3551,7 +3636,7 @@ impl Render for MainView {
                             .items_center()
                             .gap_1()
                             .child(
-                                div().flex_1().min_w_0().child(
+                                div().flex_1().min_w_0().spot("search").child(
                                     Input::new(&self.search).cleanable(true).prefix(
                                         Icon::new(assets::IconName::Search)
                                             .small()
@@ -3559,7 +3644,8 @@ impl Render for MainView {
                                     ),
                                 ),
                             )
-                            .child(
+                            .child(driver::named(
+                                "advanced-search",
                                 Button::new("advanced-search")
                                     .ghost()
                                     .icon(Icon::new(assets::IconName::SlidersHorizontal))
@@ -3567,7 +3653,7 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_search(window, cx)
                                     })),
-                            )
+                            ))
                             .child(self.render_saved_searches(cx)),
                     )
                     // The actions stand apart from the search: they are about
@@ -3579,7 +3665,8 @@ impl Render for MainView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
+                            .child(driver::named(
+                                "sync",
                                 Button::new("sync")
                                     .primary()
                                     .icon(Icon::new(assets::IconName::RefreshCw))
@@ -3588,8 +3675,9 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_sync(None, false, cx)
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(driver::named(
+                                "restore",
                                 Button::new("restore")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::Undo2))
@@ -3598,8 +3686,9 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_restore(window, cx)
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(driver::named(
+                                "transfer",
                                 Button::new("transfer")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::ArrowLeftRight))
@@ -3608,8 +3697,9 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_transfer(None, window, cx)
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(driver::named(
+                                "accounts",
                                 Button::new("accounts")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::Users))
@@ -3618,8 +3708,9 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_account_form(window, cx)
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(driver::named(
+                                "archive",
                                 Button::new("archive")
                                     .outline()
                                     .icon(Icon::new(assets::IconName::HardDrive))
@@ -3628,7 +3719,7 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_archive_view(window, cx)
                                     })),
-                            ),
+                            )),
                     ),
             )
             .children(self.render_pending(cx))
@@ -3796,6 +3887,15 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        driver::frame();
+        driver::say(
+            "screen",
+            if self.main.is_some() {
+                "archive"
+            } else {
+                "welcome"
+            },
+        );
         div()
             .size_full()
             .children(self.main.clone())
@@ -3965,6 +4065,7 @@ fn main() {
                 remember_window(window);
                 true
             });
+            driver::start(window, cx);
             cx.new(|cx| Shell::new(path, start, window, cx))
         })
         .map(|_| ());

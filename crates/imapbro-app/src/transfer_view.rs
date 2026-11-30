@@ -23,6 +23,7 @@ use imapbro_core::ContentHash;
 use imapbro_core::transfer::ExportScope;
 
 use crate::dialog::{self, Width};
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 use crate::jobs::{self, TransferStep, TransferSummary};
 use crate::{NO_OPEN_VARIABLE, readable_size};
@@ -428,6 +429,38 @@ impl TransferView {
 
 impl Render for TransferView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(feature = "test-driver") {
+            driver::say(
+                "transfer-busy",
+                if self.busy.is_some() { "yes" } else { "no" },
+            );
+            let outcomes = [
+                ("imported", &self.imported),
+                ("exported", &self.exported),
+                ("mailbox-outcome", &self.mailbox.outcome),
+            ];
+            for (key, outcome) in outcomes {
+                match outcome {
+                    Some(Ok(summary)) => {
+                        driver::say(key, &summary.text);
+                        for problem in &summary.problems {
+                            driver::say("transfer-left-out", problem);
+                        }
+                    }
+                    Some(Err(problem)) => driver::say("transfer-problem", problem),
+                    None => {}
+                }
+            }
+            if let Some(status) = &self.mailbox.status {
+                driver::say("mailbox-status", status);
+            }
+            if let Some(note) = &self.mailbox.note {
+                driver::say("mailbox-note", note);
+            }
+            for row in self.mailbox.plan.iter().flatten() {
+                driver::say("mailbox-plan", format!("{row:?}"));
+            }
+        }
         let busy = self.busy.is_some();
 
         let mut import = div()
@@ -455,7 +488,8 @@ impl Render for TransferView {
                             .min_w_0()
                             .child(Input::new(&self.source).disabled(busy)),
                     )
-                    .child(
+                    .child(driver::named(
+                        "import-pick-folder",
                         Button::new("import-pick-folder")
                             .outline()
                             .label(t!("Folder…"))
@@ -463,8 +497,9 @@ impl Render for TransferView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.source.clone(), false, window, cx)
                             })),
-                    )
-                    .child(
+                    ))
+                    .child(driver::named(
+                        "import-pick-file",
                         Button::new("import-pick-file")
                             .outline()
                             .label(t!("File…"))
@@ -472,7 +507,7 @@ impl Render for TransferView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.source.clone(), true, window, cx)
                             })),
-                    ),
+                    )),
             ))
             .child(dialog::field(
                 t!("Into account"),
@@ -614,7 +649,8 @@ impl Render for TransferView {
                             .min_w_0()
                             .child(Input::new(&self.destination).disabled(busy)),
                     )
-                    .child(
+                    .child(driver::named(
+                        "export-pick",
                         Button::new("export-pick")
                             .outline()
                             .label(t!("Choose…"))
@@ -622,7 +658,7 @@ impl Render for TransferView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick(this.destination.clone(), false, window, cx)
                             })),
-                    ),
+                    )),
                 t!(
                     "The folder need not be empty: existing files are never overwritten, a new \
                      file gets a number added to its name instead."
@@ -671,7 +707,10 @@ impl Render for TransferView {
         let tab_bar = TabBar::new("transfer-tabs")
             .underline()
             .selected_index(selected)
-            .children(tabs.iter().map(|(_, label)| Tab::new().label(*label)))
+            .children(
+                tabs.iter()
+                    .map(|(_, label)| Tab::new().label(*label).spot(format!("tab:{label}"))),
+            )
             .on_click(cx.listener(move |this, index: &usize, _, cx| {
                 // A job belongs to the tab it was started on.
                 if this.busy.is_none()
@@ -685,23 +724,25 @@ impl Render for TransferView {
         // The footer belongs to the open tab, and on the export tab to
         // where the export goes.
         let actions = match self.pane {
-            Pane::Import => vec![
+            Pane::Import => vec![driver::named(
+                "import-go",
                 Button::new("import-go")
                     .primary()
                     .icon(Icon::new(IconName::Download))
                     .label(t!("Import"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.start_import(cx))),
-            ],
+            )],
             Pane::Export if self.format == Format::Mailbox => self.mailbox_actions(cx),
-            Pane::Export => vec![
+            Pane::Export => vec![driver::named(
+                "export-go",
                 Button::new("export-go")
                     .primary()
                     .icon(Icon::new(IconName::Upload))
                     .label(t!("Export"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.start_export(cx))),
-            ],
+            )],
         };
 
         let mut frame = dialog::frame(
@@ -717,13 +758,14 @@ impl Render for TransferView {
             Pane::Import => import,
             Pane::Export => export,
         })
-        .action(
+        .action(driver::named(
+            "transfer-cancel",
             Button::new("transfer-cancel")
                 .outline()
                 .label(t!("Cancel"))
                 .disabled(busy)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),
-        );
+        ));
         for action in actions {
             frame = frame.action(action);
         }

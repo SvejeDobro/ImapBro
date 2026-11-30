@@ -32,6 +32,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The build the window scenarios drive; no release has this feature.
+      - name: Clippy, the app with its test driver
+        run: cargo clippy -p imapbro-app --features test-driver --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
 

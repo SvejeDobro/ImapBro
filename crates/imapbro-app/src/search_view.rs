@@ -17,6 +17,7 @@ use imapbro_core::search::{Query, Term};
 use jiff::civil::Date;
 
 use crate::dialog::{self, Width};
+use crate::driver;
 use crate::i18n::t;
 use crate::when;
 
@@ -346,13 +347,15 @@ impl Render for SearchView {
         )
         .on_close(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Closed)))
         .body(body)
-        .action(
+        .action(driver::named(
+            "search-clear",
             Button::new("search-clear")
                 .outline()
                 .label(t!("Clear the search"))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Apply(String::new())))),
-        )
-        .action(
+        ))
+        .action(driver::named(
+            "search-go",
             Button::new("search-go")
                 .primary()
                 .icon(Icon::new(IconName::Search))
@@ -361,7 +364,7 @@ impl Render for SearchView {
                     let query = compose(&this.fields(cx));
                     cx.emit(SearchEvent::Apply(query));
                 })),
-        )
+        ))
     }
 }
 

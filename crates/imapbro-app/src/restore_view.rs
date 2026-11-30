@@ -14,6 +14,7 @@ use imapbro_core::archive::{Account, Scope};
 use imapbro_core::restore::Request;
 
 use crate::dialog::{self, Width};
+use crate::driver::{self, Spot as _};
 use crate::folders::FolderNode;
 use crate::i18n::t;
 use crate::jobs::{self, JobUpdate, PlanRow};
@@ -492,7 +493,19 @@ impl RestoreView {
                 );
                 if folder.id.is_some() {
                     let path = folder.path.clone();
-                    row = row.child(
+                    driver::say(
+                        "restore-folder",
+                        format!(
+                            "{index}|{}|{}",
+                            folder.name,
+                            if self.chosen.contains(&folder.path) {
+                                "ticked"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                    row = row.spot(format!("restore-folder:{index}")).child(
                         Checkbox::new(SharedString::from(format!("folder-{index}")))
                             .checked(self.chosen.contains(&folder.path))
                             .disabled(self.working)
@@ -667,6 +680,18 @@ impl RestoreView {
 
 impl Render for RestoreView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(feature = "test-driver") {
+            driver::say("restore-working", if self.working { "yes" } else { "no" });
+            if let Some(status) = &self.status {
+                driver::say("restore-status", status);
+            }
+            for problem in &self.problems {
+                driver::say("restore-problem", problem);
+            }
+            for row in self.plan.iter().flatten() {
+                driver::say("restore-plan", format!("{row:?}"));
+            }
+        }
         let muted = cx.theme().muted_foreground;
 
         let what = div()
@@ -789,7 +814,8 @@ impl Render for RestoreView {
         .note(t!(
             "Messages already at the destination are skipped, so a restore can be repeated."
         ))
-        .action(
+        .action(driver::named(
+            "close",
             Button::new("close")
                 .outline()
                 .label(if self.restored {
@@ -799,21 +825,28 @@ impl Render for RestoreView {
                 })
                 .disabled(self.working)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(RestoreEvent::Closed))),
-        );
+        ));
         // Once there is a plan to run, running it is the main thing to do.
         frame = match runnable {
-            Some((total, bytes)) => frame.action(plan.outline()).action(
-                Button::new("run")
-                    .primary()
-                    .label(t!(
-                        "Restore {total} messages ({size})",
-                        total = total,
-                        size = readable_size(bytes)
+            Some((total, bytes)) => {
+                frame
+                    .action(driver::named("plan", plan.outline()))
+                    .action(driver::named(
+                        "run",
+                        Button::new("run")
+                            .primary()
+                            .label(t!(
+                                "Restore {total} messages ({size})",
+                                total = total,
+                                size = readable_size(bytes)
+                            ))
+                            .disabled(self.working)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start(true, window, cx)),
+                            ),
                     ))
-                    .disabled(self.working)
-                    .on_click(cx.listener(|this, _, window, cx| this.start(true, window, cx))),
-            ),
-            None => frame.action(plan.primary()),
+            }
+            None => frame.action(driver::named("plan", plan.primary())),
         };
         frame
     }

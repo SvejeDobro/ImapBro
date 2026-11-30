@@ -15,6 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 
 /// How wide a screen is. There are three widths and nothing else.
@@ -173,6 +174,10 @@ impl Frame {
 impl RenderOnce for Frame {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let border = edge(cx);
+        driver::say("dialog", &self.title);
+        if let Some(note) = &self.note {
+            driver::say("footer", note);
+        }
         let mut header = div()
             .flex_none()
             .h(px(56.))
@@ -201,14 +206,15 @@ impl RenderOnce for Frame {
                     .child(self.title),
             );
         if let Some(on_close) = self.on_close {
-            header = header.child(
+            header = header.child(driver::named(
+                "dialog-close",
                 Button::new(SharedString::from(format!("{}-close", self.id)))
                     .ghost()
                     .icon(Icon::new(IconName::X))
                     .tooltip(t!("Close"))
                     .disabled(self.close_disabled)
                     .on_click(on_close),
-            );
+            ));
         }
         if self.under_header.is_none() {
             header = header.border_b_1().border_color(border);
@@ -322,10 +328,12 @@ pub fn section_title(title: impl Into<SharedString>) -> Div {
 
 /// Text that explains the control or the section it stands under.
 pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    let text = text.into();
+    driver::say("hint", &text);
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+        .child(text)
 }
 
 /// How wide the labels of a form are.
@@ -335,6 +343,8 @@ const LABEL_WIDTH: f32 = 132.;
 /// A hint for the control is added to the row's right side with
 /// [`field_hint`].
 pub fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    let label = label.into();
+    let name = format!("field:{label}");
     div()
         .flex()
         .items_start()
@@ -348,9 +358,9 @@ pub fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
                 .items_center()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .child(label.into()),
+                .child(label),
         )
-        .child(div().flex_1().min_w_0().child(control))
+        .child(div().flex_1().min_w_0().child(control).spot(name))
 }
 
 /// A row of a form whose control has a hint under it.
@@ -373,6 +383,8 @@ pub fn field_with_hint(
 
 /// Text that explains the whole form, in a tinted box at the top of it.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    let text = text.into();
+    driver::say("note", &text);
     div()
         .p_3()
         .flex()
@@ -388,7 +400,7 @@ pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
                     .text_color(cx.theme().primary),
             ),
         )
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// A choice between a few short options, as one control: the chosen one
@@ -421,8 +433,12 @@ pub fn segmented(
             .items_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .child(div().truncate().child(label))
+            .spot(format!("{id}:{label}"))
+            .child(div().truncate().child(label.clone()))
             .on_click(move |_, window, cx| on_pick(index, window, cx));
+        if chosen {
+            driver::say(id, &label);
+        }
         track = track.child(if chosen {
             segment
                 .bg(cx.theme().background)
@@ -460,6 +476,10 @@ pub fn radio_card(
             cx.theme().muted_foreground.opacity(0.6)
         })
         .children(chosen.then(|| div().size(px(8.)).rounded_full().bg(accent)));
+    let title = title.into();
+    if chosen {
+        driver::say("chosen", &title);
+    }
     let card = div()
         .id(id)
         .flex_1()
@@ -471,6 +491,7 @@ pub fn radio_card(
         .rounded(px(8.))
         .border_1()
         .cursor_pointer()
+        .spot(format!("card:{title}"))
         .child(mark)
         .child(
             div()
@@ -479,12 +500,7 @@ pub fn radio_card(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title.into()),
-                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                 .child(hint(description, cx)),
         );
     if chosen {
@@ -545,6 +561,7 @@ pub fn group_row(
     first: bool,
     cx: &App,
 ) -> Div {
+    let title = title.into();
     let row = div()
         .px_4()
         .py_3()
@@ -562,11 +579,16 @@ pub fn group_row(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(title.into()),
+                        .child(title.clone()),
                 )
                 .children(description.map(|text| hint(text, cx))),
         )
-        .child(div().flex_none().child(control));
+        .child(
+            div()
+                .flex_none()
+                .child(control)
+                .spot(format!("setting:{title}")),
+        );
     if first {
         row
     } else {
@@ -619,6 +641,11 @@ pub fn confirm(
 ) -> AnyElement {
     let red = cx.theme().red;
     let border = edge(cx);
+    let question = question.into();
+    driver::say("question", &question);
+    if let Some(subject) = &subject {
+        driver::say("question-about", &subject.name);
+    }
     let mut text = div().flex_1().min_w_0().flex().flex_col().gap_3().child(
         div()
             .min_h(px(36.))
@@ -626,7 +653,7 @@ pub fn confirm(
             .items_center()
             .text_size(px(16.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(question.into()),
+            .child(question),
     );
     if let Some(subject) = subject {
         text = text.child(
@@ -695,14 +722,16 @@ pub fn confirm(
                 .border_t_1()
                 .border_color(border)
                 .bg(cx.theme().secondary.opacity(0.4))
-                .child(
+                .child(driver::named(
+                    "question-no",
                     Button::new(SharedString::from(format!("{id}-cancel")))
                         .outline()
                         .label(t!("Cancel"))
                         .on_click(on_cancel),
-                )
+                ))
                 .child(
                     danger_button(SharedString::from(format!("{id}-go")), confirm, cx)
+                        .spot("question-yes")
                         .on_click(on_confirm),
                 ),
         );

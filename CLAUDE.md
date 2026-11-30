@@ -51,7 +51,11 @@ python -I dev/scenarios/run.py --list
 
 `cases.py` holds the scenarios, `corpus.py` invents awkward mail (the same
 for the same seed), `kit.py` has the mailbox, the archive, a proxy that cuts
-or stalls a connection, and the shared checks (`mirror`, `sound`). Each run
+or stalls a connection, and the shared checks (`mirror`, `sound`).
+`cases_window.py` holds the scenarios that work the app's window (their
+names begin with `window_`; `--no-window` leaves them out): they click and
+type through the app's test driver and check what the window says against
+the archive and the server. Each run
 writes `target/scenarios/<name>-<seed>/log.txt`: every command, its output
 and every check. A scenario states what must hold; when one fails, either
 the program is fixed or the owner agrees the expectation was wrong. Never
@@ -66,7 +70,25 @@ The app's API docs are at https://gpui-kit.com (`/component/<name>`); they are
 not always in step with 0.11, so check signatures in the crate source under
 `~/.cargo/registry/src/*/gpui-component-0.11.0` and `gpui-base-0.11.0`. 
 
-To try the app without a person at the mouse:
+The test driver (`imapbro-app/src/driver.rs`, client
+`dev/scenarios/window.py`) is in the app only when it is built with
+`--features test-driver`, which the runner does into `target/driver`, and
+listens only if `IMAPBRO_TEST_DRIVER` names a file. A view names what a
+script may click, `.spot("name")` on an element that takes children and
+`driver::named("name", button)` round one that must not get a child, and
+says what it shows with `driver::say("key", text)`; `dialog.rs` does both
+for every screen's fields, notes, hints, choices and questions. Without the
+feature all three do nothing, so the released app is the same tree of
+elements minus the wrappers. The driver answers `state` with the spots and
+the sayings of the frame just drawn, and sends clicks and keys the way the
+user's arrive, inside the process: no real pointer, no need for the window
+to be in front. A menu's entries have no names; open it with a right click
+and go down it with the arrow keys. The web view of a message is out of the
+driver's reach. A new control that a person can click gets a name in the
+same change, and a new screen a scenario.
+
+To look at the app without a person at the mouse (for how it looks; for
+whether it works, write a scenario):
 
 ```
 python dev/fixture.py some-user@example.com --messages 1500   # invented mail on the test Dovecot

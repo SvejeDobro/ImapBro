@@ -25,6 +25,7 @@ use imapbro_core::archive::Security;
 use super::{Busy, TransferView};
 use crate::dialog;
 use crate::discover;
+use crate::driver;
 use crate::i18n::t;
 use crate::jobs::{self, Mailbox, MailboxRow, MailboxStep, TransferSummary};
 use crate::readable_size;
@@ -52,10 +53,10 @@ pub(super) struct MailboxForm {
     untrusted: Option<ContentHash>,
     /// The certificate the user chose to trust for this server.
     pin: Option<ContentHash>,
-    plan: Option<Vec<MailboxRow>>,
-    status: Option<SharedString>,
-    note: Option<SharedString>,
-    outcome: Option<Result<TransferSummary, SharedString>>,
+    pub(super) plan: Option<Vec<MailboxRow>>,
+    pub(super) status: Option<SharedString>,
+    pub(super) note: Option<SharedString>,
+    pub(super) outcome: Option<Result<TransferSummary, SharedString>>,
     /// Set to stop the export that is running.
     cancel: Arc<AtomicBool>,
     /// The job that is running sends mail, and so can be stopped; a job
@@ -527,12 +528,13 @@ impl TransferView {
     }
 
     /// The buttons of the footer while the mailbox is the destination.
-    pub(super) fn mailbox_actions(&self, cx: &mut Context<Self>) -> Vec<Button> {
+    pub(super) fn mailbox_actions(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
         let busy = self.busy.is_some();
         // While messages are being sent, the one thing to do is to stop.
         if matches!(self.busy, Some(Busy::Mailbox { .. })) && self.mailbox.sending {
             let stopping = self.mailbox.cancel.load(Ordering::Relaxed);
-            return vec![
+            return vec![driver::named(
+                "mailbox-stop",
                 Button::new("mailbox-stop")
                     .outline()
                     .label(if stopping {
@@ -545,7 +547,7 @@ impl TransferView {
                         this.mailbox.cancel.store(true, Ordering::Relaxed);
                         cx.notify();
                     })),
-            ];
+            )];
         }
         let plan = Button::new("mailbox-plan")
             .label(t!("Prepare plan"))
@@ -554,21 +556,24 @@ impl TransferView {
         match self.mailbox_runnable() {
             // Once there is a plan to run, running it is the main thing.
             Some((total, bytes)) => vec![
-                plan.outline(),
-                Button::new("mailbox-go")
-                    .primary()
-                    .icon(Icon::new(IconName::Upload))
-                    .label(t!(
-                        "Export {total} messages ({size})",
-                        total = total,
-                        size = readable_size(bytes)
-                    ))
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.start_mailbox(true, window, cx)),
-                    ),
+                driver::named("mailbox-plan", plan.outline()),
+                driver::named(
+                    "mailbox-go",
+                    Button::new("mailbox-go")
+                        .primary()
+                        .icon(Icon::new(IconName::Upload))
+                        .label(t!(
+                            "Export {total} messages ({size})",
+                            total = total,
+                            size = readable_size(bytes)
+                        ))
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_mailbox(true, window, cx)),
+                        ),
+                ),
             ],
-            None => vec![plan.primary()],
+            None => vec![driver::named("mailbox-plan", plan.primary())],
         }
     }
 
@@ -726,7 +731,8 @@ impl TransferView {
                             .min_w_0()
                             .child(Input::new(&form.username).disabled(busy)),
                     )
-                    .child(
+                    .child(driver::named(
+                        "mailbox-discover",
                         Button::new("mailbox-discover")
                             .outline()
                             .icon(Icon::new(IconName::Search))
@@ -737,7 +743,7 @@ impl TransferView {
                                     this.discover_mailbox(window, cx)
                                 }),
                             ),
-                    ),
+                    )),
             ))
             .child(if saved {
                 dialog::field_with_hint(
