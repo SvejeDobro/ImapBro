@@ -91,6 +91,15 @@ pub struct Provider {
 
 impl Provider {
     pub fn google() -> Self {
+        // A test's stand-in for Google, on this machine.
+        #[cfg(feature = "test-hooks")]
+        if let Ok(stand_in) = std::env::var("IMAPBRO_TEST_GOOGLE") {
+            return Self {
+                authorize_url: format!("{stand_in}/auth"),
+                token_url: format!("{stand_in}/token"),
+                scope: "https://mail.google.com/".to_owned(),
+            };
+        }
         Self {
             authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
             token_url: "https://oauth2.googleapis.com/token".to_owned(),

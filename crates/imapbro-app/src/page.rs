@@ -138,6 +138,16 @@ impl MessagePage {
             .update(cx, |view, _| view.load_url(&format!("{BASE}m/{number}")));
     }
 
+    /// The page the web view was last handed and how many pictures go
+    /// with it, for the test driver.
+    #[cfg(feature = "test-driver")]
+    pub fn shown(&self) -> (String, usize) {
+        self.served
+            .lock()
+            .map(|served| (served.html.clone(), served.pictures.len()))
+            .unwrap_or_default()
+    }
+
     /// Shows or hides the native view. Hidden, it keeps its page.
     pub fn set_visible<T: 'static>(&self, visible: bool, cx: &mut Context<T>) {
         self.view.update(cx, |view, _| {

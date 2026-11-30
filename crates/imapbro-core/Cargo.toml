@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Lets a test send what is meant for Google to stand-ins on this machine
+# (`oauth::Provider::google`, `imap::stand_in`). Never in a release.
+test-hooks = []
+
 [dependencies]
 ammonia = "4.2.5"
 base64 = "0.22.1"

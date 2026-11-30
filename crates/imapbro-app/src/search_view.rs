@@ -17,7 +17,7 @@ use imapbro_core::search::{Query, Term};
 use jiff::civil::Date;
 
 use crate::dialog::{self, Width};
-use crate::driver;
+use crate::driver::{self, Spot as _};
 use crate::i18n::t;
 use crate::when;
 
@@ -259,9 +259,19 @@ impl Render for SearchView {
         let muted = cx.theme().muted_foreground;
         let today = today();
         let quick = |id: &'static str, label: &'static str, first: Option<Date>| {
-            dialog::helper(id, label)
-                .on_click(cx.listener(move |this, _, window, cx| this.period(first, window, cx)))
+            driver::named(
+                id,
+                dialog::helper(id, label).on_click(
+                    cx.listener(move |this, _, window, cx| this.period(first, window, cx)),
+                ),
+            )
         };
+        let chosen = |picker: &Entity<DatePickerState>| {
+            let day = picker.read(cx).date_time().start();
+            day.map(|day| day.date().to_string()).unwrap_or_default()
+        };
+        driver::say("search-since", chosen(&self.since));
+        driver::say("search-until", chosen(&self.until));
         let periods = div()
             .flex()
             .flex_wrap()
@@ -292,7 +302,7 @@ impl Render for SearchView {
                     .items_center()
                     .gap_3()
                     .child(
-                        div().w(px(170.)).child(
+                        div().w(px(170.)).spot("search-since").child(
                             DatePicker::new(&self.since)
                                 .cleanable(true)
                                 .placeholder(t!("any day")),
@@ -300,7 +310,7 @@ impl Render for SearchView {
                     )
                     .child(div().text_sm().text_color(muted).child(t!("to")))
                     .child(
-                        div().w(px(170.)).child(
+                        div().w(px(170.)).spot("search-until").child(
                             DatePicker::new(&self.until)
                                 .cleanable(true)
                                 .placeholder(t!("any day")),

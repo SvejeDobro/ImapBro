@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 # The test driver (src/driver.rs): a script works the window by name. Never
 # in a release.
-test-driver = []
+test-driver = ["imapbro-core/test-hooks"]
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

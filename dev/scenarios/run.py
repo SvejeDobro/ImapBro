@@ -5,7 +5,7 @@
     python -I dev/scenarios/run.py restore kill       # those whose name has one of the words
     python -I dev/scenarios/run.py --list
     python -I dev/scenarios/run.py --seed 7 --repeat 5   # seeds 7..11
-    python -I dev/scenarios/run.py --slow --jobs 1
+    python -I dev/scenarios/run.py --slow --jobs 1     # also those that take minutes
 
 Each scenario gets mailboxes of invented users and archives of its own under
 target/scenarios/<name>-<seed>/, with a log.txt of every command, what it
@@ -30,6 +30,8 @@ import kit  # noqa: E402
 from cases import ONLY, SCENARIOS, WINDOW  # noqa: E402
 import cases_window  # noqa: E402,F401  (adds its scenarios to the list)
 import cases_fake  # noqa: E402,F401
+import cases_window_more  # noqa: E402,F401
+import cases_google  # noqa: E402,F401
 
 OUT = kit.ROOT / "target" / "scenarios"
 
@@ -71,8 +73,9 @@ def main() -> int:
         builds = [["cargo", "build", "-q", "-p", "imapbro-cli"]]
         if any(name in WINDOW for name, _ in chosen):
             # The app with its test driver, apart from the ordinary build.
-            builds.append(["cargo", "build", "-q", "-p", "imapbro-app", "--features", "test-driver",
-                           "--target-dir", "target/driver"])
+            # The command line beside it lets a scenario stand in for Google.
+            builds.append(["cargo", "build", "-q", "-p", "imapbro-app", "-p", "imapbro-cli", "--features",
+                           "imapbro-app/test-driver,imapbro-cli/test-hooks", "--target-dir", "target/driver"])
         for build in builds:
             if subprocess.run(build, cwd=kit.ROOT).returncode != 0:
                 print("The program does not build.")

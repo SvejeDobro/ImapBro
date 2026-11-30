@@ -60,10 +60,19 @@ answers in an odd but legal shape, folders that may not be opened, a
 connection closed at a chosen command. It keeps every command it is sent,
 so a scenario can also say what the program must never send. A new way a
 server may misbehave is a new quirk there and a scenario.
-`cases_window.py` holds the scenarios that work the app's window (their
-names begin with `window_`; `--no-window` leaves them out): they click and
-type through the app's test driver and check what the window says against
-the archive and the server. Each run
+`cases_window.py` and `cases_window_more.py` hold the scenarios that work
+the app's window (their names begin with `window_`; `--no-window` leaves
+them out): they click and type through the app's test driver and check what
+the window says against the archive and the server. `cases_google.py` signs
+in to a mailbox at Google without Google: `fakegoogle.py` is the sign-in
+page and the token endpoint, the made-up IMAP server is Gmail, and the
+scenario is the browser and the person in front of it. The program goes
+there only when it is built with the `test-hooks` feature of the core
+(which the app's `test-driver` turns on, and the runner builds the command
+line with it beside the app, in `target/driver`) and `IMAPBRO_TEST_GOOGLE`
+and `IMAPBRO_TEST_GMAIL` say where; everything above the connection is then
+as with Google. Never in a release. `--slow` adds the scenarios that take
+minutes: a large mailbox, and the sync by the clock. Each run
 writes `target/scenarios/<name>-<seed>/log.txt`: every command, its output
 and every check. A scenario states what must hold; when one fails, either
 the program is fixed or the owner agrees the expectation was wrong. Never
@@ -92,7 +101,9 @@ the sayings of the frame just drawn, and sends clicks and keys the way the
 user's arrive, inside the process: no real pointer, no need for the window
 to be in front. A menu's entries have no names; open it with a right click
 and go down it with the arrow keys. The web view of a message is out of the
-driver's reach. A new control that a person can click gets a name in the
+driver's reach, so the window says what it handed to it (`page`): a
+scenario checks that page, and that a web server of its own was asked for
+nothing. A new control that a person can click gets a name in the
 same change, and a new screen a scenario.
 
 To look at the app without a person at the mouse (for how it looks; for
@@ -234,7 +245,7 @@ backslash escapes inside a heredoc do not survive.
   gpui-webview / WebView2), because only a browser engine lays mail out as
   its sender meant it. The web view is locked down: scripting off, HTML
   cleaned by `message::styled_html` (keeps styling, drops what runs or
-  submits), the page and its pictures served from memory through our own
+  submits, and what the styling would fetch: `url(…)`, `@import`), the page and its pictures served from memory through our own
   protocol under a Content-Security-Policy that allows pictures from that
   address and nothing else, navigation and downloads refused. So opening a
   message still never tells its sender anything. Links are handed to the app

@@ -883,6 +883,23 @@ where
 }
 
 /// Connects and gets as far as an IMAP client that is ready to log in.
+/// A test's stand-in for Gmail: with `IMAPBRO_TEST_GMAIL=127.0.0.1:<port>`
+/// what is meant for Google's IMAP server goes there instead, unencrypted.
+/// Everything above the connection is then as it is with Google: the
+/// account's host, its entry in the credential store, the sign-in.
+#[cfg(feature = "test-hooks")]
+fn stand_in(server: &Server) -> Option<Server> {
+    crate::oauth::Provider::for_host(&server.host)?;
+    let address = std::env::var("IMAPBRO_TEST_GMAIL").ok()?;
+    let (host, port) = address.rsplit_once(':')?;
+    Some(Server {
+        host: host.to_owned(),
+        port: port.parse().ok()?,
+        security: Security::Plain,
+        certificates: server.certificates,
+    })
+}
+
 async fn establish(
     server: &Server,
     seen: &SeenCertificate,
@@ -897,6 +914,10 @@ async fn establish(
     if server.host.is_empty() {
         return Err(ImapError::NoServer);
     }
+    #[cfg(feature = "test-hooks")]
+    let stand_in = stand_in(server);
+    #[cfg(feature = "test-hooks")]
+    let server = stand_in.as_ref().unwrap_or(server);
     let tcp = TcpStream::connect((server.host.as_str(), server.port))
         .await
         .map_err(|source| ImapError::Connect {

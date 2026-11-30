@@ -185,10 +185,14 @@ pub fn safe_html(html: &str, allow_remote_images: bool) -> String {
 /// it. What can run or submit something is still removed: scripts, event
 /// handlers, forms, frames and embedded objects.
 ///
-/// Styling can name things to load (`background: url(...)`), so this is only
-/// safe in a view that loads nothing by itself: the caller must show it with
-/// scripting off and under a Content-Security-Policy. Images in `img` tags
-/// are filtered here as in [`safe_html`].
+/// Styling can name things to load (`background: url(...)`, `@import`).
+/// Those are taken out here ([`without_loads`]), all but the message's own
+/// pictures (`cid:`), whether or not the user asked for the pictures from
+/// the internet: only `img` pictures are ever fetched. CSS is too wide a
+/// language for that to be the only guard, so the caller must still show
+/// the result in a view that loads nothing by itself, with scripting off
+/// and under a Content-Security-Policy. Images in `img` tags are filtered
+/// here as in [`safe_html`].
 pub fn styled_html(html: &str, allow_remote_images: bool) -> String {
     const STYLING: [&str; 16] = [
         "style",
@@ -208,7 +212,7 @@ pub fn styled_html(html: &str, allow_remote_images: bool) -> String {
         "dir",
         "lang",
     ];
-    ammonia::Builder::default()
+    let cleaned = ammonia::Builder::default()
         .add_url_schemes(["cid"])
         .add_tags(["font", "center", "style"])
         .rm_clean_content_tags(["style"])
@@ -216,15 +220,90 @@ pub fn styled_html(html: &str, allow_remote_images: bool) -> String {
         .add_tag_attributes("font", ["face", "size"])
         .url_relative(ammonia::UrlRelative::Deny)
         .attribute_filter(move |element, attribute, value| {
-            if element != "img" || attribute != "src" {
-                return Some(value.into());
-            }
             let lower = value.trim_start().to_ascii_lowercase();
-            let remote = lower.starts_with("http://") || lower.starts_with("https://");
-            (lower.starts_with("cid:") || (remote && allow_remote_images)).then(|| value.into())
+            match (element, attribute) {
+                ("img", "src") => {
+                    let remote = lower.starts_with("http://") || lower.starts_with("https://");
+                    (lower.starts_with("cid:") || (remote && allow_remote_images))
+                        .then(|| value.into())
+                }
+                (_, "style") => Some(without_loads(value).into()),
+                // A picture behind a table or the whole message.
+                (_, "background") => lower.starts_with("cid:").then(|| value.into()),
+                _ => Some(value.into()),
+            }
         })
         .clean(html)
-        .to_string()
+        .to_string();
+    style_sheets_without_loads(&cleaned)
+}
+
+/// Applies [`without_loads`] to the text of every `style` element of cleaned
+/// HTML. Cleaned HTML writes `<` in text as `&lt;`, so `<style` begins an
+/// element, or else sits in an attribute, and then some text that is not CSS
+/// is gone over as well, which takes nothing from its safety.
+fn style_sheets_without_loads(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<style") {
+        let Some(open) = rest[start..].find('>').map(|end| start + end + 1) else {
+            break;
+        };
+        let close = rest[open..]
+            .find("</style>")
+            .map_or(rest.len(), |end| open + end);
+        out.push_str(&rest[..open]);
+        out.push_str(&without_loads(&rest[open..close]));
+        rest = &rest[close..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// CSS without what could make a browser fetch something: `url(…)` that is
+/// not one of the message's own pictures, `@import`, `image-set(…)`, and the
+/// `http://` of any address left, which makes of it a path that leads
+/// nowhere.
+/// Backslashes go first, because an escape can spell any of those names.
+fn without_loads(css: &str) -> String {
+    let css = css.replace('\\', "");
+    // The same length, byte for byte, so places in one are places in the other.
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut at = 0;
+    while let Some(character) = css[at..].chars().next() {
+        let ahead = &lower[at..];
+        if ahead.starts_with("@import") {
+            out.push_str("@x-import");
+            at += "@import".len();
+        } else if ahead.starts_with("image-set(") {
+            out.push_str("none(");
+            at += "image-set(".len();
+        } else if let Some(scheme) = ["https://", "http://"]
+            .into_iter()
+            .find(|scheme| ahead.starts_with(scheme))
+        {
+            // Whatever else may take an address, now or one day.
+            at += scheme.len();
+        } else if ahead.starts_with("url(") {
+            let end = ahead.find(')').map_or(css.len(), |end| at + end + 1);
+            let named = lower[at + "url(".len()..end]
+                .trim_end_matches(')')
+                .trim()
+                .trim_start_matches(['"', '\''])
+                .trim_start();
+            if named.starts_with("cid:") {
+                out.push_str(&css[at..end]);
+            } else {
+                out.push_str("none");
+            }
+            at = end;
+        } else {
+            out.push(character);
+            at += character.len_utf8();
+        }
+    }
+    out
 }
 
 /// Extracts one attachment; `index` counts as [`Parsed::attachments`] does.
@@ -469,6 +548,38 @@ mod tests {
             assert!(!shown.contains(gone), "{gone} survived in {shown}");
         }
         assert!(styled_html(html, true).contains("https://tracker.example/p.gif"));
+    }
+
+    #[test]
+    fn styling_for_the_web_view_names_nothing_to_fetch() {
+        let html = "<style>@import url(\"https://a.example/x.css\"); @IMPORT 'https://b.example/y.css';\
+            body { background: URL( 'https://c.example/p.png' ) no-repeat; color: #123 }\
+            .a { background: u\\72l(https://d.example/p.png) }\
+            .b { background-image: -webkit-image-set(\"https://e.example/p.png\" 1x) }\
+            .c { background: url(cid:logo@x); font-family: \"Šećer\", serif }\
+            .d { background: url(https://f.example/unfinished </style>\
+            <table background=\"https://g.example/p.png\"><tr>\
+            <td background=\"cid:tlo@x\" style=\"color: red; background: url('https://h.example/p.png')\">\
+            Tekst</td></tr></table>";
+        for allowed in [false, true] {
+            let shown = styled_html(html, allowed);
+            let lower = shown.to_ascii_lowercase();
+            // What is left of an address is a path that leads nowhere.
+            for gone in ["://", "@import", "image-set(", "background=\"g."] {
+                assert!(!lower.contains(gone), "{gone} survived in {shown}");
+            }
+            assert_eq!(lower.matches("url(").count(), 1, "{shown}");
+            for kept in [
+                "color: #123",
+                "url(cid:logo@x)",
+                "font-family: \"Šećer\", serif",
+                "background=\"cid:tlo@x\"",
+                "color: red",
+                "Tekst",
+            ] {
+                assert!(shown.contains(kept), "{kept} is missing from {shown}");
+            }
+        }
     }
 
     #[test]

@@ -1539,6 +1539,7 @@ impl AccountsView {
         }
         form = form.children(self.render_state(cx));
         if let Some(url) = self.sign_in_url.clone() {
+            driver::say("sign-in-url", &url);
             form = form.child(
                 div()
                     .flex()

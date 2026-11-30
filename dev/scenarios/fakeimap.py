@@ -15,6 +15,7 @@ shared checks work on it.
 """
 from __future__ import annotations
 
+import base64
 import re
 import socket
 import threading
@@ -76,6 +77,11 @@ class FakeServer:
         # Close the connection, without a word, when the n-th command of
         # this name arrives: {"UID FETCH": 3}.
         self.drop_at: dict[str, int] = {}
+        # As Gmail: no password is taken, only one of these access tokens,
+        # each for the address it names (fakegoogle.py hands them out).
+        self.tokens: dict[str, str] | None = None
+        # Who got in, in order.
+        self.logins: list[str] = []
         self._seen: dict[str, int] = {}
         self._lock = threading.RLock()
         self._listener = socket.socket()
@@ -166,7 +172,9 @@ class FakeServer:
         try:
             capabilities = "IMAP4rev1" + ("" if "no_uidplus" in self.quirks else " UIDPLUS") \
                 + ("" if "no_special_use" in self.quirks else " SPECIAL-USE") \
-                + (" LOGINDISABLED" if "login_disabled" in self.quirks else "")
+                + (" LOGINDISABLED" if "login_disabled" in self.quirks else "") \
+                + (" AUTH=XOAUTH2" if self.tokens is not None else "")
+            known = self.tokens is None
             send(f"* OK [CAPABILITY {capabilities}] made-up server ready")
             while True:
                 line = reader.readline()
@@ -189,7 +197,29 @@ class FakeServer:
                     verb, _, arguments = arguments.partition(" ")
                     name = "UID " + verb.upper()
                 shown = f"{name} {arguments}".strip()
-                self.commands.append(re.sub(r'^LOGIN .*', "LOGIN …", shown))
+                self.commands.append(re.sub(r'^(LOGIN|AUTHENTICATE \S+) .*', r"\1 …", shown))
+                if name == "AUTHENTICATE":
+                    # XOAUTH2: the user and the token in one line. A refusal
+                    # is one more line, which says why, and then the "no".
+                    send("+ ")
+                    said = base64.b64decode(reader.readline().strip() or b"").decode("utf-8", "replace")
+                    told = re.fullmatch(r"user=(.*)\x01auth=Bearer (.*)\x01\x01", said)
+                    if self.tokens is not None and told and self.tokens.get(told[2]) == told[1]:
+                        known = True
+                        self.logins.append(told[1])
+                        send(f"{tag} OK {told[1]} authenticated (Success)")
+                    else:
+                        send("+ " + base64.b64encode(b'{"status":"400","schemes":"Bearer",'
+                                                     b'"scope":"https://mail.google.com/"}').decode())
+                        reader.readline()
+                        send(f"{tag} NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)")
+                    continue
+                if name == "LOGIN" and self.tokens is not None:
+                    send(f"{tag} NO [ALERT] Application-specific password required")
+                    continue
+                if not known and name not in ("CAPABILITY", "NOOP", "LOGOUT"):
+                    send(f"{tag} BAD not signed in")
+                    continue
                 self._seen[name] = self._seen.get(name, 0) + 1
                 if self.drop_at.get(name) == self._seen[name]:
                     self.log(f"fake: dropping the connection at {name} number {self._seen[name]}")

@@ -26,6 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROGRAM = ROOT / "target" / "debug" / "imapbro.exe"
+# The same program built with its test hooks, beside the app with its driver.
+HOOKED = ROOT / "target" / "driver" / "debug" / "imapbro.exe"
 HOST = "127.0.0.1"
 TLS_PORT = 31993
 PASSWORD = "tajna123"
@@ -355,10 +357,13 @@ class Archive:
     def __init__(self, ctx: "Context", path: Path):
         self.ctx = ctx
         self.path = path
+        # The program that works on it; a scenario may name the build with
+        # the test hooks (HOOKED) instead.
+        self.program = PROGRAM
 
     def start(self, *arguments: str) -> subprocess.Popen:
         self.ctx.log("$ imapbro " + " ".join(map(str, arguments)) + "   (started)")
-        return subprocess.Popen([str(PROGRAM), *map(str, arguments)], env=self.ctx.env,
+        return subprocess.Popen([str(self.program), *map(str, arguments)], env=self.ctx.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def run(self, *arguments: str, ok: bool | None = True, timeout: float = 600) -> Ran:
@@ -366,7 +371,7 @@ class Archive:
         0, False for any other, None for either."""
         began = time.monotonic()
         try:
-            done = subprocess.run([str(PROGRAM), *map(str, arguments)], env=self.ctx.env,
+            done = subprocess.run([str(self.program), *map(str, arguments)], env=self.ctx.env,
                                   capture_output=True, timeout=timeout)
             code, out, err = done.returncode, done.stdout, done.stderr
         except subprocess.TimeoutExpired as late:
@@ -534,7 +539,9 @@ class Context:
             close()
         for entry in sorted(self.credentials):
             for target in (f"{entry}.{SERVICE}", f"{entry} (OAuth2).{SERVICE}"):
-                subprocess.run(["cmdkey", f"/delete:{target}"], capture_output=True)
+                # As one string: cmdkey wants the quotes round the name, not
+                # round the whole argument, when the name has a space in it.
+                subprocess.run(f'cmdkey /delete:"{target}"', capture_output=True)
         self._log.close()
 
 

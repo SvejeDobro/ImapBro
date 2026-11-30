@@ -9,6 +9,10 @@ publish.workspace = true
 name = "imapbro"
 path = "src/main.rs"
 
+[features]
+# See the feature of the same name in imapbro-core. Never in a release.
+test-hooks = ["imapbro-core/test-hooks"]
+
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

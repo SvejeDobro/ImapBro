@@ -971,9 +971,37 @@ impl MainView {
         if let Some(preview) = &self.preview {
             driver::say("open", &preview.subject);
             driver::say("open-from", &preview.from);
+            driver::say("open-to", &preview.to);
             driver::say("open-remote-images", preview.remote_images.to_string());
-            for (name, _) in &preview.attachments {
-                driver::say("open-file", name);
+            driver::say("open-view", format!("{:?}", preview.view));
+            driver::say("open-text", &preview.text);
+            for place in &preview.places {
+                driver::say("open-place", place);
+            }
+            for (name, size) in &preview.attachments {
+                let click = if opens_directly(name) { "open" } else { "save" };
+                driver::say("open-file", format!("{name}|{size}|{click}"));
+            }
+            match preview.view {
+                BodyView::Headers => driver::say("open-shown", &preview.headers),
+                BodyView::Source => {
+                    driver::say(
+                        "open-shown",
+                        preview.source.as_ref().unwrap_or(&preview.headers),
+                    );
+                }
+                BodyView::Original | BodyView::Text => {}
+            }
+            // What the web view was handed, when it is what shows the message.
+            #[cfg(feature = "test-driver")]
+            if self.shows_page()
+                && preview.view == BodyView::Original
+                && preview.html.is_some()
+                && let Some(page) = &self.page
+            {
+                let (html, pictures) = page.shown();
+                driver::say("page", html);
+                driver::say("page-pictures", pictures.to_string());
             }
         }
         for folder in &self.pending {
@@ -2989,7 +3017,8 @@ impl MainView {
                                         .child(readable_size(*size)),
                                 ),
                         )
-                        .child(
+                        .child(driver::named(
+                            format!("attachment-open:{index}"),
                             // What a click does is what the button says: only
                             // files that cannot run anything are opened.
                             Button::new(SharedString::from(format!("attachment-{index}")))
@@ -3001,8 +3030,9 @@ impl MainView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_attachment(index, cx)
                                 })),
-                        )
-                        .child(
+                        ))
+                        .child(driver::named(
+                            format!("attachment-save:{index}"),
                             Button::new(SharedString::from(format!("save-{index}")))
                                 .small()
                                 .ghost()
@@ -3011,7 +3041,7 @@ impl MainView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_attachment(index, cx)
                                 })),
-                        ),
+                        )),
                 );
             }
             header = header.child(files);
@@ -3065,7 +3095,9 @@ impl MainView {
                 TabBar::new("body-views")
                     .underline()
                     .selected_index(selected)
-                    .children(views.iter().map(|(_, label)| Tab::new().label(*label)))
+                    .children(views.iter().map(|(view, label)| {
+                        Tab::new().label(*label).spot(format!("view:{view:?}"))
+                    }))
                     .on_click(cx.listener(move |this, index: &usize, _, cx| {
                         if let Some(view) = kinds.get(*index) {
                             this.show_body(*view, cx);
