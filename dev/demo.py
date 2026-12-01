@@ -386,6 +386,9 @@ class Maker:
                 out.append(Mail("Sent", when, raw))
             previous = identity
             when += timedelta(hours=self.random.randint(2, 70), minutes=self.random.randint(0, 59))
+            if not 7 <= when.hour <= 18:
+                # Nobody in this story writes at night.
+                when = (when + timedelta(hours=10)).replace(hour=self.random.randint(8, 17))
 
     def invoice(self, owner, out):
         vendor, address, prefix, things = self.random.choice(VENDORS)
