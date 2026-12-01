@@ -47,6 +47,7 @@ fn style_label(style: DateStyle) -> SharedString {
             let example = match i18n::language() {
                 Language::English => "2026-11-28",
                 Language::Croatian => "28.11.2026.",
+                Language::German => "28.11.2026",
             };
             format!("{} · {example}", t!("As the language")).into()
         }
@@ -64,6 +65,9 @@ pub struct SettingsView {
     zones: Entity<SelectState<Zones>>,
     styles: Entity<SelectState<Choices>>,
     intervals: Entity<SelectState<Choices>>,
+    /// The languages, each by its own name: a list, since there will be
+    /// more of them than fit side by side.
+    languages: Entity<SelectState<Choices>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,7 +106,34 @@ impl SettingsView {
         let intervals =
             cx.new(|cx| SelectState::new(interval_labels.clone(), row(chosen), window, cx));
 
+        let language_names: Choices = Language::ALL
+            .into_iter()
+            .map(|language| language.name().into())
+            .collect();
+        let chosen = Language::ALL
+            .iter()
+            .position(|language| *language == i18n::language())
+            .unwrap_or(0);
+        let languages =
+            cx.new(|cx| SelectState::new(language_names.clone(), row(chosen), window, cx));
+
         let _subscriptions = vec![
+            cx.subscribe(&languages, move |_, _, event: &SelectEvent<Choices>, cx| {
+                let SelectEvent::Confirm(Some(choice)) = event else {
+                    return;
+                };
+                let Some(language) = Language::ALL
+                    .into_iter()
+                    .find(|language| language.name() == choice.as_ref())
+                else {
+                    return;
+                };
+                i18n::set_language(language);
+                let mut settings = Settings::load();
+                settings.language = Some(language.code().to_owned());
+                settings.save();
+                cx.refresh_windows();
+            }),
             cx.subscribe(&zones, move |_, _, event: &SelectEvent<Zones>, cx| {
                 let SelectEvent::Confirm(choice) = event;
                 let name = choice
@@ -157,6 +188,7 @@ impl SettingsView {
             zones,
             styles,
             intervals,
+            languages,
             _subscriptions,
         }
     }
@@ -188,25 +220,6 @@ impl Render for SettingsView {
             cx,
         );
 
-        let current = i18n::language();
-        let languages = dialog::segmented(
-            "language",
-            Language::ALL
-                .into_iter()
-                .map(|language| (language.name().into(), language == current)),
-            |index, _, cx| {
-                let Some(language) = Language::ALL.get(index).copied() else {
-                    return;
-                };
-                i18n::set_language(language);
-                let mut settings = Settings::load();
-                settings.language = Some(language.code().to_owned());
-                settings.save();
-                cx.refresh_windows();
-            },
-            cx,
-        );
-
         let on_start = Settings::load().archive(&self.dir).sync_on_start;
         let dir = self.dir.clone();
         let start_switch = Switch::new("sync-on-start")
@@ -227,7 +240,9 @@ impl Render for SettingsView {
                         .child(dialog::group_row(
                             t!("Language"),
                             Some(t!("Some texts change only after the app is restarted.").into()),
-                            languages,
+                            div()
+                                .w(px(SELECT_WIDTH))
+                                .child(Select::new(&self.languages)),
                             false,
                             cx,
                         )),

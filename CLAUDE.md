@@ -572,20 +572,26 @@ backslash escapes inside a heredoc do not survive.
 
 ## Text and languages
 
-- English is the app's language; Croatian is a translation, and the user's
-  own language. Every text a user can see is written in English inside
+- English is the app's language; Croatian (the user's own language) and
+  German are translations. Every text a user can see is written in English inside
   `t!("…")` (`imapbro-app/src/i18n.rs`), with values passed by name:
   `t!("Copying: {copied} of {total}", copied = a, total = b)`. That English
   is also the key of the translation.
-- Translations are `locales/hr/*.json`, `"English": "Hrvatski"`, built into
-  the program. A test fails if a `t!` text has no Croatian, if a translation
-  is no longer used, or if two files translate the same text differently. So
-  a new text means a new line in one of those files in the same change.
+- Translations are `locales/<code>/*.json` (`hr`, `de`),
+  `"English": "translation"`, built into the program. A test fails if a
+  `t!` text lacks a translation in any language, if a translation is no
+  longer used, or if two files of a language translate the same text
+  differently. So a new text means a new line in every language in the
+  same change. German addresses the user as "Sie".
+- A new language is a variant of `i18n::Language` (its code, its own name,
+  its files, how it writes dates) and a directory of the same six files;
+  the settings screen lists the languages by their own names in a select,
+  in the order of `Language::ALL`.
 - No plural forms: word counts as "Messages: 5", not "5 messages", where a
   singular would read wrong.
 - The language is `IMAPBRO_LANG`, else the settings (chosen on the settings
   screen), else the system's if it is one of ours, else English. Tests and
-  `drive.ps1` runs are in English unless `IMAPBRO_LANG=hr` is set.
+  `drive.ps1` runs are in English unless `IMAPBRO_LANG` says `hr` or `de`.
 - Errors from the core (`error_chain`) are English and are passed into
   translated texts as values. Dates follow the language unless the user
   chose a form for them (`when.rs`). The date picker's calendar is the

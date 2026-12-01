@@ -10,15 +10,15 @@
 //!
 //! A translation is a JSON file of `"English": "translation"` pairs in
 //! `locales/<language>/`, built into the program. A text without a
-//! translation is shown in English; a test keeps the Croatian files complete
-//! and free of leftovers. Values are put in by name, so a translation may
+//! translation is shown in English; a test keeps every language's files
+//! complete and free of leftovers. Values are put in by name, so a translation may
 //! order them as its grammar likes.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Environment variable that sets the language (`en`, `hr`), for trying the
+/// Environment variable that sets the language (`en`, `hr`, `de`), for trying the
 /// app in one without changing the settings.
 const LANGUAGE_VARIABLE: &str = "IMAPBRO_LANG";
 
@@ -26,16 +26,19 @@ const LANGUAGE_VARIABLE: &str = "IMAPBRO_LANG";
 pub enum Language {
     English,
     Croatian,
+    German,
 }
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::English, Self::Croatian];
+    /// In the order of their own names, as a list to choose from shows them.
+    pub const ALL: [Self; 3] = [Self::German, Self::English, Self::Croatian];
 
     /// The code the language goes by in settings and locale names.
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::Croatian => "hr",
+            Self::German => "de",
         }
     }
 
@@ -44,6 +47,7 @@ impl Language {
         match self {
             Self::English => "English",
             Self::Croatian => "Hrvatski",
+            Self::German => "Deutsch",
         }
     }
 
@@ -63,6 +67,7 @@ static CURRENT: AtomicU8 = AtomicU8::new(0);
 pub fn language() -> Language {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::Croatian,
+        2 => Language::German,
         _ => Language::English,
     }
 }
@@ -71,6 +76,7 @@ pub fn set_language(language: Language) {
     let number = match language {
         Language::English => 0,
         Language::Croatian => 1,
+        Language::German => 2,
     };
     CURRENT.store(number, Ordering::Relaxed);
 }
@@ -103,6 +109,25 @@ const CROATIAN: [&str; 6] = [
     include_str!("../locales/hr/jobs.json"),
 ];
 
+/// The German files, as the Croatian ones.
+const GERMAN: [&str; 6] = [
+    include_str!("../locales/de/transfer.json"),
+    include_str!("../locales/de/main.json"),
+    include_str!("../locales/de/accounts.json"),
+    include_str!("../locales/de/archive.json"),
+    include_str!("../locales/de/restore.json"),
+    include_str!("../locales/de/jobs.json"),
+];
+
+/// The files of a language that is a translation.
+fn files(language: Language) -> Option<&'static [&'static str]> {
+    match language {
+        Language::English => None,
+        Language::Croatian => Some(&CROATIAN),
+        Language::German => Some(&GERMAN),
+    }
+}
+
 fn read(files: &[&str]) -> HashMap<String, String> {
     let mut table = HashMap::new();
     for file in files {
@@ -113,23 +138,34 @@ fn read(files: &[&str]) -> HashMap<String, String> {
     table
 }
 
-fn croatian() -> &'static HashMap<&'static str, &'static str> {
-    static TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        read(&CROATIAN)
-            .into_iter()
-            // Built once and needed for as long as the program runs.
-            .map(|(english, croatian)| (&*english.leak(), &*croatian.leak()))
-            .collect()
-    })
+type Table = HashMap<&'static str, &'static str>;
+
+fn table(files: &[&str]) -> Table {
+    read(files)
+        .into_iter()
+        // Built once and needed for as long as the program runs.
+        .map(|(english, translation)| (&*english.leak(), &*translation.leak()))
+        .collect()
+}
+
+/// The texts of a language that is a translation, read when first asked for.
+fn translation(language: Language) -> Option<&'static Table> {
+    static CROATIAN_TABLE: OnceLock<Table> = OnceLock::new();
+    static GERMAN_TABLE: OnceLock<Table> = OnceLock::new();
+    let files = files(language)?;
+    let kept = match language {
+        Language::English => return None,
+        Language::Croatian => &CROATIAN_TABLE,
+        Language::German => &GERMAN_TABLE,
+    };
+    Some(kept.get_or_init(|| table(files)))
 }
 
 /// `text` in the current language, or as it is if there is no translation.
 pub fn tr(text: &'static str) -> &'static str {
-    match language() {
-        Language::English => text,
-        Language::Croatian => croatian().get(text).copied().unwrap_or(text),
-    }
+    translation(language())
+        .and_then(|table| table.get(text).copied())
+        .unwrap_or(text)
 }
 
 /// Puts `values` into `text` where it names them in braces. The text is
@@ -164,6 +200,7 @@ pub fn date_time_format() -> &'static str {
     match language() {
         Language::English => "%Y-%m-%d %H:%M",
         Language::Croatian => "%d.%m.%Y. %H:%M",
+        Language::German => "%d.%m.%Y %H:%M",
     }
 }
 
@@ -172,7 +209,7 @@ pub fn date_time_format() -> &'static str {
 pub fn short_date_time_format() -> &'static str {
     match language() {
         Language::English => "%b %-d, %H:%M",
-        Language::Croatian => "%d.%m. %H:%M",
+        Language::Croatian | Language::German => "%d.%m. %H:%M",
     }
 }
 
@@ -194,7 +231,15 @@ pub(crate) use t;
 mod tests {
     use std::collections::{BTreeSet, HashMap};
 
-    use super::{CROATIAN, Language, read};
+    use super::{Language, files, read};
+
+    /// The languages that are translations, with their files.
+    fn translations() -> Vec<(Language, &'static [&'static str])> {
+        Language::ALL
+            .into_iter()
+            .filter_map(|language| Some((language, files(language)?)))
+            .collect()
+    }
 
     /// The text of every `t!` in `source`, as the compiler reads it.
     fn texts(source: &str) -> Vec<String> {
@@ -294,33 +339,52 @@ mod tests {
     }
 
     #[test]
-    fn croatian_covers_every_text_and_nothing_else() {
-        let croatian = read(&CROATIAN);
+    fn every_translation_covers_every_text_and_nothing_else() {
         let used = used_texts();
-        let missing: Vec<&String> = used
-            .iter()
-            .filter(|text| !croatian.contains_key(*text))
-            .collect();
-        assert!(missing.is_empty(), "without a translation: {missing:#?}");
-        let unused: Vec<&String> = croatian.keys().filter(|key| !used.contains(*key)).collect();
-        assert!(unused.is_empty(), "translated but not used: {unused:#?}");
-        for (english, translation) in &croatian {
-            assert_eq!(
-                placeholders(english),
-                placeholders(translation),
-                "values differ in the translation of {english:?}"
+        for (language, files) in translations() {
+            let translated = read(files);
+            let missing: Vec<&String> = used
+                .iter()
+                .filter(|text| !translated.contains_key(*text))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{language:?}: without a translation: {missing:#?}"
             );
-            assert!(!translation.trim().is_empty(), "empty: {english:?}");
+            let unused: Vec<&String> = translated
+                .keys()
+                .filter(|key| !used.contains(*key))
+                .collect();
+            assert!(
+                unused.is_empty(),
+                "{language:?}: translated but not used: {unused:#?}"
+            );
+            for (english, translation) in &translated {
+                assert_eq!(
+                    placeholders(english),
+                    placeholders(translation),
+                    "{language:?}: values differ in the translation of {english:?}"
+                );
+                assert!(
+                    !translation.trim().is_empty(),
+                    "{language:?}: empty: {english:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_text_translated_in_two_files_says_the_same_in_both() {
-        let mut seen: HashMap<String, String> = HashMap::new();
-        for file in CROATIAN {
-            for (english, translation) in read(&[file]) {
-                if let Some(earlier) = seen.insert(english.clone(), translation.clone()) {
-                    assert_eq!(earlier, translation, "two translations of {english:?}");
+        for (language, files) in translations() {
+            let mut seen: HashMap<String, String> = HashMap::new();
+            for file in files {
+                for (english, translation) in read(&[file]) {
+                    if let Some(earlier) = seen.insert(english.clone(), translation.clone()) {
+                        assert_eq!(
+                            earlier, translation,
+                            "{language:?}: two translations of {english:?}"
+                        );
+                    }
                 }
             }
         }
@@ -341,7 +405,8 @@ mod tests {
         assert_eq!(Language::from_code("hr"), Some(Language::Croatian));
         assert_eq!(Language::from_code("hr-HR"), Some(Language::Croatian));
         assert_eq!(Language::from_code("en_US.UTF-8"), Some(Language::English));
-        assert_eq!(Language::from_code("de-DE"), None);
+        assert_eq!(Language::from_code("de-DE"), Some(Language::German));
+        assert_eq!(Language::from_code("fr-FR"), None);
         assert_eq!(Language::from_code(""), None);
     }
 }

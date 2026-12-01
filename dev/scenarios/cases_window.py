@@ -390,7 +390,8 @@ def window_settings_are_kept(ctx: Context):
     user, box, archive, account, app = ready(ctx)
     app.click("settings")
     app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
-    app.click("language:Hrvatski")
+    # Deutsch, English, Hrvatski: one down from English.
+    app.choose("setting:Language", 1)
     state = app.wait(lambda state: state.one("dialog") != "Settings", "the screen in the other language")
     ctx.equal(state.one("dialog"), "Postavke", "the screen is in Croatian at once")
     app.click("dialog-close")
@@ -696,6 +697,31 @@ def window_sync_log(ctx: Context):
     ctx.equal([run[2] for run in runs[:3]], ["good", "bad", "good"], "newest first: good, failed, the first one")
     ctx.equal(runs[0][1], "40", "the good one says how many it fetched")
     ctx.check("Failed" in runs[1][3], "the failed one says so", runs[1])
+
+
+@window_scenario
+def window_the_language_is_chosen_from_a_list(ctx: Context):
+    """The language is one of a list on the settings screen: the one below
+    English is taken, the window speaks it at once, and it is remembered."""
+    user, box, archive, account, app = ready(ctx)
+    settings = ctx.dir / "settings.json"
+    app.click("settings")
+    app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+    # Deutsch, English, Hrvatski: one down from English.
+    app.choose("setting:Language", 1)
+    app.wait(lambda state: state.one("dialog") == "Postavke", "the screen in Croatian")
+    ctx.check('"language": "hr"' in settings.read_text(encoding="utf-8"), "the choice is in the settings",
+              settings.read_text(encoding="utf-8")[:300])
+    # And two up from there is German.
+    app.click("setting:Jezik")
+    time.sleep(0.4)
+    app.key("up")
+    app.key("up")
+    app.key("enter")
+    app.wait(lambda state: state.one("dialog") == "Einstellungen", "the screen in German")
+    ctx.check('"language": "de"' in settings.read_text(encoding="utf-8"), "and so is the next one")
+    close_screen(app)
+    ctx.check(app.state().has("sync"), "the window is still there to work with")
 
 
 @window_scenario

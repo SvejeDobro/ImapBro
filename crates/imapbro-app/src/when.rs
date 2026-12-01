@@ -87,6 +87,7 @@ pub fn date_format() -> &'static str {
         DateStyle::Language => match i18n::language() {
             Language::English => "%Y-%m-%d",
             Language::Croatian => "%d.%m.%Y.",
+            Language::German => "%d.%m.%Y",
         },
         DateStyle::Dots => "%d.%m.%Y",
         DateStyle::Iso => "%Y-%m-%d",
