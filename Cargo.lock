@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "imapbro-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "futures",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "imapbro-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4257,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "imapbro-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ammonia",
  "async-imap",
