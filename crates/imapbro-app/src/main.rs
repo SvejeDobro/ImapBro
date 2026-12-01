@@ -2145,6 +2145,7 @@ impl MainView {
             .gap_1()
             .px_3()
             .py_2()
+            .text_sm()
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
@@ -2154,8 +2155,8 @@ impl MainView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(t!(
-                        "Folders awaiting approval: {count}. They are not archived until you \
-                         approve them.",
+                        "New folders found on the server: {count}. They are not archived \
+                         until you approve them.",
                         count = self.pending.len()
                     )))
                     .child(driver::named(
