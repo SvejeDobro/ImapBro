@@ -136,6 +136,17 @@ never point it at an archive of real mail.
 Pass `-ErrorLog <file>` to keep what the app prints to standard error, which
 is where a panic says why the window went away.
 
+For screenshots that are shown to others, and for showing the app to
+someone, `python -I -X utf8 dev/demo.py <directory>` builds the demo: the
+mail of an invented design studio in English, three mailboxes on the test
+Dovecot and an archive of them made by the command line, with mail and a
+folder since deleted on the server, a new folder waiting for a decision,
+new mail for the next sync to find, an account of imported mail, and a
+settings file of its own (start the app with `IMAPBRO_SETTINGS` naming it,
+so the user's settings stay as they are). Every address is under
+`.example`. Its passwords stay in the credential store so that the app can
+sync; `--forget` removes them.
+
 Set `IMAPBRO_SAVE_DIR` to make the app save attachments and messages there
 instead of opening the save dialog, which a script cannot drive, and
 `IMAPBRO_NO_OPEN=1` to keep it from launching other programs (attachment
@@ -361,6 +372,17 @@ backslash escapes inside a heredoc do not survive.
 - Microsoft 365 and Outlook.com take only Microsoft's own sign-in over
   IMAP, which is for a later version: an account on one of their servers
   (`oauth::is_microsoft`) is not tried; the form and `account add` say so.
+- A button with words on it has an icon that says the same, and the same
+  one for the same thing everywhere: a cross to cancel or close, a tick to
+  confirm or save, an open folder to choose a place, a list to prepare a
+  plan, a square to stop. The main action of a screen is filled with a
+  quieter blue than the accent (`theme::BUTTON`); the accent stays for what
+  is selected, linked and unread. Whatever deletes is red: the confirming
+  button solid (`dialog::danger_button`), a button that leads to the
+  question in red letters, the entry of a menu with a red icon.
+- The restore screen lists the folders that hold mail
+  (`folders::with_mail`); a folder that holds none stays as a level, with
+  nothing to tick, while folders below it do.
 - The head of the folder column has one button that opens every account's
   folders, or closes them all when all are open (`toggle_all_accounts`).
 - Colours come from gpui-kit's theme; ours are one accent
