@@ -32,6 +32,7 @@ import cases_window  # noqa: E402,F401  (adds its scenarios to the list)
 import cases_fake  # noqa: E402,F401
 import cases_window_more  # noqa: E402,F401
 import cases_google  # noqa: E402,F401
+import cases_commands  # noqa: E402,F401
 
 OUT = kit.ROOT / "target" / "scenarios"
 

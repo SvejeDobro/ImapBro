@@ -1,5 +1,6 @@
 mod prefs;
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -657,8 +658,7 @@ async fn account_add(
 
     let password = match std::env::var(PASSWORD_VARIABLE) {
         Ok(password) => password,
-        Err(_) => rpassword::prompt_password(format!("Password for {}: ", account.username))
-            .context("cannot read the password")?,
+        Err(_) => ask_password(&account.username)?,
     };
     let mut server = Server {
         host: account.host.clone(),
@@ -693,6 +693,20 @@ async fn account_add(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Asks the person at the terminal for a password. Run by a script or a
+/// scheduled task there is nobody to answer, and the prompt, which reads the
+/// console whatever the input is, would wait for ever: that is refused.
+fn ask_password(username: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "there is no password for {username}: set {PASSWORD_VARIABLE}, or run the command \
+             in a terminal to be asked for it"
+        );
+    }
+    rpassword::prompt_password(format!("Password for {username}: "))
+        .context("cannot read the password")
+}
+
 /// Removes an account as the app does: from the archive, with the mail no
 /// other account has, and that mail from the disk.
 fn account_remove(dir: &Path, id: i64, yes: bool, keep_password: bool) -> Result<ExitCode> {
@@ -716,6 +730,12 @@ fn account_remove(dir: &Path, id: i64, yes: bool, keep_password: bool) -> Result
         let _ = credentials::delete_token(&account.host, account.port, &account.username);
     }
     println!("Removed account {id}: {}", account.name);
+    // A removal cut short before its mail left the disk, which is what
+    // `compact` is for: a test asks for one with this variable.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("IMAPBRO_TEST_LEAVE_ON_DISK").is_some() {
+        return Ok(ExitCode::SUCCESS);
+    }
     let report = archive
         .compact()
         .context("the account is removed, but its mail is still on the disk")?;
@@ -1257,8 +1277,14 @@ fn import(dir: &Path, path: &Path, account_name: &str, folder: Option<&str>) -> 
         );
     }
 
+    // Whatever the case of its letters, as in the app: "Old mail" and
+    // "old mail" are one account.
     let accounts = archive.accounts()?;
-    let account = match accounts.iter().find(|account| account.name == account_name) {
+    let wanted = account_name.to_lowercase();
+    let account = match accounts
+        .iter()
+        .find(|account| account.name.to_lowercase() == wanted)
+    {
         Some(account) if account.is_local() => account.id,
         Some(account) => bail!(
             "account {} ({}) is an IMAP account; name a local account to import into",
@@ -1372,8 +1398,7 @@ fn export_imap(
         Ok(password) => password,
         Err(_) => match credentials::load_password(&server.host, server.port, username) {
             Ok(Some(password)) => password,
-            _ => rpassword::prompt_password(format!("Password for {username}: "))
-                .context("cannot read the password")?,
+            _ => ask_password(username)?,
         },
     };
     let request = restore::ExportRequest { scope, into };

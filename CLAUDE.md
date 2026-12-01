@@ -60,6 +60,12 @@ answers in an odd but legal shape, folders that may not be opened, a
 connection closed at a chosen command. It keeps every command it is sent,
 so a scenario can also say what the program must never send. A new way a
 server may misbehave is a new quirk there and a scenario.
+`cases_commands.py` is about the command line itself: every command and
+option a person may type has a scenario that reads what it prints (lists,
+marks, dates, counts) and tries what it refuses. A new command or option
+gets one there in the same change. With the test hooks,
+`IMAPBRO_TEST_LEAVE_ON_DISK` makes `account remove` stop before it erases
+the mail, the state `compact` is for.
 `cases_window.py` and `cases_window_more.py` hold the scenarios that work
 the app's window (their names begin with `window_`; `--no-window` leaves
 them out): they click and type through the app's test driver and check what
@@ -543,6 +549,10 @@ backslash escapes inside a heredoc do not survive.
   (`brand::page`): its mark, a heading and a sentence in the user's
   language, with the browser's own light or dark colours. The core's pages
   (`oauth::Pages::default`) are plain English, for the command line.
+- The command line asks for a password only at a terminal
+  (`ask_password`). Run by a script or a scheduled task with no password in
+  `IMAPBRO_PASSWORD` or the store, it says so and ends: the prompt reads
+  the console whatever the input is, and would wait for ever.
 - A local account (`AuthKind::Local`, `Archive::add_local_account`,
   `Account::is_local`) holds imported mail and has no server: host and user
   name are empty and nothing is in the keyring. It is an account like any
@@ -555,6 +565,8 @@ backslash escapes inside a heredoc do not survive.
 - Mail files go in and out through `core::transfer`. Import reads a directory
   of `.eml` files (each sub-directory becomes a folder) or one mbox file, into
   a local account; its folders are archived and decided from the start.
+  The local account is found by its name
+  whatever the case of its letters, in the app and on the command line.
   Import is idempotent: a message its folder already has is skipped, and one
   the user deleted from the archive stays deleted. Export writes what the
   archive holds, mail since deleted on the server included: one `.eml` per
