@@ -20,6 +20,14 @@ const ACCENT_ACTIVE: u32 = 0x2148A3;
 const ACCENT_ON_DARK: u32 = 0x4F7BE6;
 const ACCENT_ON_DARK_HOVER: u32 = 0x628AEA;
 const ACCENT_ON_DARK_ACTIVE: u32 = 0x456FD6;
+/// What fills the main button of a screen: the accent with less of its
+/// colour, so that a button is found without shouting over what is read.
+pub const BUTTON: u32 = 0x3659AB;
+const BUTTON_HOVER: u32 = 0x2F4F99;
+const BUTTON_ACTIVE: u32 = 0x294688;
+const BUTTON_ON_DARK: u32 = 0x4267BC;
+const BUTTON_ON_DARK_HOVER: u32 = 0x4C73CA;
+const BUTTON_ON_DARK_ACTIVE: u32 = 0x3A5CAA;
 
 /// Whether the app is drawn light or dark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +103,14 @@ fn apply(cx: &mut App) {
         } else {
             (ACCENT, ACCENT_HOVER, ACCENT_ACTIVE)
         };
+        let (button, button_hover, button_active) = if theme.mode.is_dark() {
+            (BUTTON_ON_DARK, BUTTON_ON_DARK_HOVER, BUTTON_ON_DARK_ACTIVE)
+        } else {
+            (BUTTON, BUTTON_HOVER, BUTTON_ACTIVE)
+        };
+        let button: Hsla = rgb(button).into();
+        let button_hover: Hsla = rgb(button_hover).into();
+        let button_active: Hsla = rgb(button_active).into();
         let accent: Hsla = rgb(accent).into();
         let hover: Hsla = rgb(hover).into();
         let active: Hsla = rgb(active).into();
@@ -103,9 +119,9 @@ fn apply(cx: &mut App) {
         theme.primary_hover = hover;
         theme.primary_active = active;
         theme.primary_foreground = white;
-        theme.button_primary = accent;
-        theme.button_primary_hover = hover;
-        theme.button_primary_active = active;
+        theme.button_primary = button;
+        theme.button_primary_hover = button_hover;
+        theme.button_primary_active = button_active;
         theme.button_primary_foreground = white;
         theme.ring = accent;
         theme.link = accent;

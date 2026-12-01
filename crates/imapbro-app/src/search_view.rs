@@ -362,6 +362,7 @@ impl Render for SearchView {
             "search-clear",
             Button::new("search-clear")
                 .outline()
+                .icon(Icon::new(IconName::Eraser))
                 .label(t!("Clear the search"))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Apply(String::new())))),
         ))

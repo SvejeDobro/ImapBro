@@ -1587,6 +1587,7 @@ impl MainView {
                     "sync-cancel",
                     Button::new("sync-cancel")
                         .outline()
+                        .icon(Icon::new(assets::IconName::Square))
                         .label(if stopping && !pausing {
                             t!("Stopping…")
                         } else {
@@ -1631,6 +1632,7 @@ impl MainView {
                     "sync-hide",
                     Button::new("sync-hide")
                         .outline()
+                        .icon(Icon::new(assets::IconName::X))
                         .label(t!("Close"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sync_shown = false;
@@ -1650,6 +1652,7 @@ impl MainView {
                 "sync-hide",
                 Button::new("sync-hide")
                     .primary()
+                    .icon(Icon::new(assets::IconName::X))
                     .label(t!("Close"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_shown = false;
@@ -1670,12 +1673,9 @@ impl MainView {
             let mut folders: HashMap<i64, Vec<FolderNode>> = HashMap::new();
             let mut folder = None;
             for account in &accounts {
-                let nodes: Vec<FolderNode> = account_folders(&archive, account.id)
-                    .into_iter()
-                    // A folder nothing was archived from has nothing to
-                    // restore; levels that only group folders stay.
-                    .filter(|node| node.id.is_none() || node.messages > 0)
-                    .collect();
+                // A folder nothing was archived from has nothing to
+                // restore; the levels above those that have stay.
+                let nodes = folders::with_mail(account_folders(&archive, account.id));
                 if let Some(chosen) = nodes
                     .iter()
                     .find(|node| node.id.is_some() && node.id == self.place.folder)
@@ -1766,17 +1766,18 @@ impl MainView {
                                     version = env!("CARGO_PKG_VERSION")
                                 )),
                         )
-                        .child(div().pt_3().child(
-                            driver::named(
+                        .child(
+                            div().pt_3().child(driver::named(
                                 "about-close",
-                                Button::new("about-close").label(t!("Close")).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                Button::new("about-close")
+                                    .icon(Icon::new(assets::IconName::X))
+                                    .label(t!("Close"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.about = false;
                                         cx.notify();
-                                    }),
-                                ),
-                            ),
-                        )),
+                                    })),
+                            )),
+                        ),
                 ),
         )
     }
@@ -2163,6 +2164,7 @@ impl MainView {
                         Button::new("approve-all")
                             .small()
                             .primary()
+                            .icon(Icon::new(assets::IconName::Check))
                             .label(t!("Archive all"))
                             .disabled(self.working)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2173,6 +2175,7 @@ impl MainView {
                         "decline-all",
                         Button::new("decline-all")
                             .small()
+                            .icon(Icon::new(assets::IconName::X))
                             .label(t!("Archive none"))
                             .disabled(self.working)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2192,6 +2195,7 @@ impl MainView {
                     .child(
                         Button::new(SharedString::from(format!("approve-{id}")))
                             .small()
+                            .icon(Icon::new(assets::IconName::Check))
                             .label(t!("Archive it"))
                             .disabled(self.working)
                             .on_click(
@@ -2202,6 +2206,7 @@ impl MainView {
                         Button::new(SharedString::from(format!("decline-{id}")))
                             .small()
                             .ghost()
+                            .icon(Icon::new(assets::IconName::X))
                             .label(t!("Don't archive"))
                             .disabled(self.working)
                             .on_click(
@@ -3475,6 +3480,7 @@ impl MainView {
                             "remote-images",
                             Button::new("remote-images")
                                 .small()
+                                .icon(Icon::new(assets::IconName::Image))
                                 .label(t!("Load images"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.fetch_remote_images(cx)),
@@ -4013,7 +4019,7 @@ impl Render for MainView {
                 .separator()
                 .item(
                     PopupMenuItem::new(label)
-                        .icon(Icon::new(assets::IconName::Trash))
+                        .icon(Icon::new(assets::IconName::Trash).text_color(cx.theme().red))
                         .on_click(move |_, _, cx| {
                             let clicked = clicked.clone();
                             asker

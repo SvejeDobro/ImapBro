@@ -1433,7 +1433,7 @@ impl AccountsView {
                         .child(
                             driver::named("sign-in-again", Button::new("sign-in-again")
                                 .outline()
-                                .label(t!("Sign in again…"))
+                                .icon(Icon::new(IconName::LogIn)).label(t!("Sign in again…"))
                                 .tooltip(t!(
                                     "For when Google no longer accepts the saved sign-in: after a changed password or a withdrawn permission"
                                 ))
@@ -1690,6 +1690,7 @@ impl Render for AccountsView {
                         "save-folders",
                         Button::new("save-folders")
                             .primary()
+                            .icon(Icon::new(IconName::Check))
                             .label(t!("Save"))
                             .disabled(busy || !self.unsaved())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
@@ -1703,6 +1704,7 @@ impl Render for AccountsView {
                     "sign-in-cancel",
                     Button::new("sign-in-cancel")
                         .outline()
+                        .icon(Icon::new(IconName::X))
                         .label(t!("Cancel the sign-in"))
                         .on_click(cx.listener(move |_, _, _, _| {
                             if let Some(cancel) = &cancel {
@@ -1725,6 +1727,7 @@ impl Render for AccountsView {
                         "edit-cancel",
                         Button::new("edit-cancel")
                             .outline()
+                            .icon(Icon::new(IconName::X))
                             .label(t!("Cancel"))
                             .disabled(busy)
                             .on_click(
@@ -1736,6 +1739,7 @@ impl Render for AccountsView {
                     "account-check",
                     Button::new("account-check")
                         .primary()
+                        .icon(Icon::new(IconName::ArrowRight))
                         .label(go)
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.go(cx))),
@@ -1747,6 +1751,7 @@ impl Render for AccountsView {
                         "account-back",
                         Button::new("account-back")
                             .outline()
+                            .icon(Icon::new(IconName::ArrowLeft))
                             .label(t!("Back"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1759,6 +1764,7 @@ impl Render for AccountsView {
                         "account-add",
                         Button::new("account-add")
                             .primary()
+                            .icon(Icon::new(IconName::Check))
                             .label(t!("Add account"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.add(cx))),

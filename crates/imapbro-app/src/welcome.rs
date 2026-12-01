@@ -202,6 +202,7 @@ impl Render for Welcome {
                     "welcome-open",
                     Button::new("welcome-open")
                         .outline()
+                        .icon(Icon::new(IconName::FolderOpen))
                         .label(t!("Open the archive in this folder"))
                         .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
                 ))
@@ -209,6 +210,7 @@ impl Render for Welcome {
                     "welcome-create",
                     Button::new("welcome-create")
                         .primary()
+                        .icon(Icon::new(IconName::FolderPlus))
                         .label(t!("Create a new archive here"))
                         .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
                 )),

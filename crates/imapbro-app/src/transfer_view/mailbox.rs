@@ -537,6 +537,7 @@ impl TransferView {
                 "mailbox-stop",
                 Button::new("mailbox-stop")
                     .outline()
+                    .icon(Icon::new(IconName::Square))
                     .label(if stopping {
                         t!("Stopping…")
                     } else {
@@ -550,6 +551,7 @@ impl TransferView {
             )];
         }
         let plan = Button::new("mailbox-plan")
+            .icon(Icon::new(IconName::ListChecks))
             .label(t!("Prepare plan"))
             .disabled(busy)
             .on_click(cx.listener(|this, _, window, cx| this.start_mailbox(false, window, cx)));
@@ -694,6 +696,8 @@ impl TransferView {
             if saved {
                 picker = picker.child(
                     dialog::helper("mailbox-forget", t!("Remove this destination"))
+                        .icon(Icon::new(IconName::Trash).text_color(cx.theme().red))
+                        .text_color(cx.theme().red)
                         .disabled(busy)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.remove_profile(window, cx)),

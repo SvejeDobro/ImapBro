@@ -334,6 +334,7 @@ impl Render for ArchiveView {
                 "archive-reveal",
                 Button::new("archive-reveal")
                     .outline()
+                    .icon(Icon::new(IconName::FolderOpen))
                     .label(t!("Open folder"))
                     .on_click(move |_, _, cx| {
                         if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
@@ -391,6 +392,7 @@ impl Render for ArchiveView {
                         "move-pick",
                         Button::new("move-pick")
                             .outline()
+                            .icon(Icon::new(IconName::FolderOpen))
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -401,6 +403,7 @@ impl Render for ArchiveView {
                         "move-ask",
                         Button::new("move-ask")
                             .outline()
+                            .icon(Icon::new(IconName::FolderInput))
                             .label(t!("Move"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.ask_move(cx))),
@@ -427,6 +430,7 @@ impl Render for ArchiveView {
                         "move-cancel",
                         Button::new("move-cancel")
                             .outline()
+                            .icon(Icon::new(IconName::X))
                             .label(t!("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirming = None;
@@ -437,6 +441,7 @@ impl Render for ArchiveView {
                         "move-go",
                         Button::new("move-go")
                             .primary()
+                            .icon(Icon::new(IconName::Check))
                             .label(t!("Yes, move"))
                             .on_click(cx.listener(|this, _, _, cx| this.start_move(cx))),
                     )),
@@ -514,6 +519,7 @@ impl Render for ArchiveView {
                         "other-pick",
                         Button::new("other-pick")
                             .outline()
+                            .icon(Icon::new(IconName::FolderOpen))
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -524,6 +530,7 @@ impl Render for ArchiveView {
                         "other-open",
                         Button::new("other-open")
                             .outline()
+                            .icon(Icon::new(IconName::ArrowRight))
                             .label(t!("Switch to it"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(false, cx))),
@@ -532,6 +539,7 @@ impl Render for ArchiveView {
                         "other-create",
                         Button::new("other-create")
                             .outline()
+                            .icon(Icon::new(IconName::FolderPlus))
                             .label(t!("Create new"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.open_other(true, cx))),

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -805,6 +806,7 @@ impl Render for RestoreView {
 
         let runnable = self.runnable();
         let plan = Button::new("plan")
+            .icon(Icon::new(IconName::ListChecks))
             .label(t!("Prepare plan"))
             .disabled(self.working)
             .on_click(cx.listener(|this, _, window, cx| this.start(false, window, cx)));
@@ -824,6 +826,7 @@ impl Render for RestoreView {
             "close",
             Button::new("close")
                 .outline()
+                .icon(Icon::new(IconName::X))
                 .label(if self.restored {
                     t!("Close")
                 } else {
@@ -841,6 +844,7 @@ impl Render for RestoreView {
                         "run",
                         Button::new("run")
                             .primary()
+                            .icon(Icon::new(IconName::Undo2))
                             .label(t!(
                                 "Restore {total} messages ({size})",
                                 total = total,

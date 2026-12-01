@@ -123,6 +123,27 @@ pub fn arrange(folders: Vec<FolderInfo>) -> Vec<FolderNode> {
     nodes
 }
 
+/// The folders that hold mail, each still below the levels it is in. A
+/// folder that holds none but has such folders below it stays as a level
+/// that only groups them; without it they would be drawn below whatever
+/// happened to come before.
+pub fn with_mail(nodes: Vec<FolderNode>) -> Vec<FolderNode> {
+    let mut kept: Vec<FolderNode> = Vec::new();
+    // From the end, so that a level knows whether anything below it stays.
+    for mut node in nodes.into_iter().rev() {
+        let holds = node.id.is_some() && node.messages > 0;
+        let groups = kept.last().is_some_and(|below| below.depth > node.depth);
+        if holds {
+            kept.push(node);
+        } else if groups {
+            node.id = None;
+            kept.push(node);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 fn flatten(branch: Branch, parent_path: &str, depth: usize, nodes: &mut Vec<FolderNode>) {
     let mut children: Vec<(Role, String, String, Branch)> = branch
         .children
@@ -160,7 +181,7 @@ fn flatten(branch: Branch, parent_path: &str, depth: usize, nodes: &mut Vec<Fold
 
 #[cfg(test)]
 mod tests {
-    use super::{FolderInfo, Role, arrange};
+    use super::{FolderInfo, Role, arrange, with_mail};
 
     fn folder(id: i64, shown: &str, special_use: Option<&str>) -> FolderInfo {
         FolderInfo {
@@ -188,6 +209,42 @@ mod tests {
         assert_eq!(Role::of("INBOX", "Arhiva/INBOX", None), Role::Plain);
         assert!(Role::Junk.off_by_default() && Role::Trash.off_by_default());
         assert!(!Role::Sent.off_by_default() && !Role::Plain.off_by_default());
+    }
+
+    #[test]
+    fn a_folder_without_mail_stays_only_as_the_level_above_folders_with_mail() {
+        let mut folders = vec![
+            folder(1, "Archive", None),
+            folder(2, "Clients", None),
+            folder(3, "Clients/Hotel", None),
+            folder(4, "Clients/Old", None),
+            folder(5, "Clients/Old/2020", None),
+            folder(6, "Empty", None),
+            folder(7, "Empty/Also empty", None),
+            folder(8, "Loose/Deep", None),
+        ];
+        for id in [2, 4, 6, 7] {
+            folders[id - 1].messages = 0;
+        }
+        let nodes = with_mail(arrange(folders));
+        let shown: Vec<(usize, &str, bool)> = nodes
+            .iter()
+            .map(|node| (node.depth, node.name.as_str(), node.id.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (0, "Archive", true),
+                // Holds nothing itself: a level, with nothing to tick.
+                (0, "Clients", false),
+                (1, "Hotel", true),
+                (1, "Old", false),
+                (2, "2020", true),
+                // "Empty" and what is below it are gone altogether.
+                (0, "Loose", false),
+                (1, "Deep", true),
+            ]
+        );
     }
 
     #[test]

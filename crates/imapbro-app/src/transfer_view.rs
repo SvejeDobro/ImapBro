@@ -492,6 +492,7 @@ impl Render for TransferView {
                         "import-pick-folder",
                         Button::new("import-pick-folder")
                             .outline()
+                            .icon(Icon::new(IconName::FolderOpen))
                             .label(t!("Folder…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -502,6 +503,7 @@ impl Render for TransferView {
                         "import-pick-file",
                         Button::new("import-pick-file")
                             .outline()
+                            .icon(Icon::new(IconName::File))
                             .label(t!("File…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -653,6 +655,7 @@ impl Render for TransferView {
                         "export-pick",
                         Button::new("export-pick")
                             .outline()
+                            .icon(Icon::new(IconName::FolderOpen))
                             .label(t!("Choose…"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -762,6 +765,7 @@ impl Render for TransferView {
             "transfer-cancel",
             Button::new("transfer-cancel")
                 .outline()
+                .icon(Icon::new(IconName::X))
                 .label(t!("Cancel"))
                 .disabled(busy)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TransferEvent::Closed))),

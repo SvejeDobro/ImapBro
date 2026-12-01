@@ -517,9 +517,11 @@ pub fn helper(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
 }
 
 /// A button for something that cannot be undone: solid red, so that it does
-/// not read as switched off. The caller adds `on_click`.
+/// not read as switched off, with the icon of what it does. The caller adds
+/// `on_click`.
 pub fn danger_button(
     id: impl Into<ElementId>,
+    icon: IconName,
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
@@ -532,6 +534,7 @@ pub fn danger_button(
         .flex()
         .items_center()
         .justify_center()
+        .gap_2()
         .rounded(px(6.))
         .bg(red)
         .hover(move |style| style.bg(red.opacity(0.88)))
@@ -539,6 +542,7 @@ pub fn danger_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().primary_foreground)
         .cursor_pointer()
+        .child(Icon::new(icon).small())
         .child(label.into())
 }
 
@@ -728,13 +732,19 @@ pub fn confirm(
                     "question-no",
                     Button::new(SharedString::from(format!("{id}-cancel")))
                         .outline()
+                        .icon(Icon::new(IconName::X))
                         .label(t!("Cancel"))
                         .on_click(on_cancel),
                 ))
                 .child(
-                    danger_button(SharedString::from(format!("{id}-go")), confirm, cx)
-                        .spot("question-yes")
-                        .on_click(on_confirm),
+                    danger_button(
+                        SharedString::from(format!("{id}-go")),
+                        IconName::Trash,
+                        confirm,
+                        cx,
+                    )
+                    .spot("question-yes")
+                    .on_click(on_confirm),
                 ),
         );
 
