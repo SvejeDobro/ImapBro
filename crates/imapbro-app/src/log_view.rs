@@ -84,7 +84,7 @@ impl LogView {
             return div()
                 .text_sm()
                 .text_color(muted)
-                .child(t!("No syncs have been recorded yet."))
+                .child(t!("No archiving has been recorded yet."))
                 .into_any_element();
         }
         let cell = |width: f32| div().w(px(width)).flex_none();
@@ -189,7 +189,7 @@ impl LogView {
 
 impl Render for LogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        dialog::frame("log", Width::L, IconName::ScrollText, t!("Sync log"))
+        dialog::frame("log", Width::L, IconName::ScrollText, t!("Archiving log"))
             .on_close(cx.listener(|_, _, _, cx| cx.emit(LogEvent::Closed)))
             .body(self.render_runs(cx))
     }

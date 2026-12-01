@@ -691,7 +691,7 @@ def window_sync_log(ctx: Context):
     time.sleep(1.1)
     sync(app, ctx)
     app.choose("app-menu", 1)
-    state = app.wait(lambda state: state.one("dialog") == "Sync log", "the log")
+    state = app.wait(lambda state: state.one("dialog") == "Archiving log", "the log")
     runs = state.rows("log-run")
     ctx.equal([run[2] for run in runs[:3]], ["good", "bad", "good"], "newest first: good, failed, the first one")
     ctx.equal(runs[0][1], "40", "the good one says how many it fetched")
@@ -703,7 +703,7 @@ def window_syncs_when_it_starts(ctx: Context):
     """With the switch on, the app syncs by itself when it opens."""
     user, box, archive, account, app = ready(ctx)
     app.click("settings")
-    app.click("setting:Also sync when the app starts")
+    app.click("setting:Also archive mail when the app starts")
     app.wait(lambda state: '"sync_on_start": true' in (ctx.dir / "settings.json").read_text(encoding="utf-8"),
              "the switch to be remembered")
     close_screen(app)

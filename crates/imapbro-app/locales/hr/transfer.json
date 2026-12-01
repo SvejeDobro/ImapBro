@@ -1,5 +1,5 @@
 {
-  "A folder is read as a tree of .eml files, each subfolder becoming a folder; a file is read as an MBOX file. Imported mail goes into a local account: it is never synced, and it can be restored to a mail server like any other mail. Importing the same files again adds nothing.": "Mapa se čita kao stablo .eml datoteka, a svaka podmapa postaje mapa; datoteka se čita kao MBOX datoteka. Uvezena pošta ide u lokalni račun: on se nikad ne sinkronizira, a pošta iz njega može se vratiti na poslužitelj pošte kao i svaka druga. Ponovni uvoz istih datoteka ne dodaje ništa.",
+  "A folder is read as a tree of .eml files, each subfolder becoming a folder; a file is read as an MBOX file. Imported mail goes into a local account: it has no server to archive from, and it can be restored to a mail server like any other mail. Importing the same files again adds nothing.": "Mapa se čita kao stablo .eml datoteka, a svaka podmapa postaje mapa; datoteka se čita kao MBOX datoteka. Uvezena pošta ide u lokalni račun: on nema poslužitelja s kojeg bi se arhiviralo, a pošta iz njega može se vratiti na poslužitelj pošte kao i svaka druga. Ponovni uvoz istih datoteka ne dodaje ništa.",
   "Choose file": "Odaberi datoteku",
   "Comparing the archive with the mailbox…": "Uspoređujem arhivu sa sandučićem…",
   "Destination folder": "Odredišna mapa",

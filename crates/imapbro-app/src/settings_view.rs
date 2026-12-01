@@ -269,7 +269,7 @@ impl Render for SettingsView {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(dialog::section_title(t!("Automatic sync")))
+                            .child(dialog::section_title(t!("Automatic archiving")))
                             .child(
                                 div()
                                     .text_xs()
@@ -282,9 +282,8 @@ impl Render for SettingsView {
                             .child(dialog::group_row(
                                 t!("How often"),
                                 Some(
-                                    t!("The archive is synced by itself only while ImapBro is \
-                                         open.")
-                                    .into(),
+                                    t!("Mail is archived by itself only while ImapBro is open.")
+                                        .into(),
                                 ),
                                 div()
                                     .w(px(SELECT_WIDTH))
@@ -293,7 +292,7 @@ impl Render for SettingsView {
                                 cx,
                             ))
                             .child(dialog::group_row(
-                                t!("Also sync when the app starts"),
+                                t!("Also archive mail when the app starts"),
                                 Some(
                                     t!("Progress is shown in the bar at the bottom of the window.")
                                         .into(),

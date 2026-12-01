@@ -1346,7 +1346,7 @@ impl MainView {
         }
         self.last_sync_attempt = Some(std::time::Instant::now());
         self.working = true;
-        self.job_status = Some(t!("Syncing…").into());
+        self.job_status = Some(t!("Archiving mail…").into());
         self.job_problems.clear();
         self.sync_rows = self
             .archive
@@ -1570,8 +1570,8 @@ impl MainView {
         let frame = dialog::frame(
             "sync",
             dialog::Width::M,
-            assets::IconName::RefreshCw,
-            t!("Synchronization"),
+            assets::IconName::HardDriveDownload,
+            t!("Archiving mail"),
         )
         .on_close(hide)
         .body(rows)
@@ -1675,7 +1675,7 @@ impl MainView {
             for account in &accounts {
                 // A folder nothing was archived from has nothing to
                 // restore; the levels above those that have stay.
-                let nodes = folders::with_mail(account_folders(&archive, account.id));
+                let nodes = folders::with_mail(account_folders(&archive, account.id, Listed::Held));
                 if let Some(chosen) = nodes
                     .iter()
                     .find(|node| node.id.is_some() && node.id == self.place.folder)
@@ -2050,8 +2050,7 @@ impl MainView {
                         this.job_problems.clear();
                         this.job_status = Some(
                             t!(
-                                "Account added; folders to archive: {archived}. Run a sync \
-                                 to fetch the mail.",
+                                "Account added; folders to archive: {archived}. Archive the mail to fetch it.",
                                 archived = archived
                             )
                             .into(),
@@ -2114,7 +2113,7 @@ impl MainView {
         self.job_problems.clear();
         self.job_status = Some(match written {
             Ok(()) if archive_them => t!(
-                "Folders approved: {count}. They will be archived at the next sync.",
+                "Folders approved: {count}. Their mail is fetched at the next archiving.",
                 count = count
             )
             .into(),
@@ -2248,7 +2247,7 @@ impl MainView {
                     && self.sync_rows.iter().any(unfinished);
                 self.sync_paused = paused;
                 let summary: SharedString = if paused {
-                    t!("The sync is paused. What it fetched is kept.").into()
+                    t!("Archiving is paused. What it fetched is kept.").into()
                 } else {
                     summary.into()
                 };
@@ -3627,9 +3626,18 @@ struct TreeRow {
 
 type TreeRows = Rc<HashMap<SharedString, TreeRow>>;
 
-/// The folders of an account that the tree and the restore screen list, in
-/// the order and hierarchy of a mail program.
-fn account_folders(archive: &Archive, account: i64) -> Vec<FolderNode> {
+/// The folders of an account in the order and hierarchy of a mail program.
+/// The tree lists those the user has archived (`Listed::Archived`): a folder
+/// without a tick is not there, whatever was archived from it before; that
+/// mail is still found under the account and by a search. The restore
+/// screen lists every folder the archive holds mail of (`Listed::Held`).
+#[derive(Clone, Copy, PartialEq)]
+enum Listed {
+    Archived,
+    Held,
+}
+
+fn account_folders(archive: &Archive, account: i64, listed: Listed) -> Vec<FolderNode> {
     let folders = archive
         .folders(account)
         .unwrap_or_default()
@@ -3641,9 +3649,13 @@ fn account_folders(archive: &Archive, account: i64) -> Vec<FolderNode> {
                     ..Query::default()
                 })
                 .unwrap_or(0);
-            // A folder that is neither archived nor has anything in the
-            // archive would only be clutter.
-            (messages > 0 || (folder.selected && folder.gone_at.is_none())).then(|| FolderInfo {
+            // A folder that left the server stays while it has mail.
+            let archived = folder.selected && (folder.gone_at.is_none() || messages > 0);
+            let wanted = match listed {
+                Listed::Archived => archived,
+                Listed::Held => messages > 0 || archived,
+            };
+            wanted.then(|| FolderInfo {
                 id: folder.id,
                 shown: imap::display_name(&folder.path),
                 path: folder.path,
@@ -3710,7 +3722,7 @@ fn tree_items(
         if !open {
             continue;
         }
-        for node in account_folders(archive, account.id) {
+        for node in account_folders(archive, account.id, Listed::Archived) {
             let id = match node.id {
                 Some(folder) => Place {
                     account: Some(account.id),
@@ -3869,8 +3881,8 @@ impl Render for MainView {
                     Button::new(SharedString::from(format!("sync-account-{account}")))
                         .ghost()
                         .xsmall()
-                        .icon(Icon::new(assets::IconName::RefreshCw).text_color(muted))
-                        .tooltip(t!("Sync this account only"))
+                        .icon(Icon::new(assets::IconName::HardDriveDownload).text_color(muted))
+                        .tooltip(t!("Archive this account's mail only"))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             syncer
@@ -4074,7 +4086,7 @@ impl Render for MainView {
                                         let errors = view.clone();
                                         let about = view.clone();
                                         menu.item(
-                                            PopupMenuItem::new(t!("Sync log"))
+                                            PopupMenuItem::new(t!("Archiving log"))
                                                 .icon(Icon::new(assets::IconName::ScrollText))
                                                 .on_click(move |_, _, cx| {
                                                     log.update(cx, |this, cx| this.open_log(cx))
@@ -4138,6 +4150,13 @@ impl Render for MainView {
                     .items_center()
                     .gap_3()
                     .p_2()
+                    // A tint of the accent sets the row of tools apart
+                    // from the mail below it.
+                    .bg(cx.theme().primary.opacity(if cx.theme().mode.is_dark() {
+                        0.14
+                    } else {
+                        0.08
+                    }))
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -4181,8 +4200,8 @@ impl Render for MainView {
                                 "sync",
                                 Button::new("sync")
                                     .primary()
-                                    .icon(Icon::new(assets::IconName::RefreshCw))
-                                    .label(t!("Sync"))
+                                    .icon(Icon::new(assets::IconName::HardDriveDownload))
+                                    .label(t!("Archive mail"))
                                     .disabled(self.working || self.restore.is_some())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_sync(None, false, cx)
@@ -4265,7 +4284,7 @@ impl Render for MainView {
                                                 .text_xs()
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(t!(
-                                                    "Last sync: {time}",
+                                                    "Last archived: {time}",
                                                     time = list_time(Some(at), when::now())
                                                 ))
                                         })),

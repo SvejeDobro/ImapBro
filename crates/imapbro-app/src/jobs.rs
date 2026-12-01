@@ -125,7 +125,7 @@ fn run_sync(
         .build()
     {
         Ok(runtime) => runtime,
-        Err(error) => return t!("Cannot start the sync: {error}", error = error),
+        Err(error) => return t!("Cannot start archiving: {error}", error = error),
     };
     let stopped = cancel.clone();
     let options = SyncOptions {
@@ -215,7 +215,7 @@ fn run_sync(
     match result {
         Ok(summary) => {
             let mut text = t!(
-                "Synced: {new} new messages, {flags} flag changes, {gone} deleted on the server",
+                "Archived: {new} new messages, {flags} flag changes, {gone} deleted on the server",
                 new = summary.fetched,
                 flags = summary.flags_changed,
                 gone = summary.gone
@@ -224,7 +224,7 @@ fn run_sync(
                 text.push_str(&t!(" · failed: {count}", count = summary.failures));
             }
             if summary.cancelled {
-                text.push_str(t!(" · stopped; the next sync continues from here"));
+                text.push_str(t!(" · stopped; the next archiving continues from here"));
             }
             text
         }
@@ -233,13 +233,12 @@ fn run_sync(
         Err(error) if imapbro_core::disk_full(&error) => {
             log::problem("sync", &error_chain(&error));
             t!(
-                "The disk with the archive is full, so the sync stopped. What was archived \
-                 before is safe. Free some space and sync again."
+                "The disk with the archive is full, so archiving stopped. What was archived before is safe. Free some space and archive the mail again."
             )
             .to_owned()
         }
         Err(error) => t!(
-            "The sync was interrupted: {error}",
+            "Archiving was interrupted: {error}",
             error = error_chain(&error)
         ),
     }
@@ -929,8 +928,7 @@ fn run_verify(dir: &PathBuf, sender: &UnboundedSender<VerifyStep>) -> Result<Str
             ))
         } else {
             Err(t!(
-                "Damaged records: {count}. Run `imapbro verify` for details; the next sync \
-                 can bring back messages that are still on the server.",
+                "Damaged records: {count}. Run `imapbro verify` for details; the next archiving can bring back messages that are still on the server.",
                 count = report.problems.len()
             ))
         }

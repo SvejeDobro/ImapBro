@@ -370,10 +370,7 @@ impl Render for ArchiveView {
         let mut moving = dialog::section(t!("Moving the archive"))
             .child(dialog::hint(
                 t!(
-                    "The archive is copied to a new, empty folder, the copy is read and checked, \
-                     and only then is the old folder deleted. Syncing is not possible meanwhile. \
-                     The archive should be on a local disk; a network drive is a place for a \
-                     backup."
+                    "The archive is copied to a new, empty folder, the copy is read and checked, and only then is the old folder deleted. Mail cannot be archived meanwhile. The archive should be on a local disk; a network drive is a place for a backup."
                 ),
                 cx,
             ))

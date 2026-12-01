@@ -480,6 +480,8 @@ class Maker:
         out.append(Mail("INBOX" if recent else "Support", when, raw, seen=answered, answered=answered))
         if answered:
             reply = when + timedelta(hours=self.random.randint(1, 20))
+            if not 7 <= reply.hour <= 18:
+                reply = (reply + timedelta(hours=10)).replace(hour=self.random.randint(8, 17))
             text, html = letter([f"Hello {customer[0].split()[0]},",
                                  "Thank you for writing to us. I have looked into it and everything is in order; "
                                  "you will hear from us again by tomorrow with the details.",

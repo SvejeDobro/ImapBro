@@ -469,10 +469,7 @@ impl Render for TransferView {
             .gap_3()
             .child(dialog::note(
                 t!(
-                    "A folder is read as a tree of .eml files, each subfolder becoming a folder; \
-                     a file is read as an MBOX file. Imported mail goes into a local account: it \
-                     is never synced, and it can be restored to a mail server like any other \
-                     mail. Importing the same files again adds nothing."
+                    "A folder is read as a tree of .eml files, each subfolder becoming a folder; a file is read as an MBOX file. Imported mail goes into a local account: it has no server to archive from, and it can be restored to a mail server like any other mail. Importing the same files again adds nothing."
                 ),
                 cx,
             ))

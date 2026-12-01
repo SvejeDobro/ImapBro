@@ -729,8 +729,8 @@ impl Render for RestoreView {
             .child(scope(
                 "scope-current",
                 ScopeChoice::Current,
-                t!("State at the last sync"),
-                t!("Only the messages that were on the server at the last sync."),
+                t!("State when last archived"),
+                t!("Only the messages that were on the server when mail was last archived."),
             ))
             .child(scope(
                 "scope-everything",

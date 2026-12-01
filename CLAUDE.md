@@ -342,6 +342,18 @@ backslash escapes inside a heredoc do not survive.
   On a dark theme a card is a step lighter than the window
   (`dialog::surface`) and its lines lighter with it (`dialog::edge`): use
   those two inside a screen, not the theme's `background` and `border`.
+- To the user the app archives mail; it does not "sync". The button is
+  "Archive mail", the screen "Archiving mail", the log "Archiving log": a
+  sync sounds like something that goes both ways, and this only ever reads
+  the server. The code, the command line (`imapbro sync`) and this file
+  keep the word sync for the same thing.
+- The folder tree lists the folders the user has archived
+  (`Listed::Archived`); a folder without a tick is not in it, even if mail
+  was archived from it before. That mail is under the account, in "All
+  messages", in a search, and on the restore screen, which lists every
+  folder the archive holds mail of.
+- The row with the search box and the main buttons has a tint of the
+  accent behind it, to set it apart from the mail below.
 - A sync the user starts shows the progress of each account as a screen:
   the folder it is on with how many of its new messages are fetched and how
   many messages the folder holds on the server, and for the account the

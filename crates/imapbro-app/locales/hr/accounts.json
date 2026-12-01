@@ -37,7 +37,7 @@
   "Imported mail": "Uvezena pošta",
   "It is self-signed, expired or issued for another name. If this is your server and you trust it, ImapBro will accept only this certificate for this account.": "Samopotpisan je, istekao ili izdan za drugo ime. Ako je ovo vaš poslužitelj i vjerujete mu, ImapBro će za ovaj račun prihvaćati samo ovaj certifikat.",
   "Leave the password empty to keep the saved one. The changes are saved only after a login with them has worked.": "Ostavite lozinku praznom da ostane spremljena. Promjene se spremaju tek kad prijava s njima uspije.",
-  "Local account for imported mail; it is never synced.": "Lokalni račun za uvezenu poštu; nikad se ne sinkronizira.",
+  "Local account for imported mail; it has no server to archive from.": "Lokalni račun za uvezenu poštu; nema poslužitelja s kojeg bi se arhivirala.",
   "Looking for the server…": "Tražim poslužitelj…",
   "Looks for the IMAP server of the address's domain: in the settings the domain publishes, in Mozilla's list and under the usual names": "Traži IMAP poslužitelj za domenu adrese: u postavkama koje domena objavljuje, na Mozillinom popisu i na uobičajenim imenima",
   "Messages archived": "Arhivirano poruka",
@@ -59,7 +59,7 @@
   "Removing the account…": "Uklanjam račun…",
   "SHA-256 fingerprint: {fingerprint}": "Otisak SHA-256: {fingerprint}",
   "Save": "Spremi",
-  "Saved. Folders archived: {count}; the change applies from the next sync.": "Spremljeno. Arhivira se mapa: {count}; promjena vrijedi od sljedeće sinkronizacije.",
+  "Saved. Folders archived: {count}; the change applies from the next archiving.": "Spremljeno. Arhivira se mapa: {count}; promjena vrijedi od sljedećeg arhiviranja.",
   "Saving the account…": "Spremam račun…",
   "Saving was interrupted.": "Spremanje je prekinuto.",
   "Sign in": "Prijava",
@@ -88,7 +88,7 @@
   "messages only in this account: {count}": "poruka samo u ovom računu: {count}",
   "name@example.com": "ime@primjer.hr",
   "new": "nova",
-  "not on the server": "nema je na poslužitelju",
   "no encryption": "bez šifriranja",
+  "not on the server": "nema je na poslužitelju",
   "{ticked} of {total}": "{ticked} od {total}"
 }

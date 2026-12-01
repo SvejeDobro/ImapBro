@@ -907,7 +907,7 @@ impl AccountsView {
                 self.problem = None;
                 self.note = Some(
                     t!(
-                        "Saved. Folders archived: {count}; the change applies from the next sync.",
+                        "Saved. Folders archived: {count}; the change applies from the next archiving.",
                         count = self.ticked.len()
                     )
                     .into(),
@@ -1255,7 +1255,7 @@ impl AccountsView {
             .gap_3()
             .child(self.render_account_head(account, cx))
             .child(dialog::hint(
-                t!("Local account for imported mail; it is never synced."),
+                t!("Local account for imported mail; it has no server to archive from."),
                 cx,
             ))
             .child(dialog::section_title(t!(
