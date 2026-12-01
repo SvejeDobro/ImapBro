@@ -253,14 +253,14 @@ def window_delete_a_message(ctx: Context):
     user, box, archive, account, app = ready(ctx)
     before = archive.hashes()
     victim = app.state().rows("row")[2]
-    menu(app, victim[0], 2)
+    menu(app, victim[0], 3)
     state = app.wait(lambda state: state.said("question"), "the question before deleting")
     ctx.equal(state.one("question-about"), victim[2], "the question names the message")
     app.click("question-no")
     app.wait(lambda state: not state.said("question"), "the question to go away")
     ctx.equal(archive.hashes(), before, "a no deletes nothing")
 
-    menu(app, victim[0], 2)
+    menu(app, victim[0], 3)
     app.wait(lambda state: state.said("question"), "the question again")
     app.click("question-yes")
     state = app.wait(lambda state: int(state.one("messages")) == len(before) - 1 and state.one("working") == "no",

@@ -329,6 +329,11 @@ backslash escapes inside a heredoc do not survive.
   (`opens_directly`); anything that could run something is offered for saving.
   Every file the app writes for the user is marked as downloaded from the
   internet (`Zone.Identifier`).
+- "Open" beside a message, and the first entry of the menu of one row,
+  hand the message to the program the computer opens mail files with
+  (`hand_to_mail_program`): the archived bytes as an `.eml` in the temp
+  folder of opened attachments, marked as downloaded. The menu of several
+  marked rows has no such entry.
 - The window has three columns: folders, the message list, the message. The
   list is gpui-kit's `List` with two-line rows (`Messages: ListDelegate`), not
   a table; per-message actions hang off its right-click menu, and anything

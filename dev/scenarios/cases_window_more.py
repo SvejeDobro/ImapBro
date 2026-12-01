@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -219,7 +220,35 @@ def window_a_message_is_read(ctx: Context):
     state = app.wait(lambda state: "Attachment opened" in state.one("status"), "the document to open")
     ctx.check(app.alive(), "the app is still there")
 
-    # Where it is, and where it was.
+    # To the mail program, from the button and from the menu of its row.
+    handed = Path(tempfile.gettempdir()) / "ImapBro" / "privici" / sha256(mails[-1].raw)[:12].lower()
+
+    def handed_over(how: str) -> None:
+        state = app.wait(lambda state: "Message opened" in state.one("status"), f"the message to be handed over, {how}")
+        files = list(handed.iterdir()) if handed.is_dir() else []
+        if not ctx.check(len(files) == 1 and files[0].suffix == ".eml",
+                         f"{how}, the message is written as one mail file for the mail program",
+                         [path.name for path in files]):
+            return
+        ctx.check(files[0].name in state.one("status"), f"{how}, the window says which file", state.one("status"))
+        ctx.check(files[0].read_bytes() == mails[-1].raw, f"{how}, the file is the message byte for byte")
+        try:
+            mark = open(str(files[0]) + ":Zone.Identifier", encoding="utf-8", errors="replace").read()
+        except OSError as error:
+            mark = str(error)
+        ctx.check("ZoneId=3" in mark, f"{how}, it is marked as come from the internet", mark)
+        files[0].unlink()
+
+    app.click("open-eml")
+    handed_over("from the button")
+    app.click("attachment-open:0")
+    app.wait(lambda state: "Attachment opened" in state.one("status"), "another line of status")
+    row = next(row for row in app.state().rows("row") if token in row[2])
+    menu(app, row[0], 1)
+    handed_over("from the menu")
+    ctx.check(app.alive(), "the app is still there after both")
+    state = app.state()
+
     ctx.check(any("INBOX" in place and "deleted" not in place for place in state.said("open-place")),
               "the message says which folder it is in", state.said("open-place"))
     uid = {seen.hash: uid for uid, seen in box.messages("INBOX").items()}[sha256(mails[-1].raw)]
@@ -701,7 +730,7 @@ def window_two_windows_on_one_archive(ctx: Context):
     # The second window deletes a message, which rewrites a pack file the
     # first has been reading from.
     victim = second.state().rows("row")[3]
-    menu(second, victim[0], 2)
+    menu(second, victim[0], 3)
     second.wait(lambda state: state.said("question"), "the question before deleting")
     second.click("question-yes")
     second.wait(lambda state: state.one("messages") == str(count - 1) and state.one("working") == "no",
@@ -717,7 +746,7 @@ def window_two_windows_on_one_archive(ctx: Context):
 
     # The message the first window is reading is deleted in the second.
     row = next(row for row in second.state().rows("row") if row[2] == reading[2])
-    menu(second, row[0], 2)
+    menu(second, row[0], 3)
     second.wait(lambda state: state.said("question"), "the question before deleting")
     second.click("question-yes")
     second.wait(lambda state: state.one("messages") == str(count - 2) and state.one("working") == "no",

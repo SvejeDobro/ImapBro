@@ -2869,6 +2869,54 @@ impl MainView {
         .detach();
     }
 
+    /// Hands a message, byte for byte as archived, to the program the
+    /// computer opens mail files with: to answer it, forward it, or read it
+    /// as that program shows it.
+    fn hand_to_mail_program(&mut self, hash: ContentHash, subject: &str, cx: &mut Context<Self>) {
+        let Ok(raw) = self.archive.borrow().read_message(&hash) else {
+            self.job_status = Some(t!("The message cannot be read from the archive.").into());
+            cx.notify();
+            return;
+        };
+        let stem = if subject.trim().is_empty() {
+            t!("message").to_owned()
+        } else {
+            safe_file_name(subject).chars().take(80).collect()
+        };
+        let name = format!("{stem}.eml");
+        // A folder per message, so equal subjects never collide.
+        let dir = opened_attachments_dir().join(&hash.to_string()[..12]);
+        let path = dir.join(&name);
+        let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &raw));
+        self.job_problems.clear();
+        self.job_status = Some(match written {
+            Ok(()) => {
+                mark_as_downloaded(&path);
+                if std::env::var_os(NO_OPEN_VARIABLE).is_none() {
+                    cx.open_with_system(&path);
+                }
+                t!(
+                    "Message opened in the default mail program: {name}",
+                    name = name
+                )
+                .into()
+            }
+            Err(error) => t!("The message cannot be opened: {error}", error = error).into(),
+        });
+        cx.notify();
+    }
+
+    /// Opens the shown message in the default mail program.
+    fn open_shown_message(&mut self, cx: &mut Context<Self>) {
+        let shown = self
+            .preview
+            .as_ref()
+            .and_then(|preview| Some((preview.hash?, preview.subject.clone())));
+        if let Some((hash, subject)) = shown {
+            self.hand_to_mail_program(hash, &subject, cx);
+        }
+    }
+
     /// Opens the shown message in the web browser, cleaned of everything that
     /// could run or load something, so that it can be printed from there.
     fn print_message(&mut self, cx: &mut Context<Self>) {
@@ -3255,6 +3303,16 @@ impl MainView {
         );
         if preview.hash.is_some() {
             title = title
+                .child(driver::named(
+                    "open-eml",
+                    Button::new("open-eml")
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(assets::IconName::ExternalLink))
+                        .label(t!("Open"))
+                        .tooltip(t!("Opens the message in the default mail program"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_shown_message(cx))),
+                ))
                 .child(driver::named(
                     "save-eml",
                     Button::new("save-eml")
@@ -4016,6 +4074,26 @@ impl Render for MainView {
                     t!("Export {count} messages…", count = clicked.len())
                 } else {
                     t!("Export…").to_owned()
+                };
+                // One message can be handed to the mail program; several
+                // would open a window each.
+                let menu = match clicked.as_slice() {
+                    [(hash, subject)] => {
+                        let (hash, subject) = (*hash, subject.clone());
+                        let opener = asker.clone();
+                        menu.item(
+                            PopupMenuItem::new(t!("Open in the default mail program"))
+                                .icon(Icon::new(assets::IconName::ExternalLink))
+                                .on_click(move |_, _, cx| {
+                                    opener
+                                        .update(cx, |this, cx| {
+                                            this.hand_to_mail_program(hash, &subject, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    }
+                    _ => menu,
                 };
                 menu.item(
                     PopupMenuItem::new(export)
