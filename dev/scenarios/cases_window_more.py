@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from cases import ONLY, WINDOW, fill, same_mail, scenario, window_scenario
 from cases_fake import account_on, filled, made_up
 from cases_window import close_screen, idle, menu, open_tree, ready, sync, tree_row
 from kit import HOOKED, PASSWORD, Context, Failed, full_disk, memory_of, mirror, sha256, sound
-from window import Window
+from window import PROGRAM as APP, Window
 
 
 def slow_window_scenario(function):
@@ -1203,3 +1204,67 @@ def window_goes_to_the_notification_area(ctx: Context):
     archive.sync()
     mirror(ctx, archive, account, box, "after the app was closed from the icon")
     sound(ctx, archive)
+
+
+@window_scenario
+def window_a_second_start_brings_the_first_back(ctx: Context):
+    """The app started again with nothing on its command line, as from the
+    Start menu, opens no second window: the first comes up, from the taskbar
+    or from the notification area, and the second start ends. A start that
+    names an archive still gets a window of its own, and a start after the
+    app was killed is the first again."""
+    user, box, archive, account, app = ready(ctx, mails=corpus.simple(ctx.seed, 4), folders=("INBOX",))
+    settings = ctx.dir / "settings.json"
+    running = ctx.dir / "running.json"
+    log = ctx.dir / "logs" / "imapbro.log"
+    desktop = app.desktop()
+
+    def answers() -> int:
+        return json.loads(running.read_text(encoding="utf-8"))["pid"]
+
+    def again(what: str) -> None:
+        ctx.log(f"$ {APP}   (a second start)")
+        second = subprocess.Popen([str(APP)], env=dict(ctx.env, IMAPBRO_LANG="en"),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            code = second.wait(15)
+        except subprocess.TimeoutExpired:
+            second.kill()
+            code = None
+        ctx.equal(code, 0, f"the second start ends by itself ({what})")
+        desktop.wait(lambda: desktop.shown() and not desktop.minimized(), f"the first window back ({what})")
+        ctx.check(app.alive() and app.state().one("screen") == "archive", f"and it is the window it was ({what})")
+
+    ctx.equal(answers(), app.process.pid, "the app says where it can be asked")
+    desktop.minimize()
+    desktop.wait(desktop.minimized, "the window minimized")
+    again("from the taskbar")
+
+    app.click("settings")
+    app.click("setting:Minimize to the notification area")
+    desktop.wait(lambda: len(desktop.icons()) == 1, "the icon")
+    close_screen(app)
+    desktop.minimize()
+    desktop.wait(lambda: desktop.minimized() and not desktop.shown(), "the window away in the notification area")
+    again("from the notification area")
+    ctx.equal(len(desktop.icons()), 1, "there is still one icon")
+    ctx.equal(log.read_text(encoding="utf-8").count("app: started"), 1,
+              "the starts that only brought the window back are not in the log")
+
+    # Naming an archive is asking for a window.
+    other = Window(ctx, archive.path)
+    other.wait(lambda state: state.one("screen") == "archive", "a window of its own for a start that names an archive")
+    ctx.check(app.alive(), "beside the first")
+    ctx.equal(answers(), app.process.pid, "and the first stays the one that answers")
+    other.close()
+    desktop.minimize()
+    desktop.wait(lambda: desktop.minimized() and not desktop.shown(), "the first window away again")
+    again("after another window came and went")
+
+    # Killed, the app leaves its note behind; nobody answers there.
+    app.close()
+    ctx.check(running.exists(), "a killed app leaves its note")
+    alone = Window(ctx)
+    alone.wait(lambda state: state.one("screen") == "archive", "a start after the app was killed opens the archive")
+    ctx.equal(answers(), alone.process.pid, "and is the one that answers now")
+    ctx.check('"minimize_to_tray": true' in settings.read_text(encoding="utf-8"), "with the settings as they were")

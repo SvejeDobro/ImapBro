@@ -453,8 +453,18 @@ backslash escapes inside a heredoc do not survive.
   off the taskbar; winsafe does, without `unsafe`, on the handle found
   among the thread's windows. The icon has no GUID: Windows ties one to the
   program's path, and a trial installation is at another. The menu is made
-  again when the language changes. A second start of the app is a second
-  window with an icon of its own.
+  again when the language changes.
+- A second start of the app that asks for nothing on its command line, as
+  the Start menu's does, opens no second window: it brings up the window of
+  the app that runs, from the taskbar or the notification area, and ends
+  (`instance.rs`). The app that runs listens on a port of this machine and
+  writes the port and a token to `running.json` beside the settings; the
+  one thing that can be asked there is the window. The first app stays the
+  one that answers while it runs, and a note left by an app that was killed
+  is answered by nobody, so the next start is the first again. The second
+  start hands over before it touches the log or the temp files. A start
+  that names an archive, or anything else, opens a window of its own, which
+  is how the app is started twice on one archive.
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are

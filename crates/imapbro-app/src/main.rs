@@ -12,6 +12,7 @@ mod driver;
 mod folders;
 mod i18n;
 mod images;
+mod instance;
 mod jobs;
 mod log;
 mod log_view;
@@ -4665,7 +4666,8 @@ fn remember_window(window: &Window) {
     settings.save();
 }
 
-/// Does what the icon in the notification area, or its menu, asked for.
+/// Does what the icon in the notification area, or its menu, asked for,
+/// or a second start of the app (`instance.rs`).
 fn tray_asked(asked: tray::Asked, shell: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) {
     match asked {
         tray::Asked::Show => tray::bring_back(window),
@@ -4690,6 +4692,13 @@ fn tray_asked(asked: tray::Asked, shell: &WeakEntity<Shell>, window: &mut Window
 }
 
 fn main() {
+    // A start that asks for nothing, as the Start menu's does, brings up
+    // the window of the app that already runs, if one does. Before
+    // anything else: this start then leaves no trace, in the log or among
+    // the files the first one opened.
+    if std::env::args_os().len() <= 1 && instance::hand_over() {
+        return;
+    }
     log::start();
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
     let settings = Settings::load();
@@ -4698,6 +4707,7 @@ fn main() {
     when::set_zone(settings.time_zone.as_deref());
     let (path, start) = arguments();
     let mut asked = tray::listen();
+    instance::serve();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let settings = Settings::load();
@@ -4754,6 +4764,7 @@ fn main() {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 log::note("app", "closed");
+                instance::leave();
                 cx.quit();
             }
         })

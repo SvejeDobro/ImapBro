@@ -21,7 +21,8 @@ use gpui_kit::{App, Global, Window};
 
 use crate::settings::Settings;
 
-/// What the icon or its menu asks the app to do.
+/// What the icon or its menu asks the app to do. A second start of the app
+/// asks for the window the same way (`instance.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
     /// Bring the window back.
