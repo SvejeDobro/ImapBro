@@ -55,7 +55,10 @@ class State:
 
 
 class Window:
-    def __init__(self, ctx: Context, archive: Path | None = None, *arguments: str, language: str = "en"):
+    def __init__(self, ctx: Context, archive: Path | None = None, *arguments: str, language: str = "en",
+                 unseen: bool = False):
+        """`unseen`: the app is expected to open no window on the screen,
+        so there is no first frame to wait for."""
         self.ctx = ctx
         ctx.counter += 1
         self.info = ctx.dir / f"driver-{ctx.counter}.json"
@@ -77,7 +80,8 @@ class Window:
         self.token = info["token"]
         self.socket = socket.create_connection(("127.0.0.1", info["port"]), timeout=30)
         self.reader = self.socket.makefile("r", encoding="utf-8")
-        self.wait(lambda state: state.said("screen"), "the first frame")
+        if not unseen:
+            self.wait(lambda state: state.said("screen"), "the first frame")
 
     def stderr(self) -> str:
         try:

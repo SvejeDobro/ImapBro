@@ -82,10 +82,15 @@ pub fn hand_over() -> bool {
     asked(&running, SHOW, SHOWN)
 }
 
+/// Whether an app runs that answers second starts.
+pub fn runs() -> bool {
+    running().is_some_and(|running| asked(&running, PING, HERE))
+}
+
 /// Begins to answer second starts, unless an app that runs already does:
 /// the first one stays the one that answers.
 pub fn serve() {
-    if running().is_some_and(|running| asked(&running, PING, HERE)) {
+    if runs() {
         return;
     }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else {

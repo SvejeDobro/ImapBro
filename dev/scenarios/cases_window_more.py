@@ -1268,3 +1268,137 @@ def window_a_second_start_brings_the_first_back(ctx: Context):
     alone.wait(lambda state: state.one("screen") == "archive", "a start after the app was killed opens the archive")
     ctx.equal(answers(), alone.process.pid, "and is the one that answers now")
     ctx.check('"minimize_to_tray": true' in settings.read_text(encoding="utf-8"), "with the settings as they were")
+
+
+@window_scenario
+def window_starts_with_windows(ctx: Context):
+    """A switch makes Windows start the app when the user signs in, by a
+    value in the user's part of the registry. Started that way the app
+    opens no window if it keeps an icon in the notification area: it is
+    there, archives when asked, and a click on the icon shows the window
+    where it was last. Without the icon it opens its window as ever."""
+    import winreg
+
+    # A key of the scenario's own, so that this computer never starts a
+    # test build; the app writes there because it is told to.
+    key = rf"Software\ImapBro-scenarios\{ctx.dir.name}"
+    ctx.env["IMAPBRO_TEST_AUTOSTART"] = key
+
+    def forget() -> None:
+        # The scenario's key, and the one above it once it is empty.
+        for name in (key, key.rsplit("\\", 1)[0]):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, name)
+            except OSError:
+                pass
+
+    ctx.closing.append(forget)
+
+    def command() -> str | None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as opened:
+                return winreg.QueryValueEx(opened, "ImapBro")[0]
+        except OSError:
+            return None
+
+    def wait_for(held, what: str) -> None:
+        deadline = time.monotonic() + 10
+        while not held():
+            if time.monotonic() > deadline:
+                raise Failed(f"the registry never said: {what}")
+            time.sleep(0.1)
+
+    def closed_from_the_icon(window: Window, what: str) -> None:
+        window.call("tray", ask="quit")
+        try:
+            code = window.process.wait(15)
+        except subprocess.TimeoutExpired:
+            code = None
+        ctx.equal(code, 0, f"the app closes from the icon's menu ({what})")
+
+    def start_switch(window: Window) -> None:
+        # The switch is the last thing on the screen, below its edge.
+        window.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+        window.wheel("setting:Time zone", -40)
+        time.sleep(0.3)
+        window.click("setting:Start with Windows")
+
+    user, box, archive, account, app = ready(ctx, mails=corpus.simple(ctx.seed, 4), folders=("INBOX",))
+    settings = ctx.dir / "settings.json"
+    wanted = f'"{APP}" --background'
+
+    def held() -> bool:
+        return len(archive.hashes()) == sum(len(messages) for messages in box.snapshot().values())
+
+    ctx.check(command() is None, "nothing starts the app with Windows unless it was asked for", command())
+    app.click("settings")
+    start_switch(app)
+    wait_for(lambda: command() is not None, "the app starts with Windows")
+    ctx.equal(command().lower(), wanted.lower(), "Windows is to run this program, with the word that says who started it")
+    start_switch(app)
+    wait_for(lambda: command() is None, "the app no longer starts with Windows")
+    start_switch(app)
+    wait_for(lambda: command() is not None, "the app starts with Windows again")
+    close_screen(app)
+    app.close()
+
+    # As Windows starts it, with no icon wanted: the window, as ever.
+    plain = Window(ctx, None, "--background")
+    desktop = plain.desktop()
+    ctx.check(desktop.shown() and not desktop.minimized() and plain.state().one("screen") == "archive",
+              "without the icon a start by Windows opens the window")
+    plain.click("settings")
+    plain.click("setting:Minimize to the notification area")
+    desktop.wait(lambda: len(desktop.icons()) == 1, "the icon")
+    close_screen(plain)
+    desktop.minimize()
+    desktop.wait(lambda: desktop.minimized() and not desktop.shown(), "the window away")
+    # Started by Windows once more while it runs: nothing happens.
+    second = subprocess.Popen([str(APP), "--background"], env=dict(ctx.env, IMAPBRO_LANG="en"),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        code = second.wait(15)
+    except subprocess.TimeoutExpired:
+        second.kill()
+        code = None
+    ctx.equal(code, 0, "a second start by Windows ends by itself")
+    time.sleep(1)
+    ctx.check(not desktop.shown() and len(desktop.icons()) == 1, "and brings no window up")
+    closed_from_the_icon(plain, "put away")
+
+    # Where the window was last; a start that shows no window must not
+    # lose it.
+    place = {"x": 120.0, "y": 90.0, "width": 900.0, "height": 640.0, "maximized": False}
+    kept = json.loads(settings.read_text(encoding="utf-8"))
+    kept["window"] = place
+    settings.write_text(json.dumps(kept), encoding="utf-8")
+
+    # As Windows starts it, with the icon: no window at all.
+    unseen = Window(ctx, None, "--background", unseen=True)
+    desktop = unseen.desktop()
+    desktop.wait(lambda: len(desktop.icons()) == 1 and desktop.icon_place() is not None, "the icon of the unseen app")
+    time.sleep(1.5)
+    ctx.check(not desktop.shown() and not desktop.minimized(), "no window on the screen or on the taskbar")
+    fill(box, corpus.simple(ctx.seed + 1, 3))
+    unseen.call("tray", ask="archive")
+    desktop.wait(held, "the mail the icon's menu asked for", 60)
+    ctx.check(not desktop.shown(), "the app archives without ever showing its window")
+    closed_from_the_icon(unseen, "never shown")
+    ctx.equal(json.loads(settings.read_text(encoding="utf-8")).get("window"), place,
+              "the place of the window is as it was")
+
+    unseen = Window(ctx, None, "--background", unseen=True)
+    desktop = unseen.desktop()
+    desktop.wait(lambda: len(desktop.icons()) == 1 and desktop.icon_place() is not None, "the icon once more")
+    desktop.click_icon()
+    desktop.wait(lambda: desktop.shown() and not desktop.minimized(), "the window after a click on the icon")
+    state = unseen.wait(lambda state: state.one("screen") == "archive"
+                        and int(state.one("messages")) == len(archive.hashes()), "the archive in the window")
+    width, height = state.raw["size"]
+    ctx.check(abs(width - place["width"]) <= 24 and abs(height - place["height"]) <= 24,
+              "the window is the size it was last", state.raw["size"])
+    ctx.check(not desktop.maximized(), "and fills no screen")
+    mirror(ctx, archive, account, box, "after the starts by Windows")
+    unseen.click("settings")
+    start_switch(unseen)
+    wait_for(lambda: command() is None, "the switch off takes the value away")

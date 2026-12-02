@@ -38,5 +38,6 @@ winresource = { version = "0.1.34", default-features = false }
 # The icon in the notification area and its menu; see src/tray.rs.
 tray-icon = { version = "0.27.0", default-features = false }
 # Taking the window off the taskbar and bringing it back, which GPUI cannot
-# do, without `unsafe`.
-winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
+# do, and the registry value that starts the app with Windows, all without
+# `unsafe`.
+winsafe = { version = "0.0.29", default-features = false, features = ["advapi", "user"] }

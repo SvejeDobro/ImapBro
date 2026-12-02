@@ -111,7 +111,15 @@ pub fn comes_back_maximized(window: &Window) -> bool {
     imp::comes_back_maximized(window)
 }
 
-/// Brings the window back to where it was and in front.
+/// Whether the window has not been on the screen yet: the app was started
+/// by Windows and went straight to the notification area.
+pub fn never_shown(window: &Window) -> bool {
+    imp::never_shown(window)
+}
+
+/// Brings the window back to where it was and in front. A window that was
+/// never shown is shown by `activate_window`, at the place it was opened
+/// for.
 pub fn bring_back(window: &mut Window) {
     imp::show(window);
     window.activate_window();
@@ -229,10 +237,18 @@ mod imp {
 
     pub fn show(window: &Window) {
         with_handle(window, |handle| {
-            if handle.IsIconic() || !handle.IsWindowVisible() {
+            if handle.IsIconic() {
                 handle.ShowWindow(winsafe::co::SW::RESTORE);
             }
         });
+    }
+
+    pub fn never_shown(window: &Window) -> bool {
+        let mut unseen = false;
+        with_handle(window, |handle| {
+            unseen = !handle.IsWindowVisible() && !handle.IsIconic();
+        });
+        unseen
     }
 
     pub fn comes_back_maximized(window: &Window) -> bool {
@@ -267,6 +283,10 @@ mod imp {
     }
 
     pub fn show(_: &Window) {}
+
+    pub fn never_shown(_: &Window) -> bool {
+        false
+    }
 
     pub fn comes_back_maximized(_: &Window) -> bool {
         false

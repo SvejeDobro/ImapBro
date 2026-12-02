@@ -4,6 +4,7 @@
 
 mod account_view;
 mod archive_view;
+mod autostart;
 mod avatar;
 mod brand;
 mod dialog;
@@ -909,6 +910,8 @@ struct Start {
     search: Option<String>,
     /// Row of the list to open.
     select: Option<usize>,
+    /// Windows started the app, not the user (`autostart.rs`).
+    background: bool,
 }
 
 struct MainView {
@@ -4537,8 +4540,9 @@ impl Render for Shell {
 
 /// What the command line asks for.
 ///
-/// Usage: `imapbro-app [<archive>] [--search TEXT] [--select ROW]`. Without
-/// an archive, the one that was open last is opened.
+/// Usage: `imapbro-app [<archive>] [--search TEXT] [--select ROW]
+/// [--background]`. Without an archive, the one that was open last is
+/// opened.
 fn arguments() -> (Option<PathBuf>, Start) {
     let mut path = None;
     let mut start = Start::default();
@@ -4555,6 +4559,7 @@ fn arguments() -> (Option<PathBuf>, Start) {
                     .next()
                     .and_then(|row| row.to_str().and_then(|row| row.parse().ok()));
             }
+            Some(autostart::FLAG) => start.background = true,
             _ => path = Some(PathBuf::from(argument)),
         }
     }
@@ -4647,6 +4652,10 @@ fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
 
 /// Remembers where the window is, when it is about to close.
 fn remember_window(window: &Window) {
+    // A window that was never on the screen is nowhere worth remembering.
+    if tray::never_shown(window) {
+        return;
+    }
     let (bounds, maximized) = match window.window_bounds() {
         // A minimized window says where it will be when it comes back, but
         // not that it will fill the screen there.
@@ -4696,7 +4705,13 @@ fn main() {
     // the window of the app that already runs, if one does. Before
     // anything else: this start then leaves no trace, in the log or among
     // the files the first one opened.
-    if std::env::args_os().len() <= 1 && instance::hand_over() {
+    let asks: Vec<_> = std::env::args_os().skip(1).collect();
+    if asks.is_empty() && instance::hand_over() {
+        return;
+    }
+    // Started by Windows when the user signed in, with the app running
+    // already: there is nothing to do, and no window to bring up.
+    if asks.len() == 1 && asks[0] == autostart::FLAG && instance::runs() {
         return;
     }
     log::start();
@@ -4721,8 +4736,14 @@ fn main() {
             .unwrap_or_else(|| DEFAULT_FONT.to_owned());
         Theme::global_mut(cx).font_family = font.into();
         let appearance = theme::Appearance::from_code(settings.appearance.as_deref());
+        // Started by Windows, with the icon in the notification area
+        // wanted: the icon is all there is to see until the user asks for
+        // the window.
+        let unseen = start.background && settings.minimize_to_tray;
         let options = WindowOptions {
             window_bounds: Some(window_bounds(&settings, cx)),
+            show: !unseen,
+            focus: !unseen,
             ..TitleBar::window_options()
         };
         let opened_window = open_window(options, cx, |window, cx| {
@@ -4737,6 +4758,11 @@ fn main() {
             driver::start(window, cx);
             let shell = cx.new(|cx| Shell::new(path, start, window, cx));
             tray::apply(cx);
+            // Without the icon nobody could reach a window that is not
+            // shown.
+            if unseen && !tray::is_on(cx) {
+                window.activate_window();
+            }
             // With the icon there, a minimized window leaves the taskbar.
             window
                 .observe_window_visibility(|visibility, window, cx| {

@@ -465,6 +465,19 @@ backslash escapes inside a heredoc do not survive.
   start hands over before it touches the log or the temp files. A start
   that names an archive, or anything else, opens a window of its own, which
   is how the app is started twice on one archive.
+- "Start with Windows" on the settings screen (`autostart.rs`) is a value
+  under the user's own `Run` key in the registry, the program's path and
+  `--background`; no administrator is needed. The registry alone says
+  whether it is on, nothing in the settings: a value that is gone, or that
+  names a program elsewhere, is off. Started with `--background` the app
+  opens no window if it keeps the icon in the notification area
+  (`WindowOptions::show` off; the first `activate_window` shows it where it
+  was last), and its window as ever if it does not, or if the icon could
+  not be made. A window never shown has no place to remember
+  (`tray::never_shown`). Such a start while the app runs does nothing. The
+  installer removes the value when the program is removed. A build with
+  the test driver writes to the key `IMAPBRO_TEST_AUTOSTART` names
+  instead, so that a scenario never makes the computer start a test build.
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are

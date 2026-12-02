@@ -244,18 +244,40 @@ impl Render for SettingsView {
                 crate::tray::apply(cx);
                 cx.notify();
             }));
+        // The registry says whether it is on; see `autostart.rs`.
+        let with_windows = Switch::new("start-with-windows")
+            .checked(crate::autostart::is_on())
+            .on_click(cx.listener(|_, checked: &bool, _, cx| {
+                if let Err(error) = crate::autostart::set(*checked) {
+                    crate::log::problem("starting with Windows", &error);
+                }
+                cx.notify();
+            }));
         // Only Windows has the notification area the icon lives in.
         let window_section = cfg!(windows).then(|| {
-            dialog::section(t!("Window")).child(dialog::group(cx).child(dialog::group_row(
-                t!("Minimize to the notification area"),
-                Some(
-                    t!("A minimized window leaves the taskbar and stays as an icon beside the clock. Mail is still archived by itself, as set above.")
-                        .into(),
-                ),
-                tray_switch,
-                true,
-                cx,
-            )))
+            dialog::section(t!("Window")).child(
+                dialog::group(cx)
+                    .child(dialog::group_row(
+                        t!("Minimize to the notification area"),
+                        Some(
+                            t!("A minimized window leaves the taskbar and stays as an icon beside the clock. Mail is still archived by itself, as set above.")
+                                .into(),
+                        ),
+                        tray_switch,
+                        true,
+                        cx,
+                    ))
+                    .child(dialog::group_row(
+                        t!("Start with Windows"),
+                        Some(
+                            t!("ImapBro starts when you sign in to Windows. With the icon in the notification area it starts there, without a window.")
+                                .into(),
+                        ),
+                        with_windows,
+                        false,
+                        cx,
+                    )),
+            )
         });
 
         let muted = cx.theme().muted_foreground;
