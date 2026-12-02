@@ -33,6 +33,11 @@ OUT = NOTICES / "THIRD-PARTY-NOTICES.txt"
 CONFIG = NOTICES / "about.toml"
 WEBVIEW2_LICENSE = NOTICES / "webview2-license.txt"
 FONT_LICENSE = ROOT / "crates" / "imapbro-app" / "assets" / "fonts" / "LICENSE-IBM-Plex.txt"
+# The installer and the uninstaller are Inno Setup's code. The text here must
+# be the one of the Inno Setup that builds them, where that is on the machine.
+INNO_LICENSE = NOTICES / "inno-setup-license.txt"
+INNO_LICENSE_TOOL = ROOT / "dev" / "release" / "tools" / "inno" / "license.txt"
+INNO_VERSION = "7.1.1"
 PROGRAMS = ["imapbro-app", "imapbro-cli"]
 CARGO_ABOUT_VERSION = "0.9.3"
 TARGET = "x86_64-pc-windows-msvc"
@@ -185,6 +190,17 @@ def render(reports: list[dict]) -> str:
     w("bundled unmodified. Licence (SIL Open Font License 1.1):")
     w("")
     lines.extend(lines_of(FONT_LICENSE))
+    w("")
+    inno = lines_of(INNO_LICENSE)
+    if INNO_LICENSE_TOOL.exists() and lines_of(INNO_LICENSE_TOOL) != inno:
+        raise Problem(f"{INNO_LICENSE.relative_to(ROOT)} is not the licence of the Inno Setup in "
+                      f"{INNO_LICENSE_TOOL.parent.relative_to(ROOT)} (a new version of Inno Setup?)")
+    w(f"Inno Setup {INNO_VERSION} (https://jrsoftware.org/): the ImapBro installer and the")
+    w("uninstaller (unins000.exe) are built with Inno Setup. The Croatian messages of")
+    w("the installer are a changed copy of the unofficial translation in the Inno Setup")
+    w("repository. Inno Setup License:")
+    w("")
+    lines.extend(inno)
     w("")
     heading("4. Licence texts")
     for licence in sorted(texts):

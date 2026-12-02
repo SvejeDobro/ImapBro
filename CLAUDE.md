@@ -642,10 +642,56 @@ system tray.
   drawn from the same shapes by `dev/icon.py` and built into both programs
   by their `build.rs` (winresource), with the publisher's name. The help
   link is `brand::HELP_URL`.
-- Releases will be packaged and signed as the owner's other app is: Inno
+- Releases are packaged and signed as the owner's other app is: Inno
   Setup, per user, and Azure Artifact Signing through signtool, run from the
-  owner's machine and not from CI. Nothing of that is in the repository yet;
-  do not build an installer or sign anything unless asked. This repository is
-  public: the Azure tenant and application ids, like the signing secret, stay
-  out of it. Signing scripts read them from a local file that is not checked
-  in, or from the environment.
+  owner's machine and not from CI. Everything for it is here and nothing
+  reaches into the other project. Do not build a release or sign anything
+  unless asked; a trial (`-Test`) signs nothing. This repository is public:
+  the Azure tenant and application ids, like the signing secret, stay out of
+  it.
+
+## Releases
+
+```
+pwsh -File dev\release\build-release.ps1 -Test    # a trial: unsigned, a test installation
+pwsh -File dev\release\build-release.ps1          # a release, from a clean commit
+pwsh -File dev\release\sign.ps1 -Files <file> [-VerifyOnly]
+pwsh -File dev\release\set-signing-secret.ps1 [-Check | -SelfTest]
+python dev/release/wizard.py                      # the installer's pictures again
+```
+
+- `build-release.ps1` checks first (version `X.Y.Z` from
+  `[workspace.package]`, a clean commit, `dev/notices.py check`, a licence
+  text that is no placeholder), builds both programs with the `dist`
+  profile and `--remap-path-prefix`, proves with `exe_paths.py` that they
+  carry no path and no user name of the machine, signs them, builds the
+  installer (`packaging/windows/imapbro.iss`; ISCC signs the uninstaller
+  and the installer through `sign.ps1`), checks every signature again and
+  writes `SHA256SUMS.txt` and `build.txt` to `target\release-out\<version>`.
+  Whatever fails leaves `DO-NOT-PUBLISH.txt` there. It uploads nothing.
+- A trial goes to `target\release-out\test-<version>`, always with
+  `DO-NOT-PUBLISH.txt`: built from the tree as it is, unsigned, installed
+  under an AppId and a directory of its own (`/DTestInstall`) so that it
+  never mixes with a real installation, and without the licence page while
+  the licence is the placeholder.
+- `sign.ps1` signs and then checks what it signed: `signtool verify /pa`,
+  the publisher `Sve je dobro j.d.o.o.`, a timestamp. Which account,
+  profile and app registration it uses is in
+  `dev/release/signing.local.json`, not checked in, or in
+  `IMAPBRO_SIGN_*` (`config.ps1` says which fields); the secret is in
+  Credential Manager under the entry that file names, and goes only into
+  the environment of the signtool process. The entry is the one the
+  owner's other app uses: one app registration signs for the publisher.
+- The tools are in `dev/release/tools`, not checked in: Inno Setup 7.1.1
+  portable, the Artifact Signing client 1.0.151, and what each was fetched
+  as. `README.md` there says where they came from and how they were
+  verified. signtool is the Windows SDK's.
+- The installer is per user (`%LOCALAPPDATA%\Programs\ImapBro`), installs
+  `imapbro-app.exe`, `imapbro.exe`, `THIRD-PARTY-NOTICES.txt` and, once
+  there is one, `LICENSE.txt`, and leaves settings and archives alone when
+  it is removed. Its `AppId` never changes. English, Croatian and German by
+  the language of Windows; `packaging/windows/README.md` is about the
+  Croatian messages, a changed copy of Inno Setup's unofficial ones.
+- The installer and the uninstaller are Inno Setup's code, so the notices
+  name it: `packaging/notices/inno-setup-license.txt` must be the licence
+  of the Inno Setup in the tools, or `dev/notices.py` stops.

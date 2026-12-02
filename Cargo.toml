@@ -6,3 +6,11 @@ members = ["crates/*"]
 version = "1.0.0"
 edition = "2024"
 publish = false
+
+# What is given to others: `cargo build --profile dist`, by
+# dev/release/build-release.ps1.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = true

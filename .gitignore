@@ -2,3 +2,8 @@
 /target/
 __pycache__/
 /web/
+
+# The tools for building and signing a release (other people's programs,
+# fetched and verified by hand) and which signing account is used.
+/dev/release/tools/
+/dev/release/signing.local.json
