@@ -11,6 +11,7 @@ Nothing here moves the real pointer or needs the window in front.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import socket
 import subprocess
@@ -175,6 +176,10 @@ class Window:
     def alive(self) -> bool:
         return self.process.poll() is None
 
+    def desktop(self) -> "Desktop":
+        """The window as Windows sees it."""
+        return Desktop(self)
+
     def close(self) -> None:
         try:
             self.socket.close()
@@ -189,3 +194,98 @@ class Window:
         errors = self.stderr()
         if "panicked" in errors and not self.may_panic:
             self.ctx.check(False, "the app does not panic", errors.strip()[-500:])
+
+
+class Desktop:
+    """The app's window as Windows itself sees it, asked from outside the
+    app: whether it is on the screen and the taskbar, and the icon the app
+    keeps in the notification area. Minimizing and the click on the icon
+    are sent the way Windows sends the user's."""
+
+    # What the library that keeps the icon calls its window, and the
+    # message Windows sends it about the icon (tray-icon 0.27).
+    ICON_CLASS = "tray_icon_app"
+    ICON_MESSAGE = 6002
+    WM_SYSCOMMAND, SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE = 0x0112, 0xF020, 0xF030, 0xF120
+    WM_LBUTTONUP, WM_RBUTTONUP = 0x0202, 0x0205
+
+    def __init__(self, app: Window):
+        self.app = app
+        self.user = ctypes.WinDLL("user32", use_last_error=True)
+        self.user.FindWindowExW.restype = ctypes.c_void_p
+        self.user.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
+        for function in (self.user.IsWindowVisible, self.user.IsIconic, self.user.IsZoomed):
+            function.argtypes = [ctypes.c_void_p]
+        self.user.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        self.user.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        self.hwnd = app.call("window")["hwnd"]
+
+    def shown(self) -> bool:
+        """On the screen or, minimized, on the taskbar."""
+        return bool(self.user.IsWindowVisible(self.hwnd))
+
+    def minimized(self) -> bool:
+        return bool(self.user.IsIconic(self.hwnd))
+
+    def maximized(self) -> bool:
+        return bool(self.user.IsZoomed(self.hwnd))
+
+    def minimize(self) -> None:
+        self.app.ctx.log("desktop: minimize the window")
+        self.user.PostMessageW(self.hwnd, self.WM_SYSCOMMAND, self.SC_MINIMIZE, 0)
+
+    def maximize(self) -> None:
+        self.app.ctx.log("desktop: maximize the window")
+        self.user.PostMessageW(self.hwnd, self.WM_SYSCOMMAND, self.SC_MAXIMIZE, 0)
+
+    def restore(self) -> None:
+        self.app.ctx.log("desktop: restore the window")
+        self.user.PostMessageW(self.hwnd, self.WM_SYSCOMMAND, self.SC_RESTORE, 0)
+
+    def icons(self) -> list[int]:
+        """The windows the app keeps an icon in the notification area with."""
+        found, after = [], None
+        while True:
+            after = self.user.FindWindowExW(None, after, self.ICON_CLASS, None)
+            if not after:
+                return found
+            owner = ctypes.c_ulong()
+            self.user.GetWindowThreadProcessId(after, ctypes.byref(owner))
+            if owner.value == self.app.process.pid:
+                found.append(after)
+
+    def icon_place(self) -> tuple[int, int, int, int] | None:
+        """Where the notification area shows the app's icon, if it has it."""
+
+        class Identifier(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_ulong), ("hwnd", ctypes.c_void_p), ("id", ctypes.c_uint),
+                        ("guid", ctypes.c_byte * 16)]
+
+        class Rect(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long),
+                        ("bottom", ctypes.c_long)]
+
+        shell = ctypes.WinDLL("shell32")
+        shell.Shell_NotifyIconGetRect.restype = ctypes.c_long
+        for hwnd in self.icons():
+            # The library numbers its icons from 1; each time the icon is
+            # made again it gets the next number.
+            for number in range(1, 40):
+                identifier = Identifier(ctypes.sizeof(Identifier), hwnd, number)
+                rect = Rect()
+                if shell.Shell_NotifyIconGetRect(ctypes.byref(identifier), ctypes.byref(rect)) == 0:
+                    return rect.left, rect.top, rect.right, rect.bottom
+        return None
+
+    def click_icon(self) -> None:
+        """A left click on the icon, as Windows tells the app of one."""
+        self.app.ctx.log("desktop: click the icon in the notification area")
+        (icon,) = self.icons()
+        self.user.PostMessageW(icon, self.ICON_MESSAGE, 0, self.WM_LBUTTONUP)
+
+    def wait(self, held, what: str, timeout: float = 15) -> None:
+        deadline = time.monotonic() + timeout
+        while not held():
+            if time.monotonic() > deadline:
+                raise Failed(f"the desktop never showed: {what}")
+            time.sleep(0.1)

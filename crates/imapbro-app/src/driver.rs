@@ -305,6 +305,30 @@ mod imp {
                 window.refresh();
                 Ok(json!(true))
             }
+            // What the icon in the notification area, or its menu, would
+            // ask for: "show", "archive" or "quit".
+            "tray" => {
+                let asked = body["ask"]
+                    .as_str()
+                    .and_then(crate::tray::Asked::from_name)
+                    .ok_or("the icon asks for no such thing")?;
+                crate::tray::ask(asked);
+                Ok(json!(true))
+            }
+            // The system's handle of the window, for looking at it from
+            // outside, and whether the icon is there.
+            "window" => {
+                use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let handle = HasWindowHandle::window_handle(&*window)
+                    .map_err(|error| format!("no handle: {error}"))?;
+                match handle.as_raw() {
+                    RawWindowHandle::Win32(handle) => Ok(json!({
+                        "hwnd": handle.hwnd.get(),
+                        "tray": crate::tray::is_on(cx),
+                    })),
+                    _ => Err("not a window of Windows".to_owned()),
+                }
+            }
             "mouse" => {
                 let position = place(body)?;
                 let button = match body["button"].as_str() {

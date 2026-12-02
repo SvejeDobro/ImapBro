@@ -117,7 +117,11 @@ to be in front. A menu's entries have no names; open it with a right click
 and go down it with the arrow keys. The web view of a message is out of the
 driver's reach, so the window says what it handed to it (`page`): a
 scenario checks that page, and that a web server of its own was asked for
-nothing. A new control that a person can click gets a name in the
+nothing. The icon in the notification area and its menu are the system's
+too: the driver's `tray` asks what the menu would, and `Desktop` in
+`window.py` asks Windows itself whether the window is on the taskbar,
+minimizes it as a click would, and sends the icon the click Windows would
+send. A new control that a person can click gets a name in the
 same change, and a new screen a scenario.
 
 To look at the app without a person at the mouse (for how it looks; for
@@ -435,6 +439,22 @@ backslash escapes inside a heredoc do not survive.
   per-archive `auto_sync_minutes` and `sync_on_start` in the settings), and
   never while a screen is open over the window. Syncing with the app closed
   is the command line's job (`imapbro sync` from a scheduled task).
+- With "Minimize to the notification area" on (`Settings::minimize_to_tray`,
+  off unless the user chose it) the app keeps an icon there (`tray.rs`) and
+  a minimized window leaves the taskbar. The app goes on as behind any
+  minimized window, a sync by the clock included. A click on the icon
+  brings the window back; its menu does the same, starts a sync
+  (`sync_from_the_tray`: the band only, no screen; with a job under way, a
+  sync paused or a screen open the window comes up instead) and closes the
+  app. Closing the window closes the app, as ever. The icon and its menu
+  are the system's (the tray-icon crate) and are called in the middle of
+  whatever the app is doing, so they only send an `Asked` down a channel
+  and `tray_asked` acts on it. GPUI can neither hide a window nor take it
+  off the taskbar; winsafe does, without `unsafe`, on the handle found
+  among the thread's windows. The icon has no GUID: Windows ties one to the
+  program's path, and a trial installation is at another. The menu is made
+  again when the language changes. A second start of the app is a second
+  window with an icon of its own.
 - The folder tree is a flat list drawn with indentation, not nested tree
   items: nested items fold when clicked, and a click on a folder must only
   select it. Order, hierarchy, roles and icons come from `folders.rs` and are
@@ -617,8 +637,7 @@ backslash escapes inside a heredoc do not survive.
 ## Out of scope for v1
 
 OAuth2 for Microsoft 365, SMTP journaling, PST, compliance features, archive
-encryption (the pack format has a codec byte reserved for it), IMAP IDLE,
-system tray.
+encryption (the pack format has a codec byte reserved for it), IMAP IDLE.
 
 ## Conventions
 

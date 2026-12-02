@@ -3,6 +3,7 @@ it must not do, dates, a sync by the clock, and servers that are made up.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -1098,3 +1099,107 @@ def window_gmail_with_an_app_password(ctx: Context):
     sync(app, ctx)
     mirror(ctx, archive, 1, server)
     ctx.check(bool(server.sent("LOGIN")) and not server.logins, "it logs in with the password")
+
+
+@window_scenario
+def window_goes_to_the_notification_area(ctx: Context):
+    """With the switch on the app keeps an icon in the notification area and
+    a minimized window leaves the taskbar. The app goes on meanwhile: the
+    icon's menu starts a sync, a click on the icon brings the window back,
+    and the menu closes the app. Without the switch there is no icon and a
+    minimized window is on the taskbar, as ever."""
+    user, box, archive, account, app = ready(ctx, mails=corpus.simple(ctx.seed, 6), folders=("INBOX",))
+    settings = ctx.dir / "settings.json"
+    desktop = app.desktop()
+
+    def held() -> bool:
+        return len(archive.hashes()) == sum(len(messages) for messages in box.snapshot().values())
+
+    def put_away(what: str) -> None:
+        desktop.minimize()
+        desktop.wait(lambda: desktop.minimized() and not desktop.shown(), what)
+
+    ctx.check(not app.call("window")["tray"] and not desktop.icons(), "no icon unless it was asked for",
+              desktop.icons())
+    desktop.minimize()
+    desktop.wait(desktop.minimized, "the window minimized")
+    time.sleep(1.5)
+    ctx.check(desktop.shown(), "without the switch a minimized window stays on the taskbar")
+    desktop.restore()
+    desktop.wait(lambda: not desktop.minimized(), "the window back from the taskbar")
+
+    app.click("settings")
+    app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+    app.click("setting:Minimize to the notification area")
+    app.wait(lambda state: '"minimize_to_tray": true' in settings.read_text(encoding="utf-8"),
+             "the switch to be remembered")
+    desktop.wait(lambda: len(desktop.icons()) == 1 and app.call("window")["tray"], "the icon")
+    desktop.wait(lambda: desktop.icon_place() is not None, "the icon in the notification area itself")
+    close_screen(app)
+
+    # Away, and at work there: the menu's "Archive mail".
+    put_away("the minimized window to leave the taskbar")
+    fill(box, corpus.simple(ctx.seed + 1, 5))
+    ctx.check(not held(), "there is new mail to fetch")
+    app.call("tray", ask="archive")
+    desktop.wait(held, "the mail the icon's menu asked for", 60)
+    ctx.check(not desktop.shown() and app.alive(), "the window stays away while the app archives")
+
+    # Back by a click on the icon, where and as it was.
+    desktop.click_icon()
+    desktop.wait(lambda: desktop.shown() and not desktop.minimized(), "the window back after a click on the icon")
+    state = app.wait(lambda state: state.one("working") == "no" and int(state.one("messages")) == len(archive.hashes()),
+                     "the list with the new mail", 30)
+    ctx.check("sync" not in state.said("over"), "a sync from the icon shows no screen")
+    ctx.check(not state.said("problem"), "and reports no problem", state.said("problem"))
+    mirror(ctx, archive, account, box, "after a sync from the icon")
+
+    # With a screen open no sync starts from the icon: the window comes up
+    # instead, to show what is in the way.
+    app.click("settings")
+    app.wait(lambda state: state.one("dialog") == "Settings", "the settings screen")
+    put_away("the window away with a screen open")
+    fill(box, corpus.simple(ctx.seed + 2, 2))
+    app.call("tray", ask="archive")
+    desktop.wait(lambda: desktop.shown() and not desktop.minimized(), "the window, brought up by what is in the way")
+    time.sleep(3)
+    ctx.check(not held() and app.state().one("working") == "no", "no sync starts while a screen is open")
+    ctx.check(app.state().one("dialog") == "Settings", "and the screen is as it was")
+
+    # The switch off: the icon goes, and minimizing is what it was.
+    app.click("setting:Minimize to the notification area")
+    app.wait(lambda state: '"minimize_to_tray": false' in settings.read_text(encoding="utf-8"),
+             "the switch off to be remembered")
+    desktop.wait(lambda: not desktop.icons() and not app.call("window")["tray"], "the icon to go")
+    desktop.minimize()
+    desktop.wait(desktop.minimized, "the window minimized")
+    time.sleep(1.5)
+    ctx.check(desktop.shown(), "with the switch off again a minimized window stays on the taskbar")
+    desktop.restore()
+    desktop.wait(lambda: not desktop.minimized(), "the window back from the taskbar")
+
+    # On again, away, and closed from the menu.
+    app.click("setting:Minimize to the notification area")
+    desktop.wait(lambda: len(desktop.icons()) == 1, "the icon again")
+    close_screen(app)
+    put_away("the window away for the last time")
+    app.call("tray", ask="show")
+    desktop.wait(lambda: desktop.shown() and not desktop.minimized(), "the window back from the menu")
+    ctx.check(not desktop.maximized(), "the window fills no screen yet")
+    desktop.maximize()
+    desktop.wait(desktop.maximized, "the window filling the screen")
+    put_away("the window away once more")
+    app.call("tray", ask="quit")
+    try:
+        code = app.process.wait(15)
+    except Exception:
+        code = None
+    ctx.equal(code, 0, "the menu closes the app")
+    place = json.loads(settings.read_text(encoding="utf-8")).get("window") or {}
+    ctx.check(place.get("width", 0) >= 600 and place.get("height", 0) >= 400
+              and place.get("x", -32000) > -10000 and place.get("y", -32000) > -10000,
+              "the window's place is remembered as it was on the screen, not as minimized", place)
+    ctx.check(place.get("maximized"), "and that it filled the screen", place)
+    archive.sync()
+    mirror(ctx, archive, account, box, "after the app was closed from the icon")
+    sound(ctx, archive)

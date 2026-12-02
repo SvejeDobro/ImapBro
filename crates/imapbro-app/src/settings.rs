@@ -106,6 +106,10 @@ pub struct Settings {
     /// starts from it.
     #[serde(default)]
     pub last_export_profile: Option<String>,
+    /// A minimized window leaves the taskbar and stays as an icon in the
+    /// notification area (`tray.rs`).
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 fn settings_path() -> PathBuf {

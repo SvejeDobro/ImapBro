@@ -22,6 +22,7 @@ mod settings;
 mod settings_view;
 mod theme;
 mod transfer_view;
+mod tray;
 mod welcome;
 mod when;
 
@@ -1298,14 +1299,9 @@ impl MainView {
         cx.notify();
     }
 
-    /// Starts a sync if the user asked for one this often and the last one
-    /// is that long ago. Not while a screen is open over the window: the user
-    /// is in the middle of something that changes the archive too.
-    fn sync_if_due(&mut self, cx: &mut Context<Self>) {
-        // A sync the user paused waits for the user, not for the clock.
-        let busy = self.working
-            || self.sync_paused
-            || self.restore.is_some()
+    /// Whether a screen is open over the window.
+    fn screen_is_open(&self) -> bool {
+        self.restore.is_some()
             || self.account_form.is_some()
             || self.archive_view.is_some()
             || self.settings_view.is_some()
@@ -1313,8 +1309,30 @@ impl MainView {
             || self.search_view.is_some()
             || self.about
             || self.transfer.is_some()
-            || self.confirm_delete.is_some();
-        if busy {
+            || self.confirm_delete.is_some()
+    }
+
+    /// Starts the sync the icon in the notification area asks for, the
+    /// window perhaps put away: as from the button, but with the band only
+    /// and no screen. `false` if a sync cannot start now, with a job under
+    /// way, a sync paused or a screen open; the window then comes up, so
+    /// that the user sees what is in the way.
+    fn sync_from_the_tray(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.working || self.sync_paused || self.screen_is_open() {
+            return false;
+        }
+        self.start_sync(None, false, cx);
+        self.sync_shown = false;
+        cx.notify();
+        true
+    }
+
+    /// Starts a sync if the user asked for one this often and the last one
+    /// is that long ago. Not while a screen is open over the window: the user
+    /// is in the middle of something that changes the archive too.
+    fn sync_if_due(&mut self, cx: &mut Context<Self>) {
+        // A sync the user paused waits for the user, not for the clock.
+        if self.working || self.sync_paused || self.screen_is_open() {
             return;
         }
         let Some(minutes) = Settings::load().archive(&self.dir).auto_sync_minutes else {
@@ -1347,6 +1365,7 @@ impl MainView {
         self.last_sync_attempt = Some(std::time::Instant::now());
         self.working = true;
         self.job_status = Some(t!("Archiving mail…").into());
+        tray::describe(Some(t!("Archiving mail…")), cx);
         self.job_problems.clear();
         self.sync_rows = self
             .archive
@@ -2238,6 +2257,7 @@ impl MainView {
             JobUpdate::Plan(_) => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
+                tray::describe(None, cx);
                 let of_sync = self.sync_cancel.take().is_some();
                 let unfinished =
                     |row: &SyncRow| matches!(row.state, SyncState::Waiting | SyncState::Running);
@@ -4627,7 +4647,9 @@ fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
 /// Remembers where the window is, when it is about to close.
 fn remember_window(window: &Window) {
     let (bounds, maximized) = match window.window_bounds() {
-        WindowBounds::Windowed(bounds) => (bounds, false),
+        // A minimized window says where it will be when it comes back, but
+        // not that it will fill the screen there.
+        WindowBounds::Windowed(bounds) => (bounds, tray::comes_back_maximized(window)),
         WindowBounds::Maximized(bounds) => (bounds, true),
         // Full screen is not a place to come back to.
         WindowBounds::Fullscreen(bounds) => (bounds, false),
@@ -4643,6 +4665,30 @@ fn remember_window(window: &Window) {
     settings.save();
 }
 
+/// Does what the icon in the notification area, or its menu, asked for.
+fn tray_asked(asked: tray::Asked, shell: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) {
+    match asked {
+        tray::Asked::Show => tray::bring_back(window),
+        tray::Asked::Archive => {
+            let started = shell
+                .update(cx, |shell, cx| {
+                    shell
+                        .main
+                        .as_ref()
+                        .is_some_and(|main| main.update(cx, MainView::sync_from_the_tray))
+                })
+                .unwrap_or(false);
+            if !started {
+                tray::bring_back(window);
+            }
+        }
+        tray::Asked::Quit => {
+            remember_window(window);
+            window.remove_window();
+        }
+    }
+}
+
 fn main() {
     log::start();
     let _ = std::fs::remove_dir_all(opened_attachments_dir());
@@ -4651,6 +4697,7 @@ fn main() {
     when::set_style(when::DateStyle::from_code(settings.date_format.as_deref()));
     when::set_zone(settings.time_zone.as_deref());
     let (path, start) = arguments();
+    let mut asked = tray::listen();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let settings = Settings::load();
@@ -4678,7 +4725,29 @@ fn main() {
                 true
             });
             driver::start(window, cx);
-            cx.new(|cx| Shell::new(path, start, window, cx))
+            let shell = cx.new(|cx| Shell::new(path, start, window, cx));
+            tray::apply(cx);
+            // With the icon there, a minimized window leaves the taskbar.
+            window
+                .observe_window_visibility(|visibility, window, cx| {
+                    if !visibility.is_visible() {
+                        tray::put_away(window, cx);
+                    }
+                })
+                .detach();
+            let listener = shell.downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    while let Some(asked) = asked.next().await {
+                        let reached =
+                            cx.update(|window, cx| tray_asked(asked, &listener, window, cx));
+                        if reached.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            shell
         })
         .map(|_| ());
         opened_window.expect("failed to open the window");

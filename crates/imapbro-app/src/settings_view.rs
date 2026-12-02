@@ -132,6 +132,9 @@ impl SettingsView {
                 let mut settings = Settings::load();
                 settings.language = Some(language.code().to_owned());
                 settings.save();
+                // The menu of the icon in the notification area is the
+                // system's and has to be made again to change its words.
+                crate::tray::apply(cx);
                 cx.refresh_windows();
             }),
             cx.subscribe(&zones, move |_, _, event: &SelectEvent<Zones>, cx| {
@@ -231,6 +234,30 @@ impl Render for SettingsView {
                 cx.notify();
             }));
 
+        let to_tray = Settings::load().minimize_to_tray;
+        let tray_switch = Switch::new("minimize-to-tray")
+            .checked(to_tray)
+            .on_click(cx.listener(|_, checked: &bool, _, cx| {
+                let mut settings = Settings::load();
+                settings.minimize_to_tray = *checked;
+                settings.save();
+                crate::tray::apply(cx);
+                cx.notify();
+            }));
+        // Only Windows has the notification area the icon lives in.
+        let window_section = cfg!(windows).then(|| {
+            dialog::section(t!("Window")).child(dialog::group(cx).child(dialog::group_row(
+                t!("Minimize to the notification area"),
+                Some(
+                    t!("A minimized window leaves the taskbar and stays as an icon beside the clock. Mail is still archived by itself, as set above.")
+                        .into(),
+                ),
+                tray_switch,
+                true,
+                cx,
+            )))
+        });
+
         let muted = cx.theme().muted_foreground;
         let body = dialog::sections()
             .child(
@@ -317,7 +344,8 @@ impl Render for SettingsView {
                                 cx,
                             )),
                     ),
-            );
+            )
+            .children(window_section);
 
         dialog::frame("settings", Width::M, IconName::Settings, t!("Settings"))
             .on_close(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Closed)))
