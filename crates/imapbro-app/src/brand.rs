@@ -7,6 +7,9 @@ use gpui_kit::{App, Image, ImageFormat, ImageSource, Img, Styled as _, img, px};
 /// Where the app's help lives.
 pub const HELP_URL: &str = "https://imapbro.com/help";
 
+/// Where ImapBro Pro is bought.
+pub const BUY_URL: &str = "https://imapbro.com/pro";
+
 /// How tall the window's title bar is: a fifth taller than the component's
 /// own, so the mark has room.
 pub const TITLE_BAR_HEIGHT: f32 = 41.;

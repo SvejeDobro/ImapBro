@@ -34,6 +34,9 @@ pub struct SyncOptions {
     /// everything fetched so far is kept and the next sync carries on from
     /// there.
     pub cancel: Arc<AtomicBool>,
+    /// Accounts that are not synced because the edition has no place for
+    /// them (`license::Places`). They are told of and otherwise left alone.
+    pub passed_over: Vec<i64>,
 }
 
 impl SyncOptions {
@@ -48,6 +51,7 @@ impl Default for SyncOptions {
             batch_messages: 100,
             batch_bytes: 32 * 1024 * 1024,
             cancel: Arc::default(),
+            passed_over: Vec::new(),
         }
     }
 }
@@ -105,6 +109,8 @@ pub enum Update<'a> {
     AccountFinished(&'a Account),
     /// The account has no folder marked for archiving.
     NothingSelected(&'a Account),
+    /// The account was not synced: the edition has no place for it.
+    AccountPassedOver(&'a Account),
     FolderProgress {
         folder: &'a Folder,
         progress: Progress,
@@ -135,6 +141,9 @@ pub struct Summary {
     pub undecided_folders: u64,
     /// The sync was told to stop and did, before it was through.
     pub cancelled: bool,
+    /// Accounts that were not synced because the edition has no place for
+    /// them.
+    pub passed_over: u64,
 }
 
 /// Writes a finished sync of an account to the archive's log.
@@ -162,6 +171,13 @@ pub async fn sync_archive(
         // Imported mail has no server to compare with. That is not a failed
         // sync, nor one worth a line in the log: there is nothing to say.
         if account.is_local() {
+            continue;
+        }
+        // Nor is an account the edition has no place for: it is said once
+        // and the log keeps to what was tried.
+        if options.passed_over.contains(&account.id) {
+            summary.passed_over += 1;
+            update(Update::AccountPassedOver(&account));
             continue;
         }
         if options.cancelled() {

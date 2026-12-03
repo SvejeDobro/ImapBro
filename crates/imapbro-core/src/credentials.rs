@@ -73,6 +73,40 @@ pub fn delete_token(host: &str, port: u16, username: &str) -> Result<()> {
     }
 }
 
+/// The entry the license is kept under. A build with the test hooks never
+/// touches the user's own: it uses the entry `IMAPBRO_TEST_LICENSE` names,
+/// or one of its own.
+fn license_entry() -> Result<Entry> {
+    #[cfg(feature = "test-hooks")]
+    let name =
+        std::env::var("IMAPBRO_TEST_LICENSE").unwrap_or_else(|_| "License (test build)".to_owned());
+    #[cfg(not(feature = "test-hooks"))]
+    let name = "License".to_owned();
+    Ok(Entry::new(SERVICE, &name)?)
+}
+
+/// Keeps what `license` knows about this computer's license key.
+pub fn store_license(license: &str) -> Result<()> {
+    Ok(license_entry()?.set_password(license)?)
+}
+
+/// Returns what was kept about the license, or `None` if there is nothing.
+pub fn load_license() -> Result<Option<String>> {
+    match license_entry()?.get_password() {
+        Ok(license) => Ok(Some(license)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Removes what was kept about the license. Not having it is not an error.
+pub fn delete_license() -> Result<()> {
+    match license_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

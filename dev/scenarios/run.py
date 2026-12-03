@@ -17,6 +17,7 @@ Exit codes: 0 every check held, 1 some did not, 2 the run could not start.
 from __future__ import annotations
 
 import argparse
+import itertools
 import socket
 import subprocess
 import sys
@@ -27,12 +28,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import kit  # noqa: E402
-from cases import ONLY, SCENARIOS, WINDOW  # noqa: E402
+from cases import ALONE, ONLY, SCENARIOS, WINDOW  # noqa: E402
 import cases_window  # noqa: E402,F401  (adds its scenarios to the list)
 import cases_fake  # noqa: E402,F401
 import cases_window_more  # noqa: E402,F401
 import cases_google  # noqa: E402,F401
 import cases_commands  # noqa: E402,F401
+import cases_license  # noqa: E402,F401
 
 OUT = kit.ROOT / "target" / "scenarios"
 
@@ -96,8 +98,12 @@ def main() -> int:
 
     failed = 0
     began = time.monotonic()
+    together = [run for run in runs if run[0] not in ALONE]
+    apart = [run for run in runs if run[0] in ALONE]
     with ThreadPoolExecutor(max_workers=max(1, arguments.jobs)) as pool:
-        for name, seed, ctx, error, seconds in pool.map(one, runs):
+        # Those that must have the credential store to themselves come
+        # after the others, one by one.
+        for name, seed, ctx, error, seconds in itertools.chain(pool.map(one, together), map(one, apart)):
             bad = [check for check in ctx.checks if not check.ok and not check.known]
             gaps = [check for check in ctx.checks if not check.ok and check.known]
             closed = [check for check in ctx.checks if check.ok and check.known]

@@ -26,6 +26,7 @@ cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
 cargo run -p imapbro-cli -- import <archive-dir> <eml-dir|mbox-file> [--account NAME] [--folder NAME]
 cargo run -p imapbro-cli -- export <archive-dir> <dir> [--account ID] [--folder NAME|ID] [--mbox]
 cargo run -p imapbro-cli -- export-imap <archive-dir> --host H --username U [--port N] [--into FOLDER] [--dry-run]
+cargo run -p imapbro-cli -- license [activate KEY|check|remove]
 ```
 
 Tests that need an IMAP server or the system credential store are `#[ignore]`d:
@@ -77,7 +78,17 @@ there only when it is built with the `test-hooks` feature of the core
 (which the app's `test-driver` turns on, and the runner builds the command
 line with it beside the app, in `target/driver`) and `IMAPBRO_TEST_GOOGLE`
 and `IMAPBRO_TEST_GMAIL` say where; everything above the connection is then
-as with Google. Never in a release. `--slow` adds the scenarios that take
+as with Google. Never in a release. `cases_license.py` is about the two editions:
+`fakedodo.py` is the shop's license server as the real test server was seen
+to answer, the program goes there when `IMAPBRO_TEST_SHOP` and
+`IMAPBRO_TEST_SHOP_PRODUCT` say so (test hooks again), and
+`IMAPBRO_TEST_LICENSE_DAYS` moves the clock of the weekly check. Every
+scenario has a license entry of its own in the credential store
+(`IMAPBRO_TEST_LICENSE`, set by the kit), so no scenario sees a key that is
+on this machine or another scenario's. They are marked `alone` and run
+after the others, one at a time: with several programs writing to the
+credential store side by side, Windows was seen to hand one of them what
+the store held a moment before, and to lose a removal. `--slow` adds the scenarios that take
 minutes: a large mailbox, the sync by the clock, and `window_a_long_day`,
 which reads messages by the hundred with searches, screens and syncs in
 between and holds the memory of the app and of its web view to where it
@@ -629,6 +640,61 @@ backslash escapes inside a heredoc do not survive.
   An export covers everything, the account or folder selected in the folder
   column, or the messages marked in the list, whichever the user picks. The
   import takes the writer for as long as it runs; the export only reads.
+
+- There are two editions, and `core::license` is the one place that tells
+  them apart. ImapBro Home needs no key and asks nobody anything: it
+  archives up to four mailboxes on a computer (`HOME_MAILBOXES`). ImapBro
+  Pro is a key bought at the shop (Dodo Payments, a one-time purchase) and
+  activated on this computer; it lifts the limit. A key is for three
+  computers, which is the number of activations the product allows at the
+  shop, not a number in this program.
+- Mail is never held back. Reading, searching, exporting and restoring ask
+  nothing about the edition; only adding a mailbox (`Places::room_for`)
+  and syncing one (`Places::archives`, `SyncOptions::passed_over`) do. An
+  account the edition has no place for is passed over by a sync, said so
+  where the sync is shown, and not written to the sync log; what was
+  archived of it stays as it is.
+- The limit is the computer's, not an archive's: `mailboxes.json` beside
+  the app's settings lists the mailboxes (user name at server, in small
+  letters) of every archive this computer has opened, in the order they
+  came, each with the archives that hold it. Home archives the first four.
+  The list follows the archives (`license::places`, called wherever
+  accounts are read for adding, removing or syncing): a mailbox in two
+  archives counts once, one that no archive holds any more leaves the list
+  and those behind it move up, and an archive that is gone from the disk
+  gives its places back. Imported mail (a local account) is not counted.
+  The app and the command line both read and write that file.
+- The shop is asked three things, without any key of ours
+  (`license::Shop`): to activate a key (the answer names the product, and a
+  key for another product is given back at once), about once a week
+  whether it still stands (`check_if_due`, from a sync and when the app
+  starts), and to give an activation back (`deactivate`, "Remove from this
+  computer…"). What is sent is the key, the activation's id and the name
+  "ImapBro": nothing about the mail, the mailboxes or the computer. What
+  the answer says of the buyer is not kept.
+- Only the shop's plain "not valid" takes Pro away (`State::Lapsed`, which
+  the license screen explains). No answer, an error or anything unexpected
+  changes nothing, and the shop is asked again some hours later, not at
+  every sync. A license is taken off a
+  computer only once the shop knows, so that its place is free for another.
+- The key, its activation and when it was last confirmed are one entry in
+  the system's credential store (`credentials::store_license`), never in a
+  file and never in a log; the screens name a key by its last four
+  characters.
+- The product's id at the shop is `license::PRODUCT`, empty until ImapBro
+  Pro is on sale: built with it empty the program cannot activate a key,
+  and `build-release.ps1` refuses to make a release. A build with the test
+  hooks never talks to the real shop.
+- The command line has the same editions: `imapbro license` says which,
+  with the computer's mailboxes; `license activate KEY`, `license check`
+  and `license remove` do what the app's License screen does; `account
+  add` refuses a mailbox there is no place for, and `sync` passes one over
+  and then ends with 1.
+- In the app the License screen (`license_view.rs`, in the app's menu)
+  shows the edition, the computer's mailboxes and which of them wait, and
+  takes a key or takes it off. The accounts screen counts the places and
+  refuses a mailbox without one before it is asked for a password;
+  "About" names the edition.
 
 ## Text and languages
 

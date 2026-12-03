@@ -17,7 +17,7 @@ use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{
     self, ExportProgress, ExportReport, ExportScope, ImportProgress, ImportReport, ImportStage,
 };
-use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, oauth, restore};
+use imapbro_core::{Archive, ContentHash, credentials, error_chain, imap, license, oauth, restore};
 
 use crate::i18n::t;
 use crate::log;
@@ -74,6 +74,10 @@ pub enum SyncStep {
     AccountDone {
         account: i64,
     },
+    /// The account was not synced: ImapBro Home has no place for it.
+    AccountPassedOver {
+        account: i64,
+    },
 }
 
 /// A sync that is running.
@@ -128,8 +132,26 @@ fn run_sync(
         Err(error) => return t!("Cannot start archiving: {error}", error = error),
     };
     let stopped = cancel.clone();
+    // The edition is the one the license server last agreed to; it is asked
+    // again here once a week has passed.
+    if matches!(
+        license::check_if_due(imapbro_core::archive::now()),
+        license::State::Lapsed { .. }
+    ) {
+        log::note(
+            "license",
+            "the key is no longer valid; this is ImapBro Home",
+        );
+    }
+    let accounts = archive.accounts().unwrap_or_default();
+    let places = license::places(&dir, &accounts);
     let options = SyncOptions {
         cancel,
+        passed_over: accounts
+            .iter()
+            .filter(|account| !places.archives(account))
+            .map(|account| account.id)
+            .collect(),
         ..SyncOptions::default()
     };
 
@@ -173,6 +195,13 @@ fn run_sync(
                 "{account}: no folder is selected for archiving",
                 account = account.name
             ))),
+            // Not a problem for the log of errors: it is the edition's rule,
+            // and the panel and the summary say it.
+            Update::AccountPassedOver(account) => {
+                send(JobUpdate::Sync(SyncStep::AccountPassedOver {
+                    account: account.id,
+                }));
+            }
             Update::FolderProgress { folder, progress } => {
                 let name = imap::display_name(&folder.path);
                 send(JobUpdate::Sync(SyncStep::Folder {
@@ -222,6 +251,12 @@ fn run_sync(
             );
             if summary.failures > 0 {
                 text.push_str(&t!(" · failed: {count}", count = summary.failures));
+            }
+            if summary.passed_over > 0 {
+                text.push_str(&t!(
+                    " · not archived, beyond ImapBro Home: {count}",
+                    count = summary.passed_over
+                ));
             }
             if summary.cancelled {
                 text.push_str(t!(" · stopped; the next archiving continues from here"));
@@ -614,6 +649,9 @@ fn run_add_account(
     if known.iter().any(|known| is_same_account(known, &account)) {
         return Err(duplicate());
     }
+    if !license::places(&dir, &known).room_for(&account.host, &account.username) {
+        return Err(no_room());
+    }
     match &password {
         Secret::Password(password) => {
             credentials::store_password(&account.host, account.port, &account.username, password)
@@ -655,7 +693,18 @@ fn run_add_account(
             "The account was not added: {error}",
             error = error_chain(&error)
         )
-    })
+    })?;
+    // The new mailbox takes its place on this computer.
+    license::places(&dir, &archive.accounts().unwrap_or_default());
+    Ok(())
+}
+
+/// What is said when ImapBro Home has no place for another mailbox.
+pub fn no_room() -> String {
+    t!(
+        "ImapBro Home archives up to {limit} mailboxes on one computer, and this computer has them. Remove one of them, or enter a key of ImapBro Pro on the License screen.",
+        limit = license::HOME_MAILBOXES
+    )
 }
 
 /// Saves new settings for an account whose login with them was checked: its
@@ -727,6 +776,8 @@ fn run_update_account(
     if moved {
         let _ = credentials::delete_password(&old.host, old.port, &old.username);
     }
+    // A mailbox on another server is another mailbox to this computer.
+    license::places(&dir, &archive.accounts().unwrap_or_default());
     Ok(())
 }
 
@@ -753,6 +804,8 @@ fn run_remove_account(dir: PathBuf, id: i64) -> Result<String, String> {
         let _ = credentials::delete_password(&account.host, account.port, &account.username);
         let _ = credentials::delete_token(&account.host, account.port, &account.username);
     }
+    // Its place on this computer is free again.
+    license::places(&dir, &archive.accounts().unwrap_or_default());
     // Removing takes the mail out of the archive; this takes it off the disk.
     match archive.compact() {
         Ok(report) => Ok(t!(

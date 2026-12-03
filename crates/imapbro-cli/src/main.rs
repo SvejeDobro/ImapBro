@@ -9,6 +9,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{Args, Parser, Subcommand};
 use imapbro_core::archive::{Account, AuthKind, NewAccount, Scope, Security, now};
 use imapbro_core::imap::{self, CertificateCheck, Connection, Login, Server};
+use imapbro_core::license::{self, HOME_MAILBOXES, LicenseError};
 use imapbro_core::pack::{PackStore, TailAction};
 use imapbro_core::restore;
 use imapbro_core::search::Query;
@@ -240,6 +241,16 @@ enum Command {
         #[command(flatten)]
         connection: ConnectionOptions,
     },
+    /// Show which edition this computer runs, or manage its license key
+    ///
+    /// ImapBro Home needs no key and archives up to four mailboxes on one
+    /// computer. A key of ImapBro Pro lifts that limit. Without a
+    /// subcommand this says which edition is in use and which mailboxes
+    /// this computer archives.
+    License {
+        #[command(subcommand)]
+        command: Option<LicenseCommand>,
+    },
     /// Read every stored record and check it against its hash
     Verify {
         /// Archive directory
@@ -258,6 +269,23 @@ enum Command {
         /// Archive directory
         archive: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum LicenseCommand {
+    /// Activate a license key of ImapBro Pro on this computer
+    ///
+    /// Asks the license server, so it needs the internet. The key is kept
+    /// in the system credential store.
+    Activate {
+        /// The key, as it came with the purchase
+        key: String,
+    },
+    /// Ask the license server now whether the key still stands
+    Check,
+    /// Take the license off this computer, so that its key can be used on
+    /// another
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -539,6 +567,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 dry_run,
             )
         }
+        Command::License { command: None } => license_status(),
+        Command::License {
+            command: Some(LicenseCommand::Activate { key }),
+        } => license_activate(&key),
+        Command::License {
+            command: Some(LicenseCommand::Check),
+        } => license_check(),
+        Command::License {
+            command: Some(LicenseCommand::Remove),
+        } => license_remove(),
         Command::Verify { archive } => verify(&archive),
         Command::Compact { archive } => compact(&archive),
         Command::Rebuild { archive } => rebuild(&archive),
@@ -642,6 +680,20 @@ async fn account_add(
              its own sign-in there, which is planned for a later version"
         );
     }
+    let places = license::places(dir, &archive.accounts()?);
+    if !places.room_for(&account.host, &account.username) {
+        bail!(
+            "ImapBro Home archives up to {HOME_MAILBOXES} mailboxes on one computer, and this \
+             one has them ({}). Remove one of them, or activate ImapBro Pro with \
+             `imapbro license activate KEY`; the account was not added",
+            places
+                .holders()
+                .iter()
+                .map(|held| held.mailbox.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if account.security == Security::Plain {
         eprintln!(
             "warning: the connection is not encrypted; the password and all mail travel in the clear"
@@ -652,6 +704,7 @@ async fn account_add(
         credentials::store_token(&account.host, account.port, &account.username, &refresh)?;
         let name = account.name.clone();
         let id = archive.add_account(account, now())?;
+        license::places(dir, &archive.accounts()?);
         println!("Added account {id}: {name}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -689,6 +742,7 @@ async fn account_add(
         archive.pin_certificate(id, Some(fingerprint))?;
         println!("Trusting the server's certificate, SHA-256 {fingerprint}");
     }
+    license::places(dir, &archive.accounts()?);
     println!("Added account {id}: {name}");
     Ok(ExitCode::SUCCESS)
 }
@@ -725,6 +779,8 @@ fn account_remove(dir: &Path, id: i64, yes: bool, keep_password: bool) -> Result
         return Ok(ExitCode::from(1));
     }
     archive.remove_account(id)?;
+    // Its place on this computer is free again.
+    license::places(dir, &archive.accounts()?);
     if !account.is_local() && !keep_password {
         let _ = credentials::delete_password(&account.host, account.port, &account.username);
         let _ = credentials::delete_token(&account.host, account.port, &account.username);
@@ -940,15 +996,41 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
     {
         bail!("there is no account to sync");
     }
+    // The edition is the one the license server last agreed to; it is asked
+    // again here once a week has passed.
+    license::check_if_due(now());
+    let places = license::places(dir, &accounts);
+    let passed_over: Vec<i64> = accounts
+        .iter()
+        .filter(|account| !places.archives(account))
+        .map(|account| account.id)
+        .collect();
+    if let Some(account) = accounts
+        .iter()
+        .find(|account| Some(account.id) == only && passed_over.contains(&account.id))
+    {
+        bail!(
+            "account {} ({}) is not archived: {NO_PLACE}",
+            account.id,
+            account.name
+        );
+    }
 
     let password = |account: &Account| login_of(account).map_err(|error| format!("{error:#}"));
     let summary = sync::sync_archive(
         &mut archive,
         only,
         &password,
-        &SyncOptions::default(),
+        &SyncOptions {
+            passed_over,
+            ..SyncOptions::default()
+        },
         &mut |update| match update {
             Update::AccountStarted(account) => println!("{}:", account.name),
+            Update::AccountPassedOver(account) => {
+                println!("{}:", account.name);
+                eprintln!("  not archived: {NO_PLACE}");
+            }
             Update::AccountFailed { error, .. } => eprintln!("  error: {error}"),
             Update::AccountFinished(_) => {}
             Update::NothingSelected(_) => {
@@ -999,7 +1081,99 @@ async fn sync_archive(dir: &Path, only: Option<i64>) -> Result<ExitCode> {
             summary.undecided_folders
         );
     }
-    Ok(exit_code(clean && summary.failures == 0))
+    Ok(exit_code(
+        clean && summary.failures == 0 && summary.passed_over == 0,
+    ))
+}
+
+/// Why an account is passed over by a sync of ImapBro Home.
+const NO_PLACE: &str = "ImapBro Home archives up to 4 mailboxes on one computer and this one \
+     came after them; what is archived of it stays and can be read, exported and restored. \
+     ImapBro Pro has no such limit (`imapbro license`)";
+
+/// Says which edition this computer runs and which mailboxes it archives.
+fn license_status() -> Result<ExitCode> {
+    print_edition(&license::state());
+    let places = license::known_places();
+    if places.is_pro() {
+        println!("Mailboxes on this computer: {}", places.mailboxes());
+    } else {
+        println!(
+            "Mailboxes on this computer: {} of {HOME_MAILBOXES}",
+            places.mailboxes().min(HOME_MAILBOXES)
+        );
+    }
+    for (position, held) in places.all().iter().enumerate() {
+        println!(
+            "  {}  ({}){}",
+            held.mailbox,
+            held.archives.join(", "),
+            if places.is_pro() || position < HOME_MAILBOXES {
+                ""
+            } else {
+                "  not archived: beyond the mailboxes of ImapBro Home"
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_edition(state: &license::State) {
+    match state {
+        license::State::Home => println!(
+            "ImapBro Home: no license key; up to {HOME_MAILBOXES} mailboxes on this computer."
+        ),
+        license::State::Pro {
+            key_end,
+            activated_at,
+            checked_at,
+        } => println!(
+            "ImapBro Pro: license key ending in {key_end}, activated {}, last confirmed {}.",
+            local_time(Some(*activated_at)),
+            local_time(Some(*checked_at))
+        ),
+        license::State::Lapsed { key_end, at } => println!(
+            "ImapBro Home: the license key ending in {key_end} is no longer valid (the license \
+             server said so {}); up to {HOME_MAILBOXES} mailboxes on this computer.",
+            local_time(Some(*at))
+        ),
+    }
+}
+
+fn license_activate(key: &str) -> Result<ExitCode> {
+    let state = license::activate(key, now()).map_err(|error| match error {
+        LicenseError::TooManyComputers => anyhow::anyhow!(
+            "{error}; take it off one of them with `imapbro license remove` there, or in the \
+             app, and try again"
+        ),
+        LicenseError::AlreadyActive => anyhow::anyhow!(
+            "{error}; `imapbro license remove` takes it off before another is activated"
+        ),
+        error => error.into(),
+    })?;
+    print_edition(&state);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Asks the license server now. Ends with 1 if this computer has no key
+/// that stands.
+fn license_check() -> Result<ExitCode> {
+    let state = license::check(now())?;
+    print_edition(&state);
+    Ok(exit_code(state.is_pro()))
+}
+
+fn license_remove() -> Result<ExitCode> {
+    if license::state() == license::State::Home {
+        println!("This computer has no license key.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    license::deactivate().context(
+        "the license was not removed; it is removed only once the license server knows, so \
+         that the key can be used elsewhere",
+    )?;
+    println!("The license key was taken off this computer. This is ImapBro Home again.");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Indexes what is not indexed yet and says how much that was.
