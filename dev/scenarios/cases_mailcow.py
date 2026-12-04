@@ -283,6 +283,13 @@ def problem(app: Window, what: str) -> str:
     return app.wait(lambda state: state.said("mailcow-problem"), what, 30).one("mailcow-problem")
 
 
+def stored(ctx: Context) -> list[str]:
+    """The names of the passwords in the credential store."""
+    import subprocess
+    listed = subprocess.run(["cmdkey", "/list"], capture_output=True, text=True, errors="replace").stdout
+    return [line.split("target=", 1)[1].strip() for line in listed.splitlines() if "target=" in line]
+
+
 def folders_shown(state, address: str) -> dict[str, str]:
     """The folders the screen lists for a mailbox, each ticked or not."""
     return {row[1]: row[2] for row in state.rows("mailcow-folder") if row[0] == address}
@@ -379,13 +386,32 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
     app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "ticked", "a click at the row's end to tick it")
     app.click(f"mailcow-folder:{users[3]}:Sent")
     app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "-", "and one more to untick it")
+    # The last question, about the key; until it is answered nothing is kept.
+    app.click("mailcow-next")
+    state = app.wait(lambda state: state.one("mailcow-step") == "key", "the question about the key")
+    ctx.check("Mailboxes to add: 2" in state.one("mailcow-summary") and "folders to archive: 3"
+              in state.one("mailcow-summary"), "the screen sums up what it is about to add", state.one("mailcow-summary"))
+    ctx.equal(state.one("mailcow-key"), "read-only", "making the key read-only is the choice it starts with")
+    app.click("mailcow-key-as-it-is")
+    app.wait(lambda state: state.one("mailcow-key") == "as it is", "the other choice")
+    app.click("mailcow-key-read-only")
+    app.wait(lambda state: state.one("mailcow-key") == "read-only", "the first choice again")
+    app.click("mailcow-to-folders")
+    state = app.wait(lambda state: state.one("mailcow-step") == "folders", "the folders again")
+    ctx.equal(folders_shown(state, users[3]), {"INBOX": "ticked", "Sent": "-", "Junk": "-"},
+              "going back keeps the ticks")
+    app.click("mailcow-next")
+    app.wait(lambda state: state.one("mailcow-step") == "key", "the question about the key")
+    ctx.equal((sorted(accounts(archive)), cow.keys[cow.key].access,
+               [credential for credential in stored(ctx) if users[1] in credential or users[3] in credential]),
+              ([users[0]], "rw", []),
+              "up to the last click there is no account, no stored password, and the key is as it was")
     app.click("mailcow-add")
     state = app.wait(lambda state: state.one("mailcow-step") == "done", "the mailboxes to be added", 60)
     ctx.equal(sorted(row[:2] for row in state.rows("mailcow-outcome")),
               sorted([[users[1], "added"], [users[3], "added"]]), "both are said to be added")
-    ctx.equal((state.one("mailcow-added"), state.one("mailcow-key")), ("2", "read-only"),
-              "the screen counts them and offers, first, to make the key read-only")
-    ctx.equal(cow.keys[cow.key].access, "rw", "nothing is done to the key before the user says so")
+    ctx.equal((state.one("mailcow-added"), state.one("mailcow-key-outcome")), ("2", "read-only"),
+              "the screen counts them and says the key is read-only now")
     app.click("mailcow-finish")
     state = app.wait(lambda state: "mailcow" not in state.said("over"), "the screen to close", 30)
     ctx.check("Accounts added: 2" in state.one("status"), "the window says how many accounts were added",
@@ -436,9 +462,7 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
     row = state.rows("mailcow-outcome")[0]
     ctx.check(state.one("mailcow-step") == "done" and row[:2] == [users[2], "failed"]
               and "login with it failed" in row[2], "a mailbox that cannot be logged in to is said so", row)
-    ctx.equal((state.one("mailcow-added"), state.one("mailcow-key")), ("0", "service"),
-              "nothing was added, and the service key is said to be one")
-    ctx.check(not state.has("mailcow-key-read-only"), "there is no offer to change a service key")
+    ctx.equal(state.one("mailcow-added"), "0", "nothing was added")
     ctx.equal((cow.passwords(users[2]), users[2] in accounts(archive)), ([], False),
               "no app password stays on the server and there is no account")
     app.click("mailcow-finish")
@@ -458,9 +482,14 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
 
     open_screen(app)
     to_the_folders(app, service, cow, users[2])
+    app.click("mailcow-next")
+    state = app.wait(lambda state: state.one("mailcow-step") == "key", "the last step")
+    ctx.check(state.one("mailcow-key") == "service" and not state.has("mailcow-key-read-only"),
+              "the service key is said to be one, with no offer to change it")
     app.click("mailcow-add")
-    app.wait(lambda state: state.one("mailcow-step") == "done" and state.one("mailcow-added") == "1",
-             "the mailbox to be added", 60)
+    state = app.wait(lambda state: state.one("mailcow-step") == "done" and state.one("mailcow-added") == "1",
+                     "the mailbox to be added", 60)
+    ctx.equal(state.one("mailcow-key-outcome"), "service", "and so is it at the end")
     app.click("mailcow-finish")
     app.wait(lambda state: "mailcow" not in state.said("over"), "the screen to close", 30)
     ctx.equal(folders_of(archive, accounts(archive)[users[2]]), {"INBOX": (1, 1), "Sent": (1, 1), "Junk": (0, 1)},

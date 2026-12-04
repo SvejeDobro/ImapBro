@@ -46,7 +46,9 @@ enum Step {
     Opening,
     /// The folders of each opened mailbox are listed, to be ticked.
     Folders,
-    /// The opened mailboxes are being added.
+    /// What becomes of the key is asked; the next click adds the accounts.
+    Key,
+    /// The opened mailboxes are being added, and the key then changed.
     Adding,
     /// How it went, and what becomes of the key.
     Done,
@@ -60,6 +62,20 @@ enum Outcome {
     /// Opened: it has its app password and its folders are known.
     Ready,
     Added,
+    Failed(SharedString),
+}
+
+/// What became of the key when the mailboxes were added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyOutcome {
+    ReadOnly,
+    /// The user chose to leave it.
+    AsItIs,
+    /// Left although the user chose otherwise: not every mailbox was
+    /// added, and trying those again needs a key that may write.
+    Left,
+    /// The server's own key, which cannot be changed.
+    Service,
     Failed(SharedString),
 }
 
@@ -112,13 +128,15 @@ pub struct MailcowView {
     opened: Vec<Opened>,
     /// The mailboxes being added, in order, and how far each has got.
     outcomes: Vec<(String, Outcome)>,
-    /// Make the key read-only when the user finishes.
+    /// Make the key read-only once the mailboxes are added.
     read_only: bool,
+    key_outcome: Option<KeyOutcome>,
     added: usize,
     /// What is running, in a few words; nothing else can be done meanwhile.
     busy: Option<&'static str>,
     problem: Option<SharedString>,
     _task: Option<Task<()>>,
+    _key_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -160,10 +178,12 @@ impl MailcowView {
             opened: Vec::new(),
             outcomes: Vec::new(),
             read_only: true,
+            key_outcome: None,
             added: 0,
             busy: None,
             problem: None,
             _task: None,
+            _key_task: None,
             _subscriptions,
         }
     }
@@ -282,7 +302,7 @@ impl MailcowView {
         let Some(server) = self.server.clone() else {
             return;
         };
-        if self.busy.is_some() || self.step != Step::Folders || self.opened.is_empty() {
+        if self.busy.is_some() || self.step != Step::Key || self.opened.is_empty() {
             return;
         }
         let mailboxes: Vec<_> = std::mem::take(&mut self.opened)
@@ -319,6 +339,9 @@ impl MailcowView {
                 let over = matches!(step, MailcowStep::Done);
                 this.update(cx, |this, cx| {
                     this.step_of_job(step);
+                    if over && this.step == Step::Adding {
+                        this.settle_the_key(cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -356,9 +379,11 @@ impl MailcowView {
             MailcowStep::Done => {
                 self.busy = None;
                 self.step = match self.step {
-                    // With no mailbox open there are no folders to choose.
                     Step::Opening if !self.opened.is_empty() => Step::Folders,
-                    _ => Step::Done,
+                    // With no mailbox open there are no folders to choose.
+                    Step::Opening => Step::Done,
+                    // The key comes next: `settle_the_key`.
+                    other => other,
                 };
             }
         }
@@ -431,44 +456,47 @@ impl MailcowView {
             .is_some_and(|found| found.writes && !found.service)
     }
 
-    /// Ends the screen, first making the key read-only if the user chose so.
-    fn finish(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
-            return;
-        }
-        let added = self.added;
+    /// The accounts are added: now the key, as the user chose, and then
+    /// the last step. A key that was to be made read-only is left as it is
+    /// if a mailbox was not added, for trying that one again needs it.
+    fn settle_the_key(&mut self, cx: &mut Context<Self>) {
+        let failed = self
+            .outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, Outcome::Failed(_)));
+        let service = self.found.as_ref().is_some_and(|found| found.service);
         let server = match &self.server {
-            Some(server) if self.read_only && self.key_can_change() => server.clone(),
+            Some(server) if self.read_only && !service && !failed && self.added > 0 => {
+                server.clone()
+            }
             _ => {
-                cx.emit(MailcowEvent::Closed { added });
+                self.key_outcome = Some(if service {
+                    KeyOutcome::Service
+                } else if self.read_only {
+                    KeyOutcome::Left
+                } else {
+                    KeyOutcome::AsItIs
+                });
+                self.step = Step::Done;
                 return;
             }
         };
         self.busy = Some(t!("Making the key read-only…"));
-        self.problem = None;
         let changing = jobs::spawn_mailcow_read_only(server);
-        self._task = Some(cx.spawn(async move |this, cx| {
+        self._key_task = Some(cx.spawn(async move |this, cx| {
             let answer = changing.await;
             this.update(cx, |this, cx| {
                 this.busy = None;
-                match answer {
-                    Ok(Ok(())) => cx.emit(MailcowEvent::Closed { added }),
-                    Ok(Err(problem)) => {
-                        this.problem = Some(
-                            t!(
-                                "The key was not made read-only. {problem}",
-                                problem = problem
-                            )
-                            .into(),
-                        )
-                    }
-                    Err(_) => this.problem = Some(t!("The change was interrupted.").into()),
-                }
+                this.key_outcome = Some(match answer {
+                    Ok(Ok(())) => KeyOutcome::ReadOnly,
+                    Ok(Err(problem)) => KeyOutcome::Failed(problem.into()),
+                    Err(_) => KeyOutcome::Failed(t!("The change was interrupted.").into()),
+                });
+                this.step = Step::Done;
                 cx.notify();
             })
             .ok();
         }));
-        cx.notify();
     }
 
     fn render_connect(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -673,7 +701,7 @@ impl MailcowView {
         let hover = cx.theme().border;
         let busy = self.busy.is_some();
         let mut body = dialog::sections().child(dialog::hint(
-            t!("The mailboxes are open: each has its app password and the login with it worked. Tick the folders to archive from each mailbox; the choice can be changed later in Accounts. Closing this screen now takes the app passwords away again."),
+            t!("The mailboxes are open: each has its app password and the login with it worked. Nothing is in the archive yet. Tick the folders to archive from each mailbox; the choice can be changed later in Accounts. Closing this screen now takes the app passwords away again."),
             cx,
         ));
         let failed: Vec<_> = self
@@ -832,21 +860,20 @@ impl MailcowView {
         body.into_any_element()
     }
 
-    fn render_done(&self, cx: &mut Context<Self>) -> AnyElement {
-        let summary = t!("Accounts added: {count}", count = self.added);
-        driver::say("mailcow-added", self.added.to_string());
-        let mut body = dialog::sections().child(
-            dialog::section(summary)
-                .child(self.render_outcomes(cx))
-                .children((self.added > 0).then(|| {
-                    dialog::hint(
-                        t!("The accounts are in the archive, each with a password of its own in this computer's credential store. Archive the mail to fetch it."),
-                        cx,
-                    )
-                })),
+    /// The last question before anything is kept: what becomes of the key.
+    fn render_key(&self, cx: &mut Context<Self>) -> AnyElement {
+        let folders: usize = self.opened.iter().map(|mailbox| mailbox.ticked.len()).sum();
+        let summary = t!(
+            "Mailboxes to add: {count} · folders to archive: {folders}",
+            count = self.opened.len(),
+            folders = folders
         );
-        let found = self.found.as_ref();
-        if found.is_some_and(|found| found.service) {
+        driver::say("mailcow-summary", &summary);
+        let mut body = dialog::sections().child(dialog::section(summary).child(dialog::hint(
+            t!("Nothing is in the archive yet. \"Add the mailboxes\" adds the accounts with the folders you ticked and puts their passwords in this computer's credential store."),
+            cx,
+        )));
+        if self.found.as_ref().is_some_and(|found| found.service) {
             driver::say("mailcow-key", "service");
             body = body.child(dialog::section(t!("The API key")).child(dialog::hint(
                 t!("This is the server's own service key, which cannot be changed from here. It is not kept by ImapBro; archiving does not need it."),
@@ -878,14 +905,14 @@ impl MailcowView {
             body = body.child(
                 dialog::section(t!("The API key"))
                     .child(dialog::hint(
-                        t!("Archiving does not need the key any more, and ImapBro does not keep it. A key that may write opens the whole server to whoever holds it."),
+                        t!("Once the mailboxes are added, archiving does not need the key any more, and ImapBro does not keep it. A key that may write opens the whole server to whoever holds it."),
                         cx,
                     ))
                     .child(choice(
                         "mailcow-key-read-only",
                         true,
                         t!("Make the key read-only"),
-                        t!("It can then list mailboxes and change nothing. The key cannot undo this itself: only the server's administrator can, in mailcow. Other programs that use the same key can no longer change anything either."),
+                        t!("When every mailbox is added, the key is changed so that it can list mailboxes and change nothing. The key cannot undo this itself: only the server's administrator can, in mailcow. Other programs that use the same key can no longer change anything either."),
                     ))
                     .child(choice(
                         "mailcow-key-as-it-is",
@@ -894,6 +921,61 @@ impl MailcowView {
                         t!("The key stays able to change everything on the server."),
                     )),
             );
+        }
+        body.into_any_element()
+    }
+
+    fn render_done(&self, cx: &mut Context<Self>) -> AnyElement {
+        let summary = t!("Accounts added: {count}", count = self.added);
+        driver::say("mailcow-added", self.added.to_string());
+        let mut body = dialog::sections().child(
+            dialog::section(summary)
+                .child(self.render_outcomes(cx))
+                .children((self.added > 0).then(|| {
+                    dialog::hint(
+                        t!("The accounts are in the archive, each with a password of its own in this computer's credential store. Archive the mail to fetch it."),
+                        cx,
+                    )
+                })),
+        );
+        if let Some(outcome) = &self.key_outcome {
+            let (said, text, bad): (&str, SharedString, bool) = match outcome {
+                KeyOutcome::ReadOnly => (
+                    "read-only",
+                    t!("The API key is read-only now. Only the server's administrator can change that, in mailcow.").into(),
+                    false,
+                ),
+                KeyOutcome::AsItIs => (
+                    "as it is",
+                    t!("The API key was left as it is. ImapBro does not keep it.").into(),
+                    false,
+                ),
+                KeyOutcome::Left => (
+                    "left",
+                    t!("The API key was left as it is, because not every mailbox was added: trying those again needs it.").into(),
+                    false,
+                ),
+                KeyOutcome::Service => (
+                    "service",
+                    t!("This is the server's own service key, which cannot be changed from here. It is not kept by ImapBro; archiving does not need it.").into(),
+                    false,
+                ),
+                KeyOutcome::Failed(problem) => (
+                    "failed",
+                    t!(
+                        "The key was not made read-only. {problem}",
+                        problem = problem
+                    )
+                    .into(),
+                    true,
+                ),
+            };
+            driver::say("mailcow-key-outcome", said);
+            body = body.child(dialog::section(t!("The API key")).child(if bad {
+                div().text_xs().text_color(cx.theme().red).child(text)
+            } else {
+                dialog::hint(text, cx)
+            }));
         }
         body.into_any_element()
     }
@@ -930,6 +1012,7 @@ impl Render for MailcowView {
                 Step::Choose => "choose",
                 Step::Opening => "opening",
                 Step::Folders => "folders",
+                Step::Key => "key",
                 Step::Adding => "adding",
                 Step::Done => "done",
             },
@@ -941,6 +1024,7 @@ impl Render for MailcowView {
                 .child(dialog::section(t!("Opening the mailboxes")).child(self.render_outcomes(cx)))
                 .into_any_element(),
             (Step::Folders, _) => self.render_folders(cx),
+            (Step::Key, _) => self.render_key(cx),
             (Step::Adding, _) => dialog::sections()
                 .child(dialog::section(t!("Adding the mailboxes")).child(self.render_outcomes(cx)))
                 .into_any_element(),
@@ -996,14 +1080,43 @@ impl Render for MailcowView {
                         .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                 )),
             Step::Folders => frame.action(driver::named(
-                "mailcow-add",
-                Button::new("mailcow-add")
+                "mailcow-next",
+                Button::new("mailcow-next")
                     .primary()
-                    .icon(Icon::new(IconName::Check))
-                    .label(t!("Add the mailboxes"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+                    .icon(Icon::new(IconName::ArrowRight))
+                    .label(t!("Next"))
+                    .disabled(busy || self.opened.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.busy.is_none() {
+                            this.step = Step::Key;
+                            cx.notify();
+                        }
+                    })),
             )),
+            Step::Key => frame
+                .action(driver::named(
+                    "mailcow-to-folders",
+                    Button::new("mailcow-to-folders")
+                        .outline()
+                        .icon(Icon::new(IconName::ArrowLeft))
+                        .label(t!("Back"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.busy.is_none() {
+                                this.step = Step::Folders;
+                                cx.notify();
+                            }
+                        })),
+                ))
+                .action(driver::named(
+                    "mailcow-add",
+                    Button::new("mailcow-add")
+                        .primary()
+                        .icon(Icon::new(IconName::Check))
+                        .label(t!("Add the mailboxes"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+                )),
             Step::Opening => frame,
             Step::Adding => frame,
             Step::Done => frame.action(driver::named(
@@ -1011,9 +1124,9 @@ impl Render for MailcowView {
                 Button::new("mailcow-finish")
                     .primary()
                     .icon(Icon::new(IconName::Check))
-                    .label(t!("Finish"))
+                    .label(t!("Close"))
                     .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.finish(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )),
         };
 

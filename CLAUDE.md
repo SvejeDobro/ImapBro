@@ -414,10 +414,14 @@ backslash escapes inside a heredoc do not survive.
   finds itself among the server's keys by its value, cannot be made
   read-write again by itself, and the server's own service key is left
   alone; after the change the program makes sure a write is refused. In
-  the app the screen has a step for the folders: the chosen mailboxes are
-  opened first (app password, login, list of folders), each then shows
-  its folders ticked as a new account's are, and only "Add the mailboxes"
-  keeps anything; closing the screen before that takes the app passwords
+  the app the screen keeps nothing until its last click: the chosen
+  mailboxes are opened first (app password, login, list of folders; the
+  server gives no list of folders otherwise), each then shows its folders
+  ticked as a new account's are, the next step asks about the key, and
+  only "Add the mailboxes" there makes the accounts, their folders and
+  the stored passwords, and then changes the key. The key is left as it
+  is if a mailbox could not be added, for trying again needs it. Closing
+  the screen before the last click takes the app passwords
   off the server again. The command line leaves the folders undecided, as
   `account add` does. The archive remembers which mailcow server an
   account came from (`Event::AccountFromMailcow`, `Account::mailcow`);
