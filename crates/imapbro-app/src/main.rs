@@ -2286,13 +2286,29 @@ impl MainView {
             );
         }
         if self.pending.len() > PENDING_SHOWN {
+            // Which those are is on the accounts screen, where each folder
+            // of an account has its tick and the new ones are marked.
             bar = bar.child(
                 div()
                     .pl_4()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!(
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_color(cx.theme().muted_foreground).child(t!(
                         "… and {count} more",
                         count = self.pending.len() - PENDING_SHOWN
+                    )))
+                    .child(driver::named(
+                        "pending-all",
+                        Button::new("pending-all")
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(assets::IconName::Users))
+                            .label(t!("Choose in Accounts…"))
+                            .disabled(self.working)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_account_form(window, cx)
+                            })),
                     )),
             );
         }

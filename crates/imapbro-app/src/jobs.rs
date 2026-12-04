@@ -733,11 +733,24 @@ pub fn spawn_mailcow_list(
     })
 }
 
-/// What adding mailboxes of a mailcow server has to say.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A mailbox of a mailcow server that was given an app password and
+/// logged in to with it. Nothing of it is kept yet. Not `Debug`: it holds
+/// the password.
+#[derive(Clone)]
+pub struct MailcowOpened {
+    pub mailbox: mailcow::Mailbox,
+    pub password: String,
+    /// The folders the mailbox has that can hold mail.
+    pub folders: Vec<ServerFolder>,
+}
+
+/// What opening or adding mailboxes of a mailcow server has to say.
 pub enum MailcowStep {
-    /// This mailbox is being added.
+    /// This mailbox is being worked on.
     Started(String),
+    /// The mailbox has its app password and the login with it worked.
+    Opened(Box<MailcowOpened>),
+    /// The mailbox is an account of the archive.
     Added(String),
     Failed {
         address: String,
@@ -747,30 +760,29 @@ pub enum MailcowStep {
     Done,
 }
 
-/// Adds mailboxes of a mailcow server as accounts, one after another: an
-/// app password on the server, a login with it, the password to the
-/// credential store and the account to the archive. With `decide` the
-/// folders are decided as a new account's are to begin with (everything
-/// but spam, deleted and flagged mail); without, they wait for the user.
-/// A mailbox that cannot be added is said so and the others go on.
-pub fn spawn_mailcow_add(
+/// Gives each of the mailboxes an app password on the server and logs in
+/// with it, one after another, and says which folders each has. Nothing is
+/// kept: the caller adds them with [`spawn_mailcow_add`] or takes the
+/// passwords away again with [`spawn_mailcow_revoke`]. A mailbox that
+/// cannot be opened is said so, with no app password left on the server,
+/// and the others go on.
+pub fn spawn_mailcow_open(
     dir: PathBuf,
     server: mailcow::Server,
     mailboxes: Vec<mailcow::Mailbox>,
-    decide: bool,
 ) -> UnboundedReceiver<MailcowStep> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
         for mailbox in mailboxes {
             let _ = sender.unbounded_send(MailcowStep::Started(mailbox.address.clone()));
-            let done = run_mailcow_add(&dir, &server, &mailbox, decide);
-            logged("adding a mailbox of a mailcow server", &done);
+            let address = mailbox.address.clone();
+            let done = run_mailcow_open(&dir, &server, mailbox);
+            if let Err(problem) = &done {
+                log::problem("opening a mailbox of a mailcow server", problem);
+            }
             let _ = sender.unbounded_send(match done {
-                Ok(()) => MailcowStep::Added(mailbox.address),
-                Err(problem) => MailcowStep::Failed {
-                    address: mailbox.address,
-                    problem,
-                },
+                Ok(opened) => MailcowStep::Opened(Box::new(opened)),
+                Err(problem) => MailcowStep::Failed { address, problem },
             });
         }
         let _ = sender.unbounded_send(MailcowStep::Done);
@@ -795,16 +807,20 @@ pub fn mailcow_account(server: &mailcow::Server, mailbox: &mailcow::Mailbox) -> 
     }
 }
 
-fn run_mailcow_add(
+fn run_mailcow_open(
     dir: &PathBuf,
     server: &mailcow::Server,
-    mailbox: &mailcow::Mailbox,
-    decide: bool,
-) -> Result<(), String> {
-    let account = mailcow_account(server, mailbox);
+    mailbox: mailcow::Mailbox,
+) -> Result<MailcowOpened, String> {
+    let account = mailcow_account(server, &mailbox);
     {
         // Before anything is made on the server.
-        let archive = open_for_writing(dir)?;
+        let archive = Archive::open_read_only(dir).map_err(|error| {
+            t!(
+                "Cannot open the archive: {error}",
+                error = error_chain(&error)
+            )
+        })?;
         let known = archive.accounts().map_err(|error| error_chain(&error))?;
         if known.iter().any(|known| is_same_account(known, &account)) {
             return Err(duplicate());
@@ -825,27 +841,89 @@ fn run_mailcow_add(
                 problem = login_problem(&error)
             ),
         })?;
-    let ticked = crate::account_view::starts_ticked(&folders);
-    let folders = folders
-        .into_iter()
-        .enumerate()
-        .map(|(index, folder)| (folder, decide.then(|| ticked.contains(&index))))
-        .collect();
-    let added = add_with_folders(dir, account, &password, folders);
-    if added.is_err() {
-        // Nothing uses the password now: off the server with it.
-        let _ = server.revoke(&mailbox.address, &mailcow::app_name());
-    }
-    added
+    Ok(MailcowOpened {
+        mailbox,
+        password,
+        folders,
+    })
+}
+
+/// Adds opened mailboxes of a mailcow server as accounts, one after
+/// another: the password to the credential store and the account to the
+/// archive, with every folder decided: archived if its place in the
+/// mailbox's folders is among the ticked ones, declined if not. A mailbox
+/// that cannot be added has its app password taken off the server again.
+pub fn spawn_mailcow_add(
+    dir: PathBuf,
+    server: mailcow::Server,
+    mailboxes: Vec<(MailcowOpened, std::collections::BTreeSet<usize>)>,
+) -> UnboundedReceiver<MailcowStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        for (opened, ticked) in mailboxes {
+            let address = opened.mailbox.address.clone();
+            let _ = sender.unbounded_send(MailcowStep::Started(address.clone()));
+            let account = mailcow_account(&server, &opened.mailbox);
+            let folders = opened
+                .folders
+                .into_iter()
+                .enumerate()
+                .map(|(index, folder)| (folder, Some(ticked.contains(&index))))
+                .collect();
+            let done = add_with_folders(
+                &dir,
+                account,
+                &opened.password,
+                folders,
+                Some(server.host()),
+            );
+            if done.is_err() {
+                // Nothing uses the password now: off the server with it.
+                let _ = server.revoke(&address, &mailcow::app_name());
+            }
+            logged("adding a mailbox of a mailcow server", &done);
+            let _ = sender.unbounded_send(match done {
+                Ok(()) => MailcowStep::Added(address),
+                Err(problem) => MailcowStep::Failed { address, problem },
+            });
+        }
+        let _ = sender.unbounded_send(MailcowStep::Done);
+    });
+    receiver
+}
+
+/// Takes this program's app password off each of the mailboxes again, for
+/// mailboxes that were opened and are not going to be added. Says how many
+/// could not be asked about.
+pub fn spawn_mailcow_revoke(
+    server: mailcow::Server,
+    mailboxes: Vec<String>,
+) -> oneshot::Receiver<usize> {
+    in_background(move || {
+        let name = mailcow::app_name();
+        let mut failed = 0;
+        for mailbox in mailboxes {
+            if let Err(error) = server.revoke(&mailbox, &name) {
+                failed += 1;
+                log::problem(
+                    "taking an app password off a mailcow server",
+                    &mailcow_problem(&error),
+                );
+            }
+        }
+        failed
+    })
 }
 
 /// Adds an account with a password, and its folders, each with a decision
-/// about archiving it or with none yet.
+/// about archiving it or with none yet. `mailcow` is the mailcow server
+/// that made the password, if one did.
 fn add_with_folders(
     dir: &PathBuf,
     account: NewAccount,
     password: &str,
     folders: Vec<(ServerFolder, Option<bool>)>,
+    mailcow: Option<&str>,
 ) -> Result<(), String> {
     let mut archive = open_for_writing(dir)?;
     let known = archive.accounts().map_err(|error| error_chain(&error))?;
@@ -863,6 +941,9 @@ fn add_with_folders(
     let (host, port, username) = (account.host.clone(), account.port, account.username.clone());
     (|| -> Result<(), ArchiveError> {
         let id = archive.add_account(account, imapbro_core::archive::now())?;
+        if let Some(server) = mailcow {
+            archive.mark_from_mailcow(id, server)?;
+        }
         for (folder, archived) in &folders {
             let folder = archive.see_folder(
                 id,
@@ -1937,6 +2018,7 @@ mod tests {
             auth,
             created_at: 0,
             certificate_pin: None,
+            mailcow: None,
         }
     }
 

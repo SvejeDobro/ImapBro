@@ -177,7 +177,7 @@ fn account_from(
 /// and the ones ticked to begin with: everything but spam and deleted mail,
 /// and but the folder of flagged mail, which is a second view of messages
 /// that are in other folders (Gmail's "Starred").
-fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
+pub fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
     let nodes = folders::arrange(
         found
             .iter()
@@ -199,16 +199,6 @@ fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
         .filter(|id| found[*id as usize].special_use != Some("\\Flagged"))
         .collect();
     (nodes, ticked)
-}
-
-/// Which of a new account's folders are archived to begin with, by their
-/// places in `found`.
-pub fn starts_ticked(found: &[ServerFolder]) -> BTreeSet<usize> {
-    server_tree(found)
-        .1
-        .into_iter()
-        .map(|index| index as usize)
-        .collect()
 }
 
 fn security_name(security: Security) -> &'static str {
@@ -979,6 +969,7 @@ impl AccountsView {
     /// `ticks` is set.
     fn render_folders(&self, ticks: bool, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().border;
         let busy = self.busy.is_some();
         let rows = self.nodes.iter().enumerate().map(|(index, node)| {
             if cfg!(feature = "test-driver") {
@@ -996,12 +987,30 @@ impl AccountsView {
                 );
             }
             let mut row = div()
+                .id(SharedString::from(format!("folder-row-{index}")))
                 .flex()
                 .items_center()
                 .gap_2()
                 .h(px(30.))
                 .pl(px(12. + 18. * node.depth as f32))
                 .pr_3();
+            // The whole row is the tick: a click anywhere on it counts, and
+            // the row under the pointer stands out, so that the right one
+            // is hit in a long list.
+            if let Some(id) = node.id
+                && ticks
+                && !self.gone.contains(&id)
+            {
+                row = row
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.busy.is_none() {
+                            let ticked = !this.ticked.contains(&id);
+                            this.tick(id, ticked, cx);
+                        }
+                    }));
+            }
             row = match node.id {
                 // The folders of a local account are only listed: there is
                 // no sync for a tick to switch on or off.
@@ -1012,10 +1021,7 @@ impl AccountsView {
                     format!("tick:{index}"),
                     Checkbox::new(SharedString::from(format!("tick-{index}")))
                         .checked(self.ticked.contains(&id))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, ticked: &bool, _, cx| {
-                            this.tick(id, *ticked, cx)
-                        })),
+                        .disabled(busy),
                 )),
                 // A level that only groups folders has nothing to tick.
                 None => row.child(div().w(px(16.)).flex_none()),
@@ -1296,6 +1302,12 @@ impl AccountsView {
                     .outline()
                     .child(t!("Only the remembered certificate is accepted")),
             );
+        }
+        if let Some(server) = &account.mailcow {
+            tags = tags.child(Tag::secondary().child(t!(
+                "Added from the mailcow server {server}",
+                server = server
+            )));
         }
         div()
             .size_full()
@@ -1590,7 +1602,12 @@ impl Render for AccountsView {
         let muted = cx.theme().muted_foreground;
         let busy = self.busy.is_some();
 
-        let mut accounts = div().flex_1().min_h_0().flex().flex_col().gap_1();
+        let mut accounts = div()
+            .id("account-list")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1();
         for account in &self.accounts {
             let id = account.id;
             let mut row = div()
@@ -1623,6 +1640,13 @@ impl Render for AccountsView {
                             },
                         )),
                 )
+                .children(account.mailcow.as_ref().map(|_| {
+                    // Added with the key of a mailcow server.
+                    driver::say("account-from-mailcow", &account.username);
+                    div()
+                        .flex_none()
+                        .child(Icon::new(IconName::Server).small().text_color(muted))
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_account(id, cx)));
             row = if self.pane == Pane::Account(id) {
                 row.bg(cx.theme().list_active)
@@ -1670,7 +1694,12 @@ impl Render for AccountsView {
                     .border_r_1()
                     .border_color(dialog::edge(cx))
                     .bg(cx.theme().secondary.opacity(0.45))
-                    .child(accounts)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(accounts.overflow_y_scrollbar()),
+                    )
                     .child(driver::named(
                         "account-new",
                         Button::new("account-new")

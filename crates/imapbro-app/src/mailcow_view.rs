@@ -2,7 +2,8 @@
 //!
 //! For the server's administrator: the server's address and the key to its
 //! API, then the list of its mailboxes to tick, and each ticked one becomes
-//! an account with an app password of its own (`imapbro_core::mailcow`).
+//! an account with an app password of its own (`imapbro_core::mailcow`),
+//! once the folders to archive from it are ticked too.
 //! The key is held only while this screen is open; when the accounts are
 //! added the screen offers to make it read-only.
 
@@ -15,7 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -24,9 +25,11 @@ use gpui_kit::{
 use imapbro_core::mailcow::{self, Mailbox};
 
 use crate::dialog::{self, Width};
+use crate::driver::Spot as _;
+use crate::folders::FolderNode;
 use crate::i18n::t;
-use crate::jobs::{self, MailcowFound, MailcowStep};
-use crate::{SharedArchive, driver};
+use crate::jobs::{self, MailcowFound, MailcowOpened, MailcowStep};
+use crate::{SharedArchive, account_view, driver};
 
 pub enum MailcowEvent {
     /// The screen was closed; this many accounts were added while it was open.
@@ -39,7 +42,11 @@ enum Step {
     Connect,
     /// The server's mailboxes are listed, to be ticked.
     Choose,
-    /// The ticked mailboxes are being added.
+    /// The ticked mailboxes are given their app passwords and logged in to.
+    Opening,
+    /// The folders of each opened mailbox are listed, to be ticked.
+    Folders,
+    /// The opened mailboxes are being added.
     Adding,
     /// How it went, and what becomes of the key.
     Done,
@@ -50,8 +57,18 @@ enum Step {
 enum Outcome {
     Waiting,
     Running,
+    /// Opened: it has its app password and its folders are known.
+    Ready,
     Added,
     Failed(SharedString),
+}
+
+/// A mailbox that was opened, with its folders as a tree and the ticked ones
+/// by their place among the folders the server listed.
+struct Opened {
+    opened: MailcowOpened,
+    nodes: Vec<FolderNode>,
+    ticked: BTreeSet<i64>,
 }
 
 /// Why a mailbox of the server cannot be ticked, if it cannot.
@@ -90,9 +107,9 @@ pub struct MailcowView {
     /// in the list.
     known: BTreeSet<usize>,
     ticked: BTreeSet<usize>,
-    /// Decide the folders of the new accounts as a new account's are to
-    /// begin with, or leave them for the user to decide one by one.
-    decide: bool,
+    /// The mailboxes that have their app passwords and are not accounts
+    /// yet. They are added, or their passwords are taken away again.
+    opened: Vec<Opened>,
     /// The mailboxes being added, in order, and how far each has got.
     outcomes: Vec<(String, Outcome)>,
     /// Make the key read-only when the user finishes.
@@ -140,7 +157,7 @@ impl MailcowView {
             found: None,
             known: BTreeSet::new(),
             ticked: BTreeSet::new(),
-            decide: true,
+            opened: Vec::new(),
             outcomes: Vec::new(),
             read_only: true,
             added: 0,
@@ -233,8 +250,9 @@ impl MailcowView {
         cx.notify();
     }
 
-    /// Adds the ticked mailboxes, one after another.
-    fn add(&mut self, cx: &mut Context<Self>) {
+    /// Gives the ticked mailboxes their app passwords and reads their
+    /// folders, one after another.
+    fn open(&mut self, cx: &mut Context<Self>) {
         let (Some(server), Some(found)) = (self.server.clone(), &self.found) else {
             return;
         };
@@ -250,33 +268,57 @@ impl MailcowView {
             .iter()
             .map(|mailbox| (mailbox.address.clone(), Outcome::Waiting))
             .collect();
+        self.opened.clear();
+        self.step = Step::Opening;
+        self.problem = None;
+        self.busy = Some(t!("Opening the mailboxes…"));
+        let steps = jobs::spawn_mailcow_open(self.dir.clone(), server, chosen);
+        self.follow(steps, cx);
+        cx.notify();
+    }
+
+    /// Adds the opened mailboxes, each with the folders ticked for it.
+    fn add(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if self.busy.is_some() || self.step != Step::Folders || self.opened.is_empty() {
+            return;
+        }
+        let mailboxes: Vec<_> = std::mem::take(&mut self.opened)
+            .into_iter()
+            .map(|mailbox| {
+                let ticked = mailbox.ticked.iter().map(|id| *id as usize).collect();
+                (mailbox.opened, ticked)
+            })
+            .collect();
+        for (address, outcome) in &mut self.outcomes {
+            if mailboxes
+                .iter()
+                .any(|(opened, _)| &opened.mailbox.address == address)
+            {
+                *outcome = Outcome::Waiting;
+            }
+        }
         self.step = Step::Adding;
         self.problem = None;
         self.busy = Some(t!("Adding the mailboxes…"));
-        let mut steps = jobs::spawn_mailcow_add(self.dir.clone(), server, chosen, self.decide);
+        let steps = jobs::spawn_mailcow_add(self.dir.clone(), server, mailboxes);
+        self.follow(steps, cx);
+        cx.notify();
+    }
+
+    /// Shows what a job that opens or adds mailboxes says, until it ends.
+    fn follow(
+        &mut self,
+        mut steps: futures::channel::mpsc::UnboundedReceiver<MailcowStep>,
+        cx: &mut Context<Self>,
+    ) {
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(step) = steps.next().await {
-                let over = step == MailcowStep::Done;
+                let over = matches!(step, MailcowStep::Done);
                 this.update(cx, |this, cx| {
-                    let mut set = |address: &str, outcome: Outcome| {
-                        if let Some(row) = this.outcomes.iter_mut().find(|row| row.0 == address) {
-                            row.1 = outcome;
-                        }
-                    };
-                    match step {
-                        MailcowStep::Started(address) => set(&address, Outcome::Running),
-                        MailcowStep::Added(address) => {
-                            set(&address, Outcome::Added);
-                            this.added += 1;
-                        }
-                        MailcowStep::Failed { address, problem } => {
-                            set(&address, Outcome::Failed(problem.into()))
-                        }
-                        MailcowStep::Done => {
-                            this.busy = None;
-                            this.step = Step::Done;
-                        }
-                    }
+                    this.step_of_job(step);
                     cx.notify();
                 })
                 .ok();
@@ -284,6 +326,99 @@ impl MailcowView {
                     break;
                 }
             }
+        }));
+    }
+
+    fn step_of_job(&mut self, step: MailcowStep) {
+        let mut set = |address: &str, outcome: Outcome| {
+            if let Some(row) = self.outcomes.iter_mut().find(|row| row.0 == address) {
+                row.1 = outcome;
+            }
+        };
+        match step {
+            MailcowStep::Started(address) => set(&address, Outcome::Running),
+            MailcowStep::Opened(opened) => {
+                set(&opened.mailbox.address, Outcome::Ready);
+                let (nodes, ticked) = account_view::server_tree(&opened.folders);
+                self.opened.push(Opened {
+                    opened: *opened,
+                    nodes,
+                    ticked,
+                });
+            }
+            MailcowStep::Added(address) => {
+                set(&address, Outcome::Added);
+                self.added += 1;
+            }
+            MailcowStep::Failed { address, problem } => {
+                set(&address, Outcome::Failed(problem.into()))
+            }
+            MailcowStep::Done => {
+                self.busy = None;
+                self.step = match self.step {
+                    // With no mailbox open there are no folders to choose.
+                    Step::Opening if !self.opened.is_empty() => Step::Folders,
+                    _ => Step::Done,
+                };
+            }
+        }
+    }
+
+    /// Ticks or unticks a folder of an opened mailbox.
+    fn tick_folder(&mut self, mailbox: usize, folder: i64, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(mailbox) = self.opened.get_mut(mailbox)
+            && !mailbox.ticked.remove(&folder)
+        {
+            mailbox.ticked.insert(folder);
+        }
+        cx.notify();
+    }
+
+    fn tick_folders(&mut self, mailbox: usize, ticked: bool, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(mailbox) = self.opened.get_mut(mailbox) {
+            mailbox.ticked = if ticked {
+                mailbox.nodes.iter().filter_map(|node| node.id).collect()
+            } else {
+                BTreeSet::new()
+            };
+        }
+        cx.notify();
+    }
+
+    /// Closes the screen. Mailboxes that were opened and not added lose
+    /// their app passwords first: nothing would use them.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let added = self.added;
+        let server = match &self.server {
+            Some(server) if !self.opened.is_empty() => server.clone(),
+            _ => {
+                cx.emit(MailcowEvent::Closed { added });
+                return;
+            }
+        };
+        let mailboxes = std::mem::take(&mut self.opened)
+            .into_iter()
+            .map(|mailbox| mailbox.opened.mailbox.address)
+            .collect();
+        self.busy = Some(t!("Taking the app passwords away…"));
+        self.problem = None;
+        let revoking = jobs::spawn_mailcow_revoke(server, mailboxes);
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let _ = revoking.await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                cx.emit(MailcowEvent::Closed { added });
+            })
+            .ok();
         }));
         cx.notify();
     }
@@ -499,35 +634,6 @@ impl MailcowView {
         }
         body = body.child(mailboxes);
 
-        if found.writes {
-            let choice =
-                |id: &'static str, value: bool, title: &'static str, text: &'static str| {
-                    driver::named(
-                        id,
-                        dialog::radio_card(id, title, text, self.decide == value, cx).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.decide = value;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                };
-            body = body.child(
-                dialog::section(t!("Folders of the new accounts"))
-                    .child(choice(
-                        "mailcow-folders-usual",
-                        true,
-                        t!("Archive every folder except spam and deleted mail"),
-                        t!("As for an account added by hand. The choice can be changed for each account in Accounts."),
-                    ))
-                    .child(choice(
-                        "mailcow-folders-later",
-                        false,
-                        t!("Let me choose the folders of each account"),
-                        t!("Nothing is archived from an account until its folders are ticked in Accounts."),
-                    )),
-            );
-        }
         body.into_any_element()
     }
 
@@ -539,6 +645,7 @@ impl MailcowView {
             let (said, text, colour): (&str, SharedString, _) = match outcome {
                 Outcome::Waiting => ("waiting", t!("waiting").into(), muted),
                 Outcome::Running => ("running", t!("being added…").into(), cx.theme().foreground),
+                Outcome::Ready => ("ready", t!("ready").into(), cx.theme().foreground),
                 Outcome::Added => ("added", t!("added").into(), cx.theme().green),
                 Outcome::Failed(problem) => ("failed", problem.clone(), cx.theme().red),
             };
@@ -558,6 +665,171 @@ impl MailcowView {
             list = list.child(row);
         }
         list.into_any_element()
+    }
+
+    /// The folders of each opened mailbox, to be ticked.
+    fn render_folders(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().border;
+        let busy = self.busy.is_some();
+        let mut body = dialog::sections().child(dialog::hint(
+            t!("The mailboxes are open: each has its app password and the login with it worked. Tick the folders to archive from each mailbox; the choice can be changed later in Accounts. Closing this screen now takes the app passwords away again."),
+            cx,
+        ));
+        let failed: Vec<_> = self
+            .outcomes
+            .iter()
+            .filter_map(|(address, outcome)| match outcome {
+                Outcome::Failed(problem) => Some((address, problem)),
+                _ => None,
+            })
+            .collect();
+        if !failed.is_empty() {
+            let mut list = dialog::group(cx);
+            for (position, (address, problem)) in failed.iter().enumerate() {
+                driver::say("mailcow-outcome", format!("{address}|failed|{problem}"));
+                let mut row = div()
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(div().truncate().child((*address).clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().red)
+                            .child((*problem).clone()),
+                    );
+                if position > 0 {
+                    row = row.border_t_1().border_color(dialog::edge(cx));
+                }
+                list = list.child(row);
+            }
+            body = body.child(
+                dialog::section(t!("Could not be opened: {count}", count = failed.len()))
+                    .child(list),
+            );
+        }
+        for (place, mailbox) in self.opened.iter().enumerate() {
+            let address = mailbox.opened.mailbox.address.clone();
+            let total = mailbox
+                .nodes
+                .iter()
+                .filter(|node| node.id.is_some())
+                .count();
+            let head = div()
+                .px_3()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(cx.theme().secondary.opacity(0.5))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(address.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(mailbox.opened.mailbox.name.clone()),
+                        ),
+                )
+                .child(div().flex_none().text_xs().text_color(muted).child(t!(
+                    "{ticked} of {total}",
+                    ticked = mailbox.ticked.len(),
+                    total = total
+                )))
+                .child(driver::named(
+                    format!("mailcow-folders-all:{address}"),
+                    dialog::helper(
+                        SharedString::from(format!("mailcow-folders-all-{place}")),
+                        t!("All"),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.tick_folders(place, true, cx)),
+                    ),
+                ))
+                .child(driver::named(
+                    format!("mailcow-folders-none:{address}"),
+                    dialog::helper(
+                        SharedString::from(format!("mailcow-folders-none-{place}")),
+                        t!("None"),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.tick_folders(place, false, cx)),
+                    ),
+                ));
+            let mut list = dialog::group(cx).overflow_hidden().child(head);
+            for (index, node) in mailbox.nodes.iter().enumerate() {
+                let ticked = node.id.is_some_and(|id| mailbox.ticked.contains(&id));
+                let row = div()
+                    .h(gpui_kit::px(30.))
+                    .pl(gpui_kit::px(12. + 18. * node.depth as f32))
+                    .pr_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .border_t_1()
+                    .border_color(dialog::edge(cx));
+                let row = match node.id {
+                    // A level that only groups folders has nothing to tick.
+                    None => row
+                        .child(div().w(gpui_kit::px(16.)).flex_none())
+                        .child(Icon::new(node.role.icon()).small())
+                        .child(div().flex_1().truncate().child(node.name.clone()))
+                        .into_any_element(),
+                    Some(id) => {
+                        driver::say(
+                            "mailcow-folder",
+                            format!(
+                                "{address}|{}|{}",
+                                node.path,
+                                if ticked { "ticked" } else { "-" }
+                            ),
+                        );
+                        // The whole row is the tick: a click anywhere on it
+                        // counts, and the row under the pointer stands out.
+                        row.id(SharedString::from(format!(
+                            "mailcow-folder-{place}-{index}"
+                        )))
+                        .spot(format!("mailcow-folder:{address}:{}", node.path))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(
+                            Checkbox::new(SharedString::from(format!(
+                                "mailcow-folder-tick-{place}-{index}"
+                            )))
+                            .checked(ticked)
+                            .disabled(busy),
+                        )
+                        .child(Icon::new(node.role.icon()).small())
+                        .child(div().flex_1().truncate().child(node.name.clone()))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.tick_folder(place, id, cx)),
+                        )
+                        .into_any_element()
+                    }
+                };
+                list = list.child(row);
+            }
+            body = body.child(list);
+        }
+        body.into_any_element()
     }
 
     fn render_done(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -656,6 +928,8 @@ impl Render for MailcowView {
             match self.step {
                 Step::Connect => "connect",
                 Step::Choose => "choose",
+                Step::Opening => "opening",
+                Step::Folders => "folders",
                 Step::Adding => "adding",
                 Step::Done => "done",
             },
@@ -663,6 +937,10 @@ impl Render for MailcowView {
         let found = self.found.clone();
         let body = match (self.step, &found) {
             (Step::Choose, Some(found)) => self.render_choose(found, cx),
+            (Step::Opening, _) => dialog::sections()
+                .child(dialog::section(t!("Opening the mailboxes")).child(self.render_outcomes(cx)))
+                .into_any_element(),
+            (Step::Folders, _) => self.render_folders(cx),
             (Step::Adding, _) => dialog::sections()
                 .child(dialog::section(t!("Adding the mailboxes")).child(self.render_outcomes(cx)))
                 .into_any_element(),
@@ -676,14 +954,13 @@ impl Render for MailcowView {
             .child(body)
             .children(self.render_state(cx));
 
-        let added = self.added;
         let mut frame = dialog::frame(
             "mailcow",
             Width::M,
             IconName::Server,
             t!("Add from a mailcow server"),
         )
-        .on_close(cx.listener(move |_, _, _, cx| cx.emit(MailcowEvent::Closed { added })))
+        .on_close(cx.listener(|this, _, _, cx| this.close(cx)))
         .close_disabled(busy)
         .body(body);
         frame = match self.step {
@@ -707,17 +984,27 @@ impl Render for MailcowView {
                         .on_click(cx.listener(|this, _, _, cx| this.start_over(cx))),
                 ))
                 .action(driver::named(
-                    "mailcow-add",
-                    Button::new("mailcow-add")
+                    "mailcow-open",
+                    Button::new("mailcow-open")
                         .primary()
-                        .icon(Icon::new(IconName::Check))
-                        .label(t!("Add the mailboxes"))
+                        .icon(Icon::new(IconName::ArrowRight))
+                        .label(t!("Choose the folders"))
                         .disabled(
                             busy || self.ticked.is_empty()
                                 || !found.as_ref().is_some_and(|found| found.writes),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                 )),
+            Step::Folders => frame.action(driver::named(
+                "mailcow-add",
+                Button::new("mailcow-add")
+                    .primary()
+                    .icon(Icon::new(IconName::Check))
+                    .label(t!("Add the mailboxes"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
+            )),
+            Step::Opening => frame,
             Step::Adding => frame,
             Step::Done => frame.action(driver::named(
                 "mailcow-finish",

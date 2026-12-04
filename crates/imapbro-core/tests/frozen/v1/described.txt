@@ -1,5 +1,5 @@
 accounts 3 folders 7 messages 5 bytes 1608 locations 9 live 6
-account 1 name="Ured d.o.o." host="mail.example.com" port=143 user="ured@example.com" security=starttls auth=password created=1000 pin=81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99
+account 1 name="Ured d.o.o." host="mail.example.com" port=143 user="ured@example.com" security=starttls auth=password created=1000 pin=81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99 mailcow=mail.example.com
   folder 1 path="INBOX" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(7) last_uid=4 gone=None
     at 7/1 71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 flags=["\\Seen"] date=Some(1772003600) seen=1200 gone=Some(1300)
     at 7/2 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 flags=["\\Answered", "\\Seen"] date=Some(1772007200) seen=1200 gone=None
@@ -12,10 +12,10 @@ account 1 name="Ured d.o.o." host="mail.example.com" port=143 user="ured@example
     at 80/5 98fecab8802fb23a0c604b4af71054533eafa7dcbccaef6fb21b9ef0149120c0 flags=["\\Seen"] date=Some(1772018000) seen=1200 gone=None
   folder 3 path="Ra&AQ0-uni" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(9) last_uid=1 gone=Some(1500)
     at 9/1 55ea3fee6fb4d23142cab4a604481425c5f5c1d82745652b17dbe93eec9fbd23 flags=["$Forwarded"] date=Some(1772003600) seen=1200 gone=Some(1500)
-account 2 name="Gmail" host="imap.example.com" port=993 user="ana@example.com" security=tls auth=oauth2 created=1001 pin=none
+account 2 name="Gmail" host="imap.example.com" port=993 user="ana@example.com" security=tls auth=oauth2 created=1001 pin=none mailcow=none
   folder 6 path="[Gmail]/All Mail" delimiter=Some("/") role=Some("\\All") selected=true decided=true uidvalidity=Some(3) last_uid=10 gone=None
     at 3/10 71af191656bc3fd667d1520df78fb7e8513ea426ff3d4d3861143368ec25b809 flags=["\\Seen", "Oznaka"] date=Some(1772036000) seen=1200 gone=None
-account 4 name="Uvezeno" host="" port=0 user="" security=tls auth=local created=1003 pin=none
+account 4 name="Uvezeno" host="" port=0 user="" security=tls auth=local created=1003 pin=none mailcow=none
   folder 8 path="Stara pošta" delimiter=Some("/") role=None selected=true decided=true uidvalidity=Some(1) last_uid=1 gone=None
     at 1/1 65312fb590905d6064640d6985e4f21dd77f83ae9c10b6a01b6a72560e80ad50 flags=[] date=Some(1772003600) seen=1200 gone=None
 message 3127da5a38a3adff12f6e7da5a139b7926a31903978e323c1ad65370baf31bd5 bytes=467

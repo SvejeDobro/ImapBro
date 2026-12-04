@@ -283,6 +283,9 @@ fn build(dir: &Path) {
         .unwrap();
     archive.pin_certificate(google, None).unwrap();
     archive
+        .mark_from_mailcow(office, "mail.example.com")
+        .unwrap();
+    archive
         .update_account(
             office,
             "Ured d.o.o.",
@@ -337,7 +340,7 @@ fn describe(archive: &Archive) -> String {
     for account in archive.accounts().unwrap() {
         writeln!(
             text,
-            "account {} name={:?} host={:?} port={} user={:?} security={} auth={} created={} pin={}",
+            "account {} name={:?} host={:?} port={} user={:?} security={} auth={} created={} pin={} mailcow={}",
             account.id,
             account.name,
             account.host,
@@ -357,6 +360,7 @@ fn describe(archive: &Archive) -> String {
             account
                 .certificate_pin
                 .map_or("none".to_owned(), |pin| pin.to_string()),
+            account.mailcow.as_deref().unwrap_or("none"),
         )
         .unwrap();
         for folder in archive.folders(account.id).unwrap() {

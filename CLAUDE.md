@@ -414,9 +414,15 @@ backslash escapes inside a heredoc do not survive.
   finds itself among the server's keys by its value, cannot be made
   read-write again by itself, and the server's own service key is left
   alone; after the change the program makes sure a write is refused. In
-  the app the folders of such accounts are decided as a new account's are
-  (the user's choice on that screen, made once for all of them) or left
-  undecided; the command line leaves them undecided, as `account add`
+  the app the screen has a step for the folders: the chosen mailboxes are
+  opened first (app password, login, list of folders), each then shows
+  its folders ticked as a new account's are, and only "Add the mailboxes"
+  keeps anything; closing the screen before that takes the app passwords
+  off the server again. The command line leaves the folders undecided, as
+  `account add` does. The archive remembers which mailcow server an
+  account came from (`Event::AccountFromMailcow`, `Account::mailcow`);
+  the accounts screen marks such an account with the server icon and
+  names the server.
   does. mailcow answers a write with 200 whatever happened: the answer's
   `type` says. An app password taken away still logs in for some minutes.
   The mail is read at the server's own name, port 993
@@ -545,6 +551,11 @@ backslash escapes inside a heredoc do not survive.
   timer is enough). So `MainView`, which builds one, is created at start-up
   or from a task of its own, never inside the handler of a click; see
   `Shell::ask`.
+- Where folders are ticked (the accounts screen, the mailcow screen) the
+  whole row of a folder is its tick and the row under the pointer stands
+  out; the checkbox itself has no handler, or a click on it would count
+  twice. The column of accounts scrolls. The bar of new folders in the
+  window names six and leads to the accounts screen for the rest.
 - An account's name, server and password are changed on the accounts screen
   (`Event::AccountChanged`); the user name is the mailbox and never changes.
   Nothing is saved until a login with the new settings has worked.

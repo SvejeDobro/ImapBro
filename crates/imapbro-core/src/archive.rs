@@ -194,6 +194,9 @@ const MIGRATIONS: &[&str] = &[
         FROM sync_runs ORDER BY finished_at, started_at, account_id;
     DROP TABLE sync_runs;
 ",
+    "
+    ALTER TABLE accounts ADD COLUMN mailcow TEXT;
+",
 ];
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -408,6 +411,9 @@ pub enum Event {
     /// The user removed an account. Its folders, what was seen in them and
     /// its logs go, and so do the messages that were nowhere else.
     AccountRemoved { id: i64 },
+    /// The account was added with the API key of a mailcow server, which
+    /// made its password; `server` is that server's name.
+    AccountFromMailcow { account_id: i64, server: String },
     /// A sync of an account ended, well or badly. Kept as a log; nothing
     /// else depends on it.
     SyncFinished {
@@ -496,6 +502,9 @@ pub struct Account {
     /// SHA-256 of a server certificate to accept even though the operating
     /// system does not trust it.
     pub certificate_pin: Option<ContentHash>,
+    /// The mailcow server whose API key added the account and made its
+    /// password, if one did.
+    pub mailcow: Option<String>,
 }
 
 impl Account {
@@ -1185,6 +1194,17 @@ impl Archive {
         Ok(live as u64)
     }
 
+    /// Remembers that an account was added with the API key of the mailcow
+    /// server `server`.
+    pub fn mark_from_mailcow(&mut self, account_id: i64, server: &str) -> Result<()> {
+        let mut batch = Batch::new();
+        batch.push(Event::AccountFromMailcow {
+            account_id,
+            server: server.to_owned(),
+        });
+        self.commit(batch)
+    }
+
     /// Remembers a server certificate to trust for an account, or with
     /// `None` forgets it.
     pub fn pin_certificate(&mut self, account_id: i64, sha256: Option<ContentHash>) -> Result<()> {
@@ -1513,7 +1533,7 @@ impl Archive {
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut statement = self.db.prepare(
             "SELECT id, name, host, port, username, security, auth, created_at,
-                    certificate_pin
+                    certificate_pin, mailcow
              FROM accounts ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -1529,6 +1549,7 @@ impl Archive {
                 certificate_pin: row
                     .get::<_, Option<[u8; 32]>>(8)?
                     .map(ContentHash::from_bytes),
+                mailcow: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1928,6 +1949,12 @@ fn apply(db: &Connection, event: &Event) -> rusqlite::Result<()> {
                     uid,
                     at
                 ],
+            )?;
+        }
+        Event::AccountFromMailcow { account_id, server } => {
+            db.execute(
+                "UPDATE accounts SET mailcow = ?2 WHERE id = ?1",
+                params![account_id, server],
             )?;
         }
         Event::AccountChanged {
@@ -2452,6 +2479,21 @@ mod tests {
         let rebuilt = Archive::rebuild(dir.path()).unwrap();
         assert_eq!(state(&rebuilt, new), (false, true));
         assert_eq!(state(&rebuilt, inbox), (true, true));
+    }
+
+    #[test]
+    fn an_account_from_a_mailcow_server_is_remembered_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut archive, ..) = archive_with_folders(dir.path());
+        assert_eq!(archive.accounts().unwrap()[0].mailcow, None);
+        archive.mark_from_mailcow(1, "mail.example.com").unwrap();
+        drop(archive);
+
+        let rebuilt = Archive::rebuild(dir.path()).unwrap();
+        assert_eq!(
+            rebuilt.accounts().unwrap()[0].mailcow.as_deref(),
+            Some("mail.example.com")
+        );
     }
 
     #[test]

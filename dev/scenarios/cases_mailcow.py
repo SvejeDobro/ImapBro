@@ -283,13 +283,31 @@ def problem(app: Window, what: str) -> str:
     return app.wait(lambda state: state.said("mailcow-problem"), what, 30).one("mailcow-problem")
 
 
+def folders_shown(state, address: str) -> dict[str, str]:
+    """The folders the screen lists for a mailbox, each ticked or not."""
+    return {row[1]: row[2] for row in state.rows("mailcow-folder") if row[0] == address}
+
+
+def to_the_folders(app: Window, key_of: str, cow: FakeMailcow, *mailboxes: str):
+    """Connects, ticks the mailboxes and goes on; returns the state the
+    screen settles in, the folders or, with no mailbox open, the end."""
+    connect(app, cow.url, key_of)
+    app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes", 30)
+    for mailbox in mailboxes:
+        app.click(f"mailbox:{mailbox}")
+    app.wait(lambda state: state.one("mailcow-ticked") == str(len(mailboxes)), "the ticks")
+    app.click("mailcow-open")
+    return app.wait(lambda state: state.one("mailcow-step") in ("folders", "done"), "the mailboxes to be opened", 60)
+
+
 @window_scenario
 def window_mailboxes_of_a_mailcow_server(ctx: Context):
     """The administrator adds mailboxes of a mailcow server in the window:
-    the address and the key, the mailboxes to tick, the accounts with their
-    folders decided, and the key made read-only at the end. A key that may
-    only read adds nothing, the server's service key is left alone, and a
-    mailbox that cannot be logged in to leaves nothing behind."""
+    the address and the key, the mailboxes to tick, the folders of each to
+    tick, the accounts, and the key made read-only at the end. A key that
+    may only read adds nothing, the server's service key is left alone, a
+    mailbox that cannot be logged in to leaves nothing behind, and neither
+    does one whose folders were shown and the screen then closed."""
     cow, imap, archive, users = server_of(ctx)
     ctx.env["IMAPBRO_TEST_MAILCOW_IMAP"] = f"{HOST}:{imap.port}"
     cow.boxes[users[2]].active = False
@@ -313,10 +331,9 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
     state = app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes", 30)
     ctx.check(any("may only read" in note for note in state.said("note")), "a read-only key is said to add nothing",
               state.said("note"))
-    ctx.check(not state.has("mailcow-all") and not state.has("mailcow-folders-usual"),
-              "and there is nothing to choose with it")
+    ctx.check(not state.has("mailcow-all"), "and there is nothing to choose with it")
     app.click(f"mailbox:{users[1]}")
-    app.click("mailcow-add")
+    app.click("mailcow-open")
     state = app.state()
     ctx.equal((state.one("mailcow-step"), state.one("mailcow-ticked")), ("choose", "0"),
               "its ticks and its button do nothing")
@@ -333,15 +350,35 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
         "each mailbox is listed, with why it cannot be added if it cannot")
     ctx.check(not state.has(f"mailbox:{users[0]}") and not state.has(f"mailbox:{users[2]}"),
               "a mailbox that cannot be added has no tick")
-    ctx.equal(state.said("chosen"), ["Archive every folder except spam and deleted mail"],
-              "the folders are decided as for an account added by hand, unless the user says otherwise")
     app.click("mailcow-all")
-    state = app.wait(lambda state: state.one("mailcow-ticked") == "2", "all to be ticked")
+    app.wait(lambda state: state.one("mailcow-ticked") == "2", "all to be ticked")
     app.click("mailcow-none")
     app.wait(lambda state: state.one("mailcow-ticked") == "0", "none to be ticked")
     app.click(f"mailbox:{users[1]}")
     app.click(f"mailbox:{users[3]}")
     app.wait(lambda state: state.one("mailcow-ticked") == "2", "the two ticks")
+    app.click("mailcow-open")
+    state = app.wait(lambda state: state.one("mailcow-step") == "folders", "the folders of the mailboxes", 60)
+
+    # The folders of each mailbox, ticked as a new account's are.
+    usual = {"INBOX": "ticked", "Sent": "ticked", "Junk": "-"}
+    ctx.equal((folders_shown(state, users[1]), folders_shown(state, users[3])), (usual, usual),
+              "each mailbox shows its folders, all ticked but spam")
+    ctx.equal(([len(cow.passwords(user)) for user in (users[1], users[3])], sorted(accounts(archive))),
+              ([1, 1], [users[0]]), "the mailboxes have their app passwords and are not accounts yet")
+    app.click(f"mailcow-folders-none:{users[1]}")
+    state = app.wait(lambda state: set(folders_shown(state, users[1]).values()) == {"-"}, "none of its folders")
+    ctx.equal(folders_shown(state, users[3]), usual, "the quick choice of one mailbox leaves the other alone")
+    app.click(f"mailcow-folders-all:{users[1]}")
+    app.wait(lambda state: set(folders_shown(state, users[1]).values()) == {"ticked"}, "all of its folders")
+    app.click(f"mailcow-folder:{users[1]}:Junk")
+    app.click(f"mailcow-folder:{users[3]}:Sent")
+    state = app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "-"
+                     and folders_shown(state, users[1])["Junk"] == "-", "a click on a row to untick it")
+    app.click(f"mailcow-folder:{users[3]}:Sent", at=(0.9, 0.5))
+    app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "ticked", "a click at the row's end to tick it")
+    app.click(f"mailcow-folder:{users[3]}:Sent")
+    app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "-", "and one more to untick it")
     app.click("mailcow-add")
     state = app.wait(lambda state: state.one("mailcow-step") == "done", "the mailboxes to be added", 60)
     ctx.equal(sorted(row[:2] for row in state.rows("mailcow-outcome")),
@@ -364,28 +401,41 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
         made = cow.passwords(user)
         ctx.check(len(made) == 1 and made[0].name == OURS and made[0].protocols == ("imap_access",),
                   f"{user} has one app password, named after this computer, for IMAP only")
-        ctx.equal(folders_of(archive, ids[user]), {"INBOX": (1, 1), "Sent": (1, 1), "Junk": (0, 1)},
-                  f"{user}: every folder is decided, spam not archived")
-    state = sync(app, ctx, problems=True)
+    ctx.equal((folders_of(archive, ids[users[1]]), folders_of(archive, ids[users[3]])),
+              ({"INBOX": (1, 1), "Sent": (1, 1), "Junk": (0, 1)}, {"INBOX": (1, 1), "Sent": (0, 1), "Junk": (0, 1)}),
+              "every folder is decided, as it was ticked on the screen")
+    with archive.db() as db:
+        marked = dict(db.execute("SELECT username, mailcow FROM accounts"))
+    ctx.equal(marked, {user: HOST for user in ids}, "the archive remembers which server each account came from")
+    sync(app, ctx, problems=True)
     for user in (users[1], users[3]):
         mirror(ctx, archive, ids[user], imap, user)
     sound(ctx, archive)
 
-    # The server's own key: a mailbox whose password gets it in nowhere, then
-    # one that works, with its folders left to the user.
+    # On the accounts screen an account from a mailcow server is marked, and
+    # a click anywhere on a folder's row is its tick.
+    app.click("accounts")
+    state = app.wait(lambda state: "accounts" in state.said("over"), "the accounts screen")
+    ctx.equal(sorted(state.said("account-from-mailcow")), sorted(ids), "the accounts from the server are marked")
+    app.click("account:Osoba 3")
+    state = app.wait(lambda state: {row[1]: row[2] for row in state.rows("account-folder")}
+                     == {"INBOX": "ticked", "Sent": "", "Junk": ""}, "the folders of that account")
+    row = next(row[0] for row in state.rows("account-folder") if row[1] == "Sent")
+    app.click(f"tick:{row}")
+    app.wait(lambda state: state.find("account-folder", 1, "Sent")[2] == "ticked", "a click on the box to tick")
+    app.click(f"tick:{row}", at=(12.0, 0.5))
+    app.wait(lambda state: state.find("account-folder", 1, "Sent")[2] == "", "a click beside it, on the row, to untick")
+    app.click("dialog-close")
+    app.wait(lambda state: "accounts" not in state.said("over"), "the accounts screen to close")
+
+    # The server's own key: a mailbox whose password gets it in nowhere.
     cow.boxes[users[2]].active = True
     cow.imap_ignores = True
     open_screen(app)
-    connect(app, cow.url, service)
-    app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes", 30)
-    app.click(f"mailbox:{users[2]}")
-    app.click("mailcow-folders-later")
-    app.wait(lambda state: state.said("chosen") == ["Let me choose the folders of each account"], "the other choice")
-    app.click("mailcow-add")
-    state = app.wait(lambda state: state.one("mailcow-step") == "done", "the mailbox to be refused", 60)
+    state = to_the_folders(app, service, cow, users[2])
     row = state.rows("mailcow-outcome")[0]
-    ctx.check(row[:2] == [users[2], "failed"] and "login with it failed" in row[2],
-              "a mailbox that cannot be logged in to is said so", row)
+    ctx.check(state.one("mailcow-step") == "done" and row[:2] == [users[2], "failed"]
+              and "login with it failed" in row[2], "a mailbox that cannot be logged in to is said so", row)
     ctx.equal((state.one("mailcow-added"), state.one("mailcow-key")), ("0", "service"),
               "nothing was added, and the service key is said to be one")
     ctx.check(not state.has("mailcow-key-read-only"), "there is no offer to change a service key")
@@ -395,19 +445,26 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
     app.wait(lambda state: "mailcow" not in state.said("over"), "the screen to close", 30)
     ctx.equal(cow.keys[service].access, "rw", "the service key is as it was")
 
+    # Its folders shown, and the screen closed: the app password goes again.
     cow.imap_ignores = False
     open_screen(app)
-    connect(app, cow.url, service)
-    app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes", 30)
-    app.click(f"mailbox:{users[2]}")
-    app.click("mailcow-folders-later")
+    state = to_the_folders(app, service, cow, users[2])
+    ctx.equal((state.one("mailcow-step"), len(cow.passwords(users[2]))), ("folders", 1),
+              "the mailbox is open, with its app password")
+    app.click("dialog-close")
+    app.wait(lambda state: "mailcow" not in state.said("over"), "the screen to close", 30)
+    ctx.equal((cow.passwords(users[2]), users[2] in accounts(archive)), ([], False),
+              "closing before the mailbox is added takes its app password away and adds nothing")
+
+    open_screen(app)
+    to_the_folders(app, service, cow, users[2])
     app.click("mailcow-add")
     app.wait(lambda state: state.one("mailcow-step") == "done" and state.one("mailcow-added") == "1",
              "the mailbox to be added", 60)
     app.click("mailcow-finish")
     app.wait(lambda state: "mailcow" not in state.said("over"), "the screen to close", 30)
-    ctx.equal(folders_of(archive, accounts(archive)[users[2]]), {"INBOX": (0, 0), "Sent": (0, 0), "Junk": (0, 0)},
-              "asked to, the folders are left for the user to decide")
+    ctx.equal(folders_of(archive, accounts(archive)[users[2]]), {"INBOX": (1, 1), "Sent": (1, 1), "Junk": (0, 1)},
+              "left as the screen ticked them, the folders are a new account's")
     app.close()
     texts = [file.read_text(encoding="utf-8", errors="replace") for file in ctx.dir.rglob("*.err.txt")]
     for secret, what in ((cow.key, "the API key"), (service, "the service key"),

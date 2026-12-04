@@ -881,6 +881,7 @@ mod tests {
             auth,
             created_at: 0,
             certificate_pin: None,
+            mailcow: None,
         };
         let accounts = [
             account(1, AuthKind::Local),

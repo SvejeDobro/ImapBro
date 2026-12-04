@@ -994,6 +994,7 @@ async fn mailcow_add(
             if pin.is_some() {
                 archive.pin_certificate(id, pin)?;
             }
+            archive.mark_from_mailcow(id, server.host())?;
             Ok(id)
         })();
         match kept {
