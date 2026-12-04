@@ -15,7 +15,6 @@ mod i18n;
 mod images;
 mod instance;
 mod jobs;
-mod license_view;
 mod log;
 mod log_view;
 mod page;
@@ -64,7 +63,6 @@ use crate::archive_view::{ArchiveEvent, ArchiveView};
 use crate::folders::{FolderInfo, FolderNode};
 use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
-use crate::license_view::{LicenseEvent, LicenseView};
 use crate::log_view::{LogEvent, LogView};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::search_view::{SearchEvent, SearchView};
@@ -900,8 +898,6 @@ enum SyncState {
     Waiting,
     Running,
     Done,
-    /// Not synced: ImapBro Home has no place for the mailbox.
-    PassedOver,
     /// The user paused the sync before this account was done.
     Paused,
     Failed(SharedString),
@@ -961,11 +957,6 @@ struct MainView {
     /// The advanced search, while it is open over the window.
     search_view: Option<Entity<SearchView>>,
     _search_subscription: Option<Subscription>,
-    /// The license screen, while it is open over the window.
-    license_view: Option<Entity<LicenseView>>,
-    _license_subscription: Option<Subscription>,
-    /// The edition this computer runs, as last read; "About" shows it.
-    edition: imapbro_core::license::State,
     /// The "About" card is open over the window.
     about: bool,
     /// The import and export screen, while it is open over the window.
@@ -1092,7 +1083,6 @@ impl MainView {
             ("settings", self.settings_view.is_some()),
             ("log", self.log_view.is_some()),
             ("search", self.search_view.is_some()),
-            ("license", self.license_view.is_some()),
             ("about", self.about),
             ("transfer", self.transfer.is_some()),
             ("delete", self.confirm_delete.is_some()),
@@ -1194,9 +1184,6 @@ impl MainView {
             _log_subscription: None,
             search_view: None,
             _search_subscription: None,
-            license_view: None,
-            _license_subscription: None,
-            edition: imapbro_core::license::state(),
             about: false,
             transfer: None,
             _transfer_subscription: None,
@@ -1236,7 +1223,6 @@ impl MainView {
         if Settings::load().archive(&view.dir).sync_on_start {
             view.start_sync(None, true, cx);
         }
-        view.check_license(cx);
         if let Some(row) = start.select {
             view.list.update(cx, |list, cx| {
                 let path = list.delegate().path(row);
@@ -1325,7 +1311,6 @@ impl MainView {
             || self.settings_view.is_some()
             || self.log_view.is_some()
             || self.search_view.is_some()
-            || self.license_view.is_some()
             || self.about
             || self.transfer.is_some()
             || self.confirm_delete.is_some()
@@ -1462,7 +1447,6 @@ impl MainView {
             | SyncStep::Folder { account, .. }
             | SyncStep::FolderDone { account, .. }
             | SyncStep::AccountFailed { account, .. }
-            | SyncStep::AccountPassedOver { account }
             | SyncStep::AccountDone { account } => *account,
         };
         let Some(row) = self.sync_rows.iter_mut().find(|row| row.account == account) else {
@@ -1496,7 +1480,6 @@ impl MainView {
                 row.to_fetch = 0;
             }
             SyncStep::AccountFailed { error, .. } => row.state = SyncState::Failed(error.into()),
-            SyncStep::AccountPassedOver { .. } => row.state = SyncState::PassedOver,
             SyncStep::AccountDone { .. } => {
                 // A failed account stays marked as failed.
                 if row.state == SyncState::Running {
@@ -1545,11 +1528,6 @@ impl MainView {
                     0.,
                 ),
                 SyncState::Done => (t!("done").to_owned(), muted, 100.),
-                SyncState::PassedOver => (
-                    t!("not archived: beyond the mailboxes of ImapBro Home").to_owned(),
-                    cx.theme().warning,
-                    0.,
-                ),
                 SyncState::Paused if row.to_fetch > 0 => (
                     t!(
                         "paused at {folder} — {fetched} of {total}",
@@ -1766,62 +1744,6 @@ impl MainView {
         cx.notify();
     }
 
-    /// Opens the license screen: the edition, and where a key is entered.
-    fn open_license(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.license_view.is_some() {
-            return;
-        }
-        let dir = self.dir.clone();
-        let archive = self.archive.clone();
-        let view = cx.new(|cx| LicenseView::new(dir, archive, window, cx));
-        self._license_subscription =
-            Some(cx.subscribe(&view, |this, _, event: &LicenseEvent, cx| {
-                match event {
-                    LicenseEvent::Closed => {
-                        this.license_view = None;
-                        this._license_subscription = None;
-                    }
-                    LicenseEvent::Changed => {
-                        this.edition = imapbro_core::license::state();
-                    }
-                }
-                cx.notify();
-            }));
-        self.license_view = Some(view);
-        cx.notify();
-    }
-
-    /// Asks the license server, away from the window, whether the key still
-    /// stands, if a week has passed since it was last asked.
-    fn check_license(&mut self, cx: &mut Context<Self>) {
-        if !self.edition.is_pro() {
-            return;
-        }
-        let asking = jobs::in_background(|| {
-            imapbro_core::license::check_if_due(imapbro_core::archive::now())
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(state) = asking.await else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                if this.edition.is_pro() && !state.is_pro() {
-                    log::note("license", "the key is no longer valid; this is ImapBro Home");
-                    if !this.working {
-                        this.job_status = Some(
-                            t!("The license key is no longer valid. This computer runs ImapBro Home again; see License in the ImapBro menu.")
-                                .into(),
-                        );
-                    }
-                }
-                this.edition = state;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// What the app is, over the window.
     fn render_about(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if !self.about {
@@ -1867,11 +1789,6 @@ impl MainView {
                                     version = env!("CARGO_PKG_VERSION")
                                 )),
                         )
-                        .child({
-                            let edition = license_view::edition_name(&self.edition);
-                            driver::say("about-edition", edition);
-                            div().text_sm().child(edition)
-                        })
                         .child(
                             div().pt_3().child(driver::named(
                                 "about-close",
@@ -2118,16 +2035,9 @@ impl MainView {
         let archive = self.archive.clone();
         let selected = self.place.account;
         let form = cx.new(|cx| AccountsView::new(dir, archive, selected, window, cx));
-        self._account_subscription = Some(cx.subscribe_in(
-            &form,
-            window,
-            |this, _, event: &AccountsEvent, window, cx| {
+        self._account_subscription =
+            Some(cx.subscribe(&form, |this, _, event: &AccountsEvent, cx| {
                 match event {
-                    AccountsEvent::License => {
-                        this.account_form = None;
-                        this._account_subscription = None;
-                        this.open_license(window, cx);
-                    }
                     AccountsEvent::Changed => {
                         // An account may have gone, and its mail with it.
                         let (place_gone, message_gone) = {
@@ -2180,8 +2090,7 @@ impl MainView {
                     }
                 }
                 cx.notify();
-            },
-        ));
+            }));
         self.account_form = Some(form);
         cx.notify();
     }
@@ -2727,7 +2636,6 @@ impl MainView {
             && self.settings_view.is_none()
             && self.log_view.is_none()
             && self.search_view.is_none()
-            && self.license_view.is_none()
             && !(self.sync_shown && !self.sync_rows.is_empty())
             && !self.about
             && self.transfer.is_none()
@@ -4279,7 +4187,6 @@ impl Render for MainView {
                                     move |menu, _, _| {
                                         let log = view.clone();
                                         let errors = view.clone();
-                                        let license = view.clone();
                                         let about = view.clone();
                                         menu.item(
                                             PopupMenuItem::new(t!("Archiving log"))
@@ -4296,17 +4203,6 @@ impl Render for MainView {
                                                     errors
                                                         .update(cx, |this, cx| {
                                                             this.show_error_log(cx)
-                                                        })
-                                                        .ok();
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(t!("License"))
-                                                .icon(Icon::new(assets::IconName::KeyRound))
-                                                .on_click(move |_, window, cx| {
-                                                    license
-                                                        .update(cx, |this, cx| {
-                                                            this.open_license(window, cx)
                                                         })
                                                         .ok();
                                                 }),
@@ -4527,7 +4423,6 @@ impl Render for MainView {
             .children(self.settings_view.clone())
             .children(self.log_view.clone())
             .children(self.search_view.clone())
-            .children(self.license_view.clone())
             .children(self.render_about(cx))
             .children(self.transfer.clone())
     }

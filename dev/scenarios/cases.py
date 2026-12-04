@@ -49,19 +49,6 @@ def window_scenario(function):
 WINDOW: set[str] = set()
 
 
-def alone(function):
-    """Marks a scenario that reads back at once what the program wrote to
-    the system's credential store. With several programs writing there side
-    by side, Windows was seen to hand one of them what the store held a
-    moment before (a probe without this program shows the same), so these
-    run after the others, one at a time."""
-    ALONE.add(function.__name__)
-    return function
-
-
-ALONE: set[str] = set()
-
-
 def fill(box, mails, folders=("INBOX",), flags=("", "\\Seen", "\\Seen \\Answered", "\\Flagged", "\\Draft")):
     """Appends the mails round the folders; returns those the server took."""
     taken = []

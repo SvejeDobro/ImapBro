@@ -46,7 +46,6 @@ use crate::driver::{self, Spot as _};
 use crate::folders::{self, FolderInfo, FolderNode};
 use crate::i18n::t;
 use crate::jobs::{self, CheckOutcome, Secret, SignInStep};
-use imapbro_core::license::{self, HOME_MAILBOXES, Places};
 
 pub enum AccountsEvent {
     Closed,
@@ -56,9 +55,6 @@ pub enum AccountsEvent {
     Added {
         archived: usize,
     },
-    /// The user asks for the license screen, from the note about the
-    /// mailboxes of ImapBro Home.
-    License,
 }
 
 /// What the right side of the screen shows.
@@ -84,9 +80,6 @@ pub struct AccountsView {
     dir: PathBuf,
     archive: SharedArchive,
     accounts: Vec<Account>,
-    /// Which mailboxes this computer archives, and whether there is room
-    /// for another (`imapbro_core::license`).
-    places: Places,
     pane: Pane,
     /// The folders being chosen from: an account's, or a new account's.
     nodes: Vec<FolderNode>,
@@ -267,7 +260,6 @@ impl AccountsView {
             dir,
             archive,
             accounts: Vec::new(),
-            places: license::known_places(),
             pane: Pane::Form,
             nodes: Vec::new(),
             ticked: BTreeSet::new(),
@@ -296,7 +288,6 @@ impl AccountsView {
             _subscriptions: subscriptions,
         };
         view.accounts = view.archive.borrow().accounts().unwrap_or_default();
-        view.places = license::places(&view.dir, &view.accounts);
         let first = selected
             .filter(|selected| view.accounts.iter().any(|account| account.id == *selected))
             .or_else(|| view.accounts.first().map(|account| account.id));
@@ -318,7 +309,6 @@ impl AccountsView {
             self.accounts = archive.accounts().unwrap_or_default();
             archive.folders(account).unwrap_or_default()
         };
-        self.places = license::places(&self.dir, &self.accounts);
         self.saved = folders
             .iter()
             .filter(|folder| folder.selected)
@@ -449,7 +439,6 @@ impl AccountsView {
                 match removed {
                     Ok(note) => {
                         this.accounts = this.archive.borrow().accounts().unwrap_or_default();
-                        this.places = license::places(&this.dir, &this.accounts);
                         match this.accounts.first().map(|account| account.id) {
                             Some(first) => this.load_account(first, false),
                             None => {
@@ -642,19 +631,6 @@ impl AccountsView {
     /// The form's main action: the sign-in for a new account that has one,
     /// the check of the login otherwise.
     fn go(&mut self, cx: &mut Context<Self>) {
-        // ImapBro Home has so many places; a mailbox without one is not
-        // asked for its password first.
-        if self.editing.is_none()
-            && !self.places.room_for(
-                self.host.read(cx).value().as_ref(),
-                self.username.read(cx).value().as_ref(),
-            )
-        {
-            self.problem = Some(jobs::no_room().into());
-            self.note = None;
-            cx.notify();
-            return;
-        }
         if self.editing.is_none() && self.signs_in(cx) {
             self.sign_in(cx);
         } else {
@@ -1309,27 +1285,6 @@ impl AccountsView {
                     .child(t!("Only the remembered certificate is accepted")),
             );
         }
-        // A mailbox ImapBro Home has no place for says so before anything
-        // else: it is why no new mail arrives.
-        let waits = (!self.places.archives(account)).then(|| {
-            driver::say("account-waits", &account.name);
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_1()
-                .child(
-                    div().text_sm().text_color(cx.theme().warning).child(t!(
-                        "Not archived: this mailbox came after the {limit} mailboxes of ImapBro Home. What is archived of it stays and can be read, searched, exported and restored.",
-                        limit = HOME_MAILBOXES
-                    )),
-                )
-                .child(driver::named(
-                    "account-license",
-                    dialog::helper("account-license", t!("License…"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::License))),
-                ))
-        });
         div()
             .size_full()
             .flex()
@@ -1337,7 +1292,6 @@ impl AccountsView {
             .gap_3()
             .child(self.render_account_head(account, cx))
             .child(tags)
-            .children(waits)
             .child(self.render_folders_title(true, cx))
             .child(self.render_folders(true, cx))
             .children(self.render_state(cx))
@@ -1705,32 +1659,6 @@ impl Render for AccountsView {
                     .border_color(dialog::edge(cx))
                     .bg(cx.theme().secondary.opacity(0.45))
                     .child(accounts)
-                    .children((!self.places.is_pro()).then(|| {
-                        let text = t!(
-                            "ImapBro Home · mailboxes: {count} of {limit}",
-                            count = self.places.mailboxes().min(HOME_MAILBOXES),
-                            limit = HOME_MAILBOXES
-                        );
-                        driver::say("accounts-places", &text);
-                        div()
-                            .px_2()
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(text)
-                            .child(driver::named(
-                                "accounts-license",
-                                dialog::helper("accounts-license", t!("License…")).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if this.busy.is_none() {
-                                            cx.emit(AccountsEvent::License);
-                                        }
-                                    }),
-                                ),
-                            ))
-                    }))
                     .child(driver::named(
                         "account-new",
                         Button::new("account-new")

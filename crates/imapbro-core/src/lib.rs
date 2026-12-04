@@ -8,7 +8,6 @@ pub mod archive;
 pub mod credentials;
 mod hash;
 pub mod imap;
-pub mod license;
 pub mod message;
 pub mod oauth;
 pub mod pack;

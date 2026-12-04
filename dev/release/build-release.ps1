@@ -71,11 +71,6 @@ $licenceText = Get-Content -LiteralPath $licence -Raw -Encoding utf8
 $placeholder = $licenceText -match 'PLACEHOLDER|DRAFT'
 if ($placeholder -and -not $Test) { throw "packaging\windows\license.txt is still the placeholder: a release needs the real licence." }
 
-# The product keys are activated for (crates\imapbro-core\src\license.rs).
-# Built with none, the program could not activate a key of ImapBro Pro.
-$licensing = Get-Content -LiteralPath (Join-Path $root "crates\imapbro-core\src\license.rs") -Raw -Encoding utf8
-if ($licensing -notmatch 'const PRODUCT: &str = "pdt_[^"]+";' -and -not $Test) { throw "crates\imapbro-core\src\license.rs names no product at the shop (PRODUCT): a release could not activate a license key." }
-
 $outDir = Join-Path $root ("target\release-out\" + $(if ($Test) { "test-$version" } else { $version }))
 $stage = Join-Path $outDir "stage"
 if (Test-Path -LiteralPath $outDir) {

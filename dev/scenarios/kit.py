@@ -515,17 +515,7 @@ class Context:
         self.env.update(IMAPBRO_PASSWORD=SERVER.password, IMAPBRO_NO_OPEN="1", IMAPBRO_LANG="en",
                         IMAPBRO_SETTINGS=str(out / "settings.json"), NO_COLOR="1",
                         # Never the registration with Google this machine may have.
-                        IMAPBRO_GOOGLE_OAUTH=str(out / "no-registration.json"),
-                        # A license of the scenario's own, for the builds
-                        # with the test hooks: never one that is on this
-                        # machine, and never another scenario's.
-                        IMAPBRO_TEST_LICENSE=self.license_entry())
-        self.credentials.add(self.env["IMAPBRO_TEST_LICENSE"])
-
-    def license_entry(self, computer: str = "") -> str:
-        """The name a license is kept under in the credential store; each
-        `computer` has its own, as each real computer would."""
-        return f"sc-license-{self.name}{computer}-{self._stamp}-{self.seed}"
+                        IMAPBRO_GOOGLE_OAUTH=str(out / "no-registration.json"))
 
     def log(self, line: str) -> None:
         self._log.write(f"{time.monotonic() - self._began:8.2f}  {line}\n")
