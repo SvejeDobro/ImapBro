@@ -420,7 +420,10 @@ backslash escapes inside a heredoc do not survive.
   ticked as a new account's are, the next step asks about the key, and
   only "Add the mailboxes" there makes the accounts, their folders and
   the stored passwords, and then changes the key. The key is left as it
-  is if a mailbox could not be added, for trying again needs it. Closing
+  is if a mailbox could not be added, for trying again needs it. "Back"
+  from the folders leads to the mailboxes again: one that stays ticked
+  keeps its app password and its ticks, one unticked loses its app
+  password, one newly ticked is opened. Closing
   the screen before the last click takes the app passwords
   off the server again. The command line leaves the folders undecided, as
   `account add` does. The archive remembers which mailcow server an

@@ -761,7 +761,11 @@ pub enum MailcowStep {
 }
 
 /// Gives each of the mailboxes an app password on the server and logs in
-/// with it, one after another, and says which folders each has. Nothing is
+/// with it, one after another, and says which folders each has. Before
+/// that it takes this program's app password off the mailboxes in
+/// `no_longer`, ones opened earlier that the user has unticked since; in
+/// one job, so that a mailbox dropped and chosen again is not caught
+/// between the two. Nothing is
 /// kept: the caller adds them with [`spawn_mailcow_add`] or takes the
 /// passwords away again with [`spawn_mailcow_revoke`]. A mailbox that
 /// cannot be opened is said so, with no app password left on the server,
@@ -770,9 +774,19 @@ pub fn spawn_mailcow_open(
     dir: PathBuf,
     server: mailcow::Server,
     mailboxes: Vec<mailcow::Mailbox>,
+    no_longer: Vec<String>,
 ) -> UnboundedReceiver<MailcowStep> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
+        let name = mailcow::app_name();
+        for mailbox in no_longer {
+            if let Err(error) = server.revoke(&mailbox, &name) {
+                log::problem(
+                    "taking an app password off a mailcow server",
+                    &mailcow_problem(&error),
+                );
+            }
+        }
         for mailbox in mailboxes {
             let _ = sender.unbounded_send(MailcowStep::Started(mailbox.address.clone()));
             let address = mailbox.address.clone();

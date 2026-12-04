@@ -239,10 +239,33 @@ impl MailcowView {
     }
 
     /// Back to the first step, for another server or another key.
+    /// Mailboxes that were opened lose their app passwords: nothing would
+    /// use them.
     fn start_over(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
+        if let Some(server) = self.server.clone()
+            && !self.opened.is_empty()
+        {
+            let mailboxes = std::mem::take(&mut self.opened)
+                .into_iter()
+                .map(|mailbox| mailbox.opened.mailbox.address)
+                .collect();
+            self.busy = Some(t!("Taking the app passwords away…"));
+            let revoking = jobs::spawn_mailcow_revoke(server, mailboxes);
+            self._task = Some(cx.spawn(async move |this, cx| {
+                let _ = revoking.await;
+                this.update(cx, |this, cx| {
+                    this.busy = None;
+                    this.start_over(cx);
+                })
+                .ok();
+            }));
+            cx.notify();
+            return;
+        }
+        self.outcomes.clear();
         self.server = None;
         self.found = None;
         self.ticked.clear();
@@ -271,7 +294,9 @@ impl MailcowView {
     }
 
     /// Gives the ticked mailboxes their app passwords and reads their
-    /// folders, one after another.
+    /// folders, one after another. Coming back here from the folders, a
+    /// mailbox that is open already stays as it is, with its ticks, and
+    /// one that was unticked meanwhile loses its app password.
     fn open(&mut self, cx: &mut Context<Self>) {
         let (Some(server), Some(found)) = (self.server.clone(), &self.found) else {
             return;
@@ -284,15 +309,39 @@ impl MailcowView {
             .iter()
             .filter_map(|index| found.mailboxes.get(*index).cloned())
             .collect();
+        let wanted = |address: &str| chosen.iter().any(|mailbox| mailbox.address == address);
+        let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.opened)
+            .into_iter()
+            .partition(|mailbox| wanted(&mailbox.opened.mailbox.address));
+        self.opened = kept;
+        let no_longer = dropped
+            .into_iter()
+            .map(|mailbox| mailbox.opened.mailbox.address)
+            .collect();
+        let open = |address: &str| {
+            self.opened
+                .iter()
+                .any(|mailbox| mailbox.opened.mailbox.address == address)
+        };
         self.outcomes = chosen
             .iter()
-            .map(|mailbox| (mailbox.address.clone(), Outcome::Waiting))
+            .map(|mailbox| {
+                let outcome = if open(&mailbox.address) {
+                    Outcome::Ready
+                } else {
+                    Outcome::Waiting
+                };
+                (mailbox.address.clone(), outcome)
+            })
             .collect();
-        self.opened.clear();
+        let to_open = chosen
+            .into_iter()
+            .filter(|mailbox| !open(&mailbox.address))
+            .collect();
         self.step = Step::Opening;
         self.problem = None;
         self.busy = Some(t!("Opening the mailboxes…"));
-        let steps = jobs::spawn_mailcow_open(self.dir.clone(), server, chosen);
+        let steps = jobs::spawn_mailcow_open(self.dir.clone(), server, to_open, no_longer);
         self.follow(steps, cx);
         cx.notify();
     }
@@ -378,6 +427,16 @@ impl MailcowView {
             }
             MailcowStep::Done => {
                 self.busy = None;
+                // In the order the mailboxes were listed, whenever opened.
+                let place = |address: &str| {
+                    self.outcomes
+                        .iter()
+                        .position(|row| row.0 == address)
+                        .unwrap_or(usize::MAX)
+                };
+                let mut opened = std::mem::take(&mut self.opened);
+                opened.sort_by_key(|mailbox| place(&mailbox.opened.mailbox.address));
+                self.opened = opened;
                 self.step = match self.step {
                     Step::Opening if !self.opened.is_empty() => Step::Folders,
                     // With no mailbox open there are no folders to choose.
@@ -1079,20 +1138,35 @@ impl Render for MailcowView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                 )),
-            Step::Folders => frame.action(driver::named(
-                "mailcow-next",
-                Button::new("mailcow-next")
-                    .primary()
-                    .icon(Icon::new(IconName::ArrowRight))
-                    .label(t!("Next"))
-                    .disabled(busy || self.opened.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.busy.is_none() {
-                            this.step = Step::Key;
-                            cx.notify();
-                        }
-                    })),
-            )),
+            Step::Folders => frame
+                .action(driver::named(
+                    "mailcow-to-mailboxes",
+                    Button::new("mailcow-to-mailboxes")
+                        .outline()
+                        .icon(Icon::new(IconName::ArrowLeft))
+                        .label(t!("Back"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.busy.is_none() {
+                                this.step = Step::Choose;
+                                cx.notify();
+                            }
+                        })),
+                ))
+                .action(driver::named(
+                    "mailcow-next",
+                    Button::new("mailcow-next")
+                        .primary()
+                        .icon(Icon::new(IconName::ArrowRight))
+                        .label(t!("Next"))
+                        .disabled(busy || self.opened.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.busy.is_none() {
+                                this.step = Step::Key;
+                                cx.notify();
+                            }
+                        })),
+                )),
             Step::Key => frame
                 .action(driver::named(
                     "mailcow-to-folders",

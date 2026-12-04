@@ -386,6 +386,35 @@ def window_mailboxes_of_a_mailcow_server(ctx: Context):
     app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "ticked", "a click at the row's end to tick it")
     app.click(f"mailcow-folder:{users[3]}:Sent")
     app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "-", "and one more to untick it")
+
+    # Back to the mailboxes: one is taken out, and later put in again.
+    first = cow.passwords(users[1])[0].password
+    app.click("mailcow-to-mailboxes")
+    state = app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes again")
+    ctx.equal(state.one("mailcow-ticked"), "2", "the mailboxes are ticked as they were")
+    app.click(f"mailbox:{users[3]}")
+    app.wait(lambda state: state.one("mailcow-ticked") == "1", "one tick less")
+    app.click("mailcow-open")
+    state = app.wait(lambda state: state.one("mailcow-step") == "folders", "the folders again", 60)
+    ctx.equal((folders_shown(state, users[1]), folders_shown(state, users[3])),
+              ({"INBOX": "ticked", "Sent": "ticked", "Junk": "-"}, {}),
+              "the mailbox that stayed keeps its ticks, the one taken out is not listed")
+    ctx.equal(([password.password for password in cow.passwords(users[1])], cow.passwords(users[3])), ([first], []),
+              "the one that stayed keeps its app password, the other's is taken off the server")
+    app.click("mailcow-to-mailboxes")
+    app.wait(lambda state: state.one("mailcow-step") == "choose", "the mailboxes again")
+    app.click(f"mailbox:{users[3]}")
+    app.wait(lambda state: state.one("mailcow-ticked") == "2", "the tick again")
+    app.click("mailcow-open")
+    state = app.wait(lambda state: state.one("mailcow-step") == "folders", "the folders again", 60)
+    ctx.equal((folders_shown(state, users[1]), folders_shown(state, users[3])),
+              ({"INBOX": "ticked", "Sent": "ticked", "Junk": "-"}, usual),
+              "put in again, it is opened anew, beside the one that stayed")
+    ctx.equal(([password.password for password in cow.passwords(users[1])], len(cow.passwords(users[3]))),
+              ([first], 1), "and has an app password again")
+    app.click(f"mailcow-folder:{users[3]}:Sent")
+    app.wait(lambda state: folders_shown(state, users[3])["Sent"] == "-", "its folder unticked again")
+
     # The last question, about the key; until it is answered nothing is kept.
     app.click("mailcow-next")
     state = app.wait(lambda state: state.one("mailcow-step") == "key", "the question about the key")
