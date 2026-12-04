@@ -14,10 +14,11 @@ use imapbro_core::restore;
 use imapbro_core::search::Query;
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{self, ExportScope, ImportProgress, ImportReport, ImportStage};
-use imapbro_core::{Archive, PACKS_DIR, credentials, message, oauth};
+use imapbro_core::{Archive, PACKS_DIR, credentials, mailcow, message, oauth};
 
 /// Environment variable that supplies the account password, for scripts.
 const PASSWORD_VARIABLE: &str = "IMAPBRO_PASSWORD";
+const MAILCOW_KEY_VARIABLE: &str = "IMAPBRO_MAILCOW_KEY";
 
 #[derive(Parser)]
 #[command(
@@ -258,6 +259,78 @@ enum Command {
         /// Archive directory
         archive: PathBuf,
     },
+    /// Add the mailboxes of a mailcow server with its API key
+    #[command(subcommand)]
+    Mailcow(MailcowCommand),
+}
+
+/// For the administrator of a mailcow server. The API key is taken from
+/// IMAPBRO_MAILCOW_KEY, or asked for; it is used and never kept.
+#[derive(Subcommand)]
+enum MailcowCommand {
+    /// List the server's mailboxes
+    List {
+        /// The mailcow server: mail.example.com or https://mail.example.com
+        #[arg(long)]
+        server: String,
+    },
+    /// Add mailboxes of the server to an archive as accounts
+    ///
+    /// Each mailbox gets an app password of its own on the server, made up
+    /// here, good for IMAP only and kept in the system credential store. No
+    /// password of a user is needed or touched. This needs an API key that
+    /// may write; the accounts do not need the key afterwards.
+    ///
+    /// The folders of the new accounts wait for a decision, as after
+    /// `account add`.
+    Add {
+        /// Archive directory
+        archive: PathBuf,
+        /// The mailcow server: mail.example.com or https://mail.example.com
+        #[arg(long)]
+        server: String,
+        /// A mailbox to add (its address); may be given several times
+        #[arg(
+            long = "mailbox",
+            value_name = "ADDRESS",
+            required_unless_present = "all"
+        )]
+        mailboxes: Vec<String>,
+        /// Add every active mailbox of the server
+        #[arg(long, conflicts_with = "mailboxes")]
+        all: bool,
+        /// Where the mailboxes are read over IMAP, if not at the server itself
+        #[arg(long, value_name = "HOST")]
+        imap_host: Option<String>,
+        /// IMAP port; defaults to 993, or 143 with --starttls or --unencrypted
+        #[arg(long, value_name = "PORT")]
+        imap_port: Option<u16>,
+        /// Connect unencrypted and upgrade with STARTTLS
+        #[arg(long, conflicts_with = "unencrypted")]
+        starttls: bool,
+        /// Connect to IMAP without any encryption
+        #[arg(long)]
+        unencrypted: bool,
+        /// When done, make the API key read-only. The key cannot undo that
+        /// itself; only the server's administrator can
+        #[arg(long)]
+        read_only_key: bool,
+        #[command(flatten)]
+        connection: ConnectionOptions,
+    },
+    /// Take this computer's app passwords off mailboxes of the server
+    ///
+    /// For mailboxes that are no longer archived here. The accounts in the
+    /// archive are not touched; an account whose app password is taken away
+    /// can no longer log in.
+    Revoke {
+        /// The mailcow server: mail.example.com or https://mail.example.com
+        #[arg(long)]
+        server: String,
+        /// The mailboxes (their addresses)
+        #[arg(required = true, value_name = "ADDRESS")]
+        mailboxes: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -371,6 +444,42 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Command::Mailcow(MailcowCommand::List { server }) => mailcow_list(&server),
+        Command::Mailcow(MailcowCommand::Add {
+            archive,
+            server,
+            mailboxes,
+            all,
+            imap_host,
+            imap_port,
+            starttls,
+            unencrypted,
+            read_only_key,
+            connection,
+        }) => {
+            let security = if unencrypted {
+                Security::Plain
+            } else if starttls {
+                Security::StartTls
+            } else {
+                Security::Tls
+            };
+            let port = imap_port.unwrap_or(match security {
+                Security::Tls => 993,
+                Security::StartTls | Security::Plain => 143,
+            });
+            block_on(mailcow_add(
+                &archive,
+                &server,
+                (!all).then_some(mailboxes),
+                (imap_host, port, security),
+                connection.certificates(),
+                read_only_key,
+            ))
+        }
+        Command::Mailcow(MailcowCommand::Revoke { server, mailboxes }) => {
+            mailcow_revoke(&server, &mailboxes)
+        }
         Command::Init { archive } => init(&archive),
         Command::Info { archive } => info(&archive),
         Command::Account(AccountCommand::Add {
@@ -691,6 +800,243 @@ async fn account_add(
     }
     println!("Added account {id}: {name}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The mailcow server at `address`, with the key from the environment or
+/// from the person at the terminal. The key is not taken as an argument:
+/// that would leave it in the shell's history.
+fn mailcow_server(address: &str) -> Result<mailcow::Server> {
+    let key = match std::env::var(MAILCOW_KEY_VARIABLE) {
+        Ok(key) => key,
+        Err(_) => {
+            if !std::io::stdin().is_terminal() {
+                bail!(
+                    "there is no API key: set {MAILCOW_KEY_VARIABLE}, or run the command in a \
+                     terminal to be asked for it"
+                );
+            }
+            rpassword::prompt_password(format!("API key of {address}: "))
+                .context("cannot read the API key")?
+        }
+    };
+    Ok(mailcow::Server::new(address, &key)?)
+}
+
+/// A size as people read it.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+fn mailcow_list(address: &str) -> Result<ExitCode> {
+    let server = mailcow_server(address)?;
+    let version = server.version()?;
+    let mailboxes = server.mailboxes()?;
+    println!(
+        "mailcow {version} at {}, mailboxes: {}",
+        server.host(),
+        mailboxes.len()
+    );
+    let mut domain = "";
+    for mailbox in &mailboxes {
+        if mailbox.domain != domain {
+            domain = &mailbox.domain;
+            println!("{domain}");
+        }
+        let mut notes = Vec::new();
+        if !mailbox.active {
+            notes.push("inactive");
+        }
+        if !mailbox.imap {
+            notes.push("no IMAP access");
+        }
+        println!(
+            "  {}  {}  messages: {}, {}{}",
+            mailbox.address,
+            if mailbox.name.is_empty() {
+                "-"
+            } else {
+                &mailbox.name
+            },
+            mailbox.messages,
+            megabytes(mailbox.bytes),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", notes.join(", "))
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Adds mailboxes of a mailcow server as accounts: `wanted` by address, or
+/// every active one. A mailbox that cannot be added is said so and the
+/// others go on; the command then ends with 1.
+async fn mailcow_add(
+    dir: &Path,
+    address: &str,
+    wanted: Option<Vec<String>>,
+    imap: (Option<String>, u16, Security),
+    certificates: CertificateCheck,
+    read_only_key: bool,
+) -> Result<ExitCode> {
+    let server = mailcow_server(address)?;
+    server.version()?;
+    if server.access()? != mailcow::Access::ReadWrite {
+        bail!(
+            "the API key may only read; adding a mailbox makes an app password on the server, \
+             which needs a key that may also write"
+        );
+    }
+    let listed = server.mailboxes()?;
+    let chosen: Vec<&mailcow::Mailbox> = match &wanted {
+        None => listed
+            .iter()
+            .filter(|mailbox| mailbox.active && mailbox.imap)
+            .collect(),
+        Some(wanted) => {
+            let mut chosen = Vec::new();
+            for address in wanted {
+                let address = address.trim().to_lowercase();
+                let mailbox = listed
+                    .iter()
+                    .find(|mailbox| mailbox.address == address)
+                    .with_context(|| format!("the server has no mailbox {address}"))?;
+                if !chosen.contains(&mailbox) {
+                    chosen.push(mailbox);
+                }
+            }
+            chosen
+        }
+    };
+    if chosen.is_empty() {
+        bail!("the server has no active mailbox to add");
+    }
+    let (host, port, security) = imap;
+    let host = host.unwrap_or_else(|| server.host().to_owned());
+    if security == Security::Plain {
+        eprintln!(
+            "warning: the connection is not encrypted; the passwords and all mail travel in the clear"
+        );
+    }
+    let mut imap = Server {
+        host: host.clone(),
+        port,
+        security,
+        certificates: CertificateCheck::Verify,
+    };
+    // Asked to accept a certificate that cannot be verified: accept the one
+    // the server shows now, and only that one from here on.
+    let mut pin = None;
+    if certificates == CertificateCheck::AcceptAny && security != Security::Plain {
+        let fingerprint = imap::probe_certificate(&imap)
+            .await
+            .context("cannot read the IMAP server's certificate")?;
+        imap.certificates = CertificateCheck::Pinned(fingerprint);
+        pin = Some(fingerprint);
+        println!("Trusting the server's certificate, SHA-256 {fingerprint}");
+    }
+
+    let mut archive = open(dir)?;
+    let (mut added, mut failed) = (0, 0);
+    for mailbox in chosen {
+        let known = archive.accounts()?.into_iter().any(|known| {
+            known.host.eq_ignore_ascii_case(&host)
+                && known.port == port
+                && known.username == mailbox.address
+        });
+        if known {
+            println!("{}: already an account of this archive", mailbox.address);
+            continue;
+        }
+        if !mailbox.active || !mailbox.imap {
+            failed += 1;
+            eprintln!(
+                "{}: not added: the mailbox is {}",
+                mailbox.address,
+                if mailbox.active {
+                    "not allowed to be read over IMAP"
+                } else {
+                    "inactive"
+                }
+            );
+            continue;
+        }
+        let password = match mailcow::open_mailbox(&server, &mailbox.address, &imap).await {
+            Ok((password, _)) => password,
+            Err(error) => {
+                failed += 1;
+                eprintln!(
+                    "{}: not added: {:#}",
+                    mailbox.address,
+                    anyhow::Error::new(error)
+                );
+                continue;
+            }
+        };
+        let kept = (|| -> Result<i64> {
+            credentials::store_password(&host, port, &mailbox.address, &password)?;
+            let id = archive.add_account(
+                NewAccount {
+                    name: if mailbox.name.is_empty() {
+                        mailbox.address.clone()
+                    } else {
+                        mailbox.name.clone()
+                    },
+                    host: host.clone(),
+                    port,
+                    username: mailbox.address.clone(),
+                    security,
+                    auth: AuthKind::Password,
+                },
+                now(),
+            )?;
+            if pin.is_some() {
+                archive.pin_certificate(id, pin)?;
+            }
+            Ok(id)
+        })();
+        match kept {
+            Ok(id) => {
+                added += 1;
+                println!("Added account {id}: {}", mailbox.address);
+            }
+            Err(error) => {
+                // Nothing uses the password now: off the server with it.
+                let _ = server.revoke(&mailbox.address, &mailcow::app_name());
+                let _ = credentials::delete_password(&host, port, &mailbox.address);
+                return Err(error.context(format!("{} was not added", mailbox.address)));
+            }
+        }
+    }
+    println!("Accounts added: {added}");
+    if read_only_key {
+        server
+            .make_read_only()
+            .context("the API key was not made read-only")?;
+        println!(
+            "The API key is read-only now. Only the server's administrator can change that back."
+        );
+    }
+    Ok(exit_code(failed == 0))
+}
+
+fn mailcow_revoke(address: &str, mailboxes: &[String]) -> Result<ExitCode> {
+    let server = mailcow_server(address)?;
+    let name = mailcow::app_name();
+    let mut failed = 0;
+    for mailbox in mailboxes {
+        let mailbox = mailbox.trim().to_lowercase();
+        match server.revoke(&mailbox, &name) {
+            Ok(0) => println!("{mailbox}: has no app password named \"{name}\""),
+            Ok(_) => println!("{mailbox}: the app password \"{name}\" was taken away"),
+            Err(error) => {
+                failed += 1;
+                eprintln!("{mailbox}: {:#}", anyhow::Error::new(error));
+            }
+        }
+    }
+    Ok(exit_code(failed == 0))
 }
 
 /// Asks the person at the terminal for a password. Run by a script or a

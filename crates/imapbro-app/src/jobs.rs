@@ -13,6 +13,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use imapbro_core::archive::{Account, ArchiveError, AuthKind, NewAccount, Security};
 use imapbro_core::imap::{CertificateCheck, Connection, ImapError, Server, ServerFolder};
+use imapbro_core::mailcow::{self, MailcowError, OpenError};
 use imapbro_core::sync::{self, SyncOptions, Update};
 use imapbro_core::transfer::{
     self, ExportProgress, ExportReport, ExportScope, ImportProgress, ImportReport, ImportStage,
@@ -655,6 +656,243 @@ fn run_add_account(
             "The account was not added: {error}",
             error = error_chain(&error)
         )
+    })
+}
+
+/// What a mailcow server said of itself when it was asked with a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailcowFound {
+    pub version: String,
+    pub mailboxes: Vec<mailcow::Mailbox>,
+    /// The key may write, which adding a mailbox needs.
+    pub writes: bool,
+    /// The key is the server's own service key, which cannot be changed.
+    pub service: bool,
+}
+
+/// What went wrong at a mailcow server, in the user's words.
+pub fn mailcow_problem(error: &MailcowError) -> String {
+    match error {
+        MailcowError::NoAddress => t!("Enter the address of the mailcow server.").to_owned(),
+        MailcowError::NoKey => t!("Enter the API key.").to_owned(),
+        MailcowError::NotSecure => t!(
+            "The address must begin with https://, so that the key travels encrypted."
+        )
+        .to_owned(),
+        MailcowError::WrongKey => t!(
+            "The server does not accept this API key. Check that it is entered whole and that it is allowed from this computer's address."
+        )
+        .to_owned(),
+        MailcowError::ReadOnly => t!(
+            "This API key may only read. Adding a mailbox makes an app password on the server, which needs a key that may also write."
+        )
+        .to_owned(),
+        MailcowError::Unreachable(error) => t!(
+            "The server could not be reached. Check the address and the connection. ({error})",
+            error = error
+        ),
+        MailcowError::NotMailcow(error) => t!(
+            "That address does not answer as a mailcow server does. ({error})",
+            error = error
+        ),
+        MailcowError::ServiceKey => t!(
+            "This is the server's own service key, which cannot be changed."
+        )
+        .to_owned(),
+        other => t!("The server refused: {error}", error = error_chain(other)),
+    }
+}
+
+/// Asks a mailcow server who it is, what the key may do and which
+/// mailboxes it has. Nothing is changed and nothing is kept.
+pub fn spawn_mailcow_list(
+    address: String,
+    key: String,
+) -> oneshot::Receiver<Result<(mailcow::Server, MailcowFound), String>> {
+    in_background(move || {
+        let found = (|| {
+            let server = mailcow::Server::new(&address, &key)?;
+            let version = server.version()?;
+            let rights = server.rights()?;
+            let mailboxes = server.mailboxes()?;
+            Ok((
+                server,
+                MailcowFound {
+                    version,
+                    mailboxes,
+                    writes: rights.access == mailcow::Access::ReadWrite,
+                    service: rights.service,
+                },
+            ))
+        })()
+        .map_err(|error: MailcowError| mailcow_problem(&error));
+        if let Err(problem) = &found {
+            log::problem("mailcow", problem);
+        }
+        found
+    })
+}
+
+/// What adding mailboxes of a mailcow server has to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailcowStep {
+    /// This mailbox is being added.
+    Started(String),
+    Added(String),
+    Failed {
+        address: String,
+        problem: String,
+    },
+    /// All were gone through.
+    Done,
+}
+
+/// Adds mailboxes of a mailcow server as accounts, one after another: an
+/// app password on the server, a login with it, the password to the
+/// credential store and the account to the archive. With `decide` the
+/// folders are decided as a new account's are to begin with (everything
+/// but spam, deleted and flagged mail); without, they wait for the user.
+/// A mailbox that cannot be added is said so and the others go on.
+pub fn spawn_mailcow_add(
+    dir: PathBuf,
+    server: mailcow::Server,
+    mailboxes: Vec<mailcow::Mailbox>,
+    decide: bool,
+) -> UnboundedReceiver<MailcowStep> {
+    let (sender, receiver) = unbounded();
+    std::thread::spawn(move || {
+        for mailbox in mailboxes {
+            let _ = sender.unbounded_send(MailcowStep::Started(mailbox.address.clone()));
+            let done = run_mailcow_add(&dir, &server, &mailbox, decide);
+            logged("adding a mailbox of a mailcow server", &done);
+            let _ = sender.unbounded_send(match done {
+                Ok(()) => MailcowStep::Added(mailbox.address),
+                Err(problem) => MailcowStep::Failed {
+                    address: mailbox.address,
+                    problem,
+                },
+            });
+        }
+        let _ = sender.unbounded_send(MailcowStep::Done);
+    });
+    receiver
+}
+
+/// The account a mailbox of `server` becomes.
+pub fn mailcow_account(server: &mailcow::Server, mailbox: &mailcow::Mailbox) -> NewAccount {
+    let (host, port, security) = mailcow::imap_of(server);
+    NewAccount {
+        name: if mailbox.name.is_empty() {
+            mailbox.address.clone()
+        } else {
+            mailbox.name.clone()
+        },
+        host,
+        port,
+        username: mailbox.address.clone(),
+        security,
+        auth: AuthKind::Password,
+    }
+}
+
+fn run_mailcow_add(
+    dir: &PathBuf,
+    server: &mailcow::Server,
+    mailbox: &mailcow::Mailbox,
+    decide: bool,
+) -> Result<(), String> {
+    let account = mailcow_account(server, mailbox);
+    {
+        // Before anything is made on the server.
+        let archive = open_for_writing(dir)?;
+        let known = archive.accounts().map_err(|error| error_chain(&error))?;
+        if known.iter().any(|known| is_same_account(known, &account)) {
+            return Err(duplicate());
+        }
+    }
+    let imap = Server {
+        host: account.host.clone(),
+        port: account.port,
+        security: account.security,
+        certificates: CertificateCheck::Verify,
+    };
+    let (password, folders) = runtime()?
+        .block_on(mailcow::open_mailbox(server, &mailbox.address, &imap))
+        .map_err(|error| match error {
+            OpenError::Mailcow(error) => mailcow_problem(&error),
+            OpenError::Login(error) => t!(
+                "The server made the app password, but the login with it failed, so it was taken away again. {problem}",
+                problem = login_problem(&error)
+            ),
+        })?;
+    let ticked = crate::account_view::starts_ticked(&folders);
+    let folders = folders
+        .into_iter()
+        .enumerate()
+        .map(|(index, folder)| (folder, decide.then(|| ticked.contains(&index))))
+        .collect();
+    let added = add_with_folders(dir, account, &password, folders);
+    if added.is_err() {
+        // Nothing uses the password now: off the server with it.
+        let _ = server.revoke(&mailbox.address, &mailcow::app_name());
+    }
+    added
+}
+
+/// Adds an account with a password, and its folders, each with a decision
+/// about archiving it or with none yet.
+fn add_with_folders(
+    dir: &PathBuf,
+    account: NewAccount,
+    password: &str,
+    folders: Vec<(ServerFolder, Option<bool>)>,
+) -> Result<(), String> {
+    let mut archive = open_for_writing(dir)?;
+    let known = archive.accounts().map_err(|error| error_chain(&error))?;
+    if known.iter().any(|known| is_same_account(known, &account)) {
+        return Err(duplicate());
+    }
+    credentials::store_password(&account.host, account.port, &account.username, password).map_err(
+        |error| {
+            t!(
+                "Cannot save the password: {error}",
+                error = error_chain(&error)
+            )
+        },
+    )?;
+    let (host, port, username) = (account.host.clone(), account.port, account.username.clone());
+    (|| -> Result<(), ArchiveError> {
+        let id = archive.add_account(account, imapbro_core::archive::now())?;
+        for (folder, archived) in &folders {
+            let folder = archive.see_folder(
+                id,
+                &folder.name,
+                folder.delimiter.as_deref(),
+                folder.special_use,
+            )?;
+            if let Some(archived) = archived {
+                archive.select_folder(folder, *archived)?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(|error| {
+        let _ = credentials::delete_password(&host, port, &username);
+        t!(
+            "The account was not added: {error}",
+            error = error_chain(&error)
+        )
+    })
+}
+
+/// Makes the key of a mailcow server read-only, and makes sure it is.
+pub fn spawn_mailcow_read_only(server: mailcow::Server) -> oneshot::Receiver<Result<(), String>> {
+    in_background(move || {
+        let done = server
+            .make_read_only()
+            .map_err(|error| mailcow_problem(&error));
+        logged("making a mailcow key read-only", &done);
+        done
     })
 }
 

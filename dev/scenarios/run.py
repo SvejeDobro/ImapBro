@@ -33,6 +33,7 @@ import cases_fake  # noqa: E402,F401
 import cases_window_more  # noqa: E402,F401
 import cases_google  # noqa: E402,F401
 import cases_commands  # noqa: E402,F401
+import cases_mailcow  # noqa: E402,F401
 
 OUT = kit.ROOT / "target" / "scenarios"
 

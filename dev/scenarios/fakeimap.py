@@ -80,6 +80,10 @@ class FakeServer:
         # As Gmail: no password is taken, only one of these access tokens,
         # each for the address it names (fakegoogle.py hands them out).
         self.tokens: dict[str, str] | None = None
+        # As a server that knows its users: only these passwords are taken,
+        # each for the user it is listed under (fakemailcow.py hands them
+        # out). None takes any user and password.
+        self.passwords: dict[str, set[str]] | None = None
         # Who got in, in order.
         self.logins: list[str] = []
         self._seen: dict[str, int] = {}
@@ -174,7 +178,7 @@ class FakeServer:
                 + ("" if "no_special_use" in self.quirks else " SPECIAL-USE") \
                 + (" LOGINDISABLED" if "login_disabled" in self.quirks else "") \
                 + (" AUTH=XOAUTH2" if self.tokens is not None else "")
-            known = self.tokens is None
+            known = self.tokens is None and self.passwords is None
             send(f"* OK [CAPABILITY {capabilities}] made-up server ready")
             while True:
                 line = reader.readline()
@@ -217,7 +221,10 @@ class FakeServer:
                 if name == "LOGIN" and self.tokens is not None:
                     send(f"{tag} NO [ALERT] Application-specific password required")
                     continue
-                if not known and name not in ("CAPABILITY", "NOOP", "LOGOUT"):
+                if name == "LOGIN" and self.passwords is not None:
+                    said = self._words(arguments, literals)
+                    known = len(said) >= 2 and self._text(said[1]) in self.passwords.get(self._text(said[0]), ())
+                elif not known and name not in ("CAPABILITY", "NOOP", "LOGOUT"):
                     send(f"{tag} BAD not signed in")
                     continue
                 self._seen[name] = self._seen.get(name, 0) + 1
@@ -252,7 +259,12 @@ class FakeServer:
         elif name == "LOGIN":
             if "login_disabled" in self.quirks:
                 send(f"{tag} NO [PRIVACYREQUIRED] LOGIN is switched off here")
+            elif self.passwords is not None and (
+                    len(words) < 2 or self._text(words[1]) not in self.passwords.get(self._text(words[0]), ())):
+                send(f"{tag} NO [AUTHENTICATIONFAILED] Authentication failed.")
             else:
+                if self.passwords is not None:
+                    self.logins.append(self._text(words[0]))
                 if noise:
                     send("* OK [ALERT] The server will be down for maintenance tonight.")
                 send(f"{tag} OK [CAPABILITY {capabilities}] logged in")
@@ -385,6 +397,10 @@ class FakeServer:
             first, last = min(first, last), max(first, last)
             wanted.update(uid for uid in uids if first <= uid <= last)
         return wanted
+
+    @staticmethod
+    def _text(word) -> str:
+        return word.decode("utf-8", "replace") if isinstance(word, bytes) else str(word)
 
     @staticmethod
     def _words(arguments: str, literals: list[bytes]) -> list:

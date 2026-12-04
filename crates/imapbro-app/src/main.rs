@@ -17,6 +17,7 @@ mod instance;
 mod jobs;
 mod log;
 mod log_view;
+mod mailcow_view;
 mod page;
 mod restore_view;
 mod search_view;
@@ -64,6 +65,7 @@ use crate::folders::{FolderInfo, FolderNode};
 use crate::i18n::t;
 use crate::jobs::{JobUpdate, SyncStep};
 use crate::log_view::{LogEvent, LogView};
+use crate::mailcow_view::{MailcowEvent, MailcowView};
 use crate::restore_view::{RestoreEvent, RestoreView};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::settings::{Settings, WindowPlace};
@@ -954,6 +956,9 @@ struct MainView {
     /// The sync log, while it is open over the window.
     log_view: Option<Entity<LogView>>,
     _log_subscription: Option<Subscription>,
+    /// The screen that adds mailboxes of a mailcow server, while it is open.
+    mailcow_view: Option<Entity<MailcowView>>,
+    _mailcow_subscription: Option<Subscription>,
     /// The advanced search, while it is open over the window.
     search_view: Option<Entity<SearchView>>,
     _search_subscription: Option<Subscription>,
@@ -1082,6 +1087,7 @@ impl MainView {
             ("archive", self.archive_view.is_some()),
             ("settings", self.settings_view.is_some()),
             ("log", self.log_view.is_some()),
+            ("mailcow", self.mailcow_view.is_some()),
             ("search", self.search_view.is_some()),
             ("about", self.about),
             ("transfer", self.transfer.is_some()),
@@ -1182,6 +1188,8 @@ impl MainView {
             _settings_subscription: None,
             log_view: None,
             _log_subscription: None,
+            mailcow_view: None,
+            _mailcow_subscription: None,
             search_view: None,
             _search_subscription: None,
             about: false,
@@ -1310,6 +1318,7 @@ impl MainView {
             || self.archive_view.is_some()
             || self.settings_view.is_some()
             || self.log_view.is_some()
+            || self.mailcow_view.is_some()
             || self.search_view.is_some()
             || self.about
             || self.transfer.is_some()
@@ -2035,9 +2044,16 @@ impl MainView {
         let archive = self.archive.clone();
         let selected = self.place.account;
         let form = cx.new(|cx| AccountsView::new(dir, archive, selected, window, cx));
-        self._account_subscription =
-            Some(cx.subscribe(&form, |this, _, event: &AccountsEvent, cx| {
+        self._account_subscription = Some(cx.subscribe_in(
+            &form,
+            window,
+            |this, _, event: &AccountsEvent, window, cx| {
                 match event {
+                    AccountsEvent::Mailcow => {
+                        this.account_form = None;
+                        this._account_subscription = None;
+                        this.open_mailcow(window, cx);
+                    }
                     AccountsEvent::Changed => {
                         // An account may have gone, and its mail with it.
                         let (place_gone, message_gone) = {
@@ -2090,8 +2106,39 @@ impl MainView {
                     }
                 }
                 cx.notify();
-            }));
+            },
+        ));
         self.account_form = Some(form);
+        cx.notify();
+    }
+
+    /// Opens the screen that adds the mailboxes of a mailcow server.
+    fn open_mailcow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working || self.mailcow_view.is_some() {
+            return;
+        }
+        let dir = self.dir.clone();
+        let archive = self.archive.clone();
+        let view = cx.new(|cx| MailcowView::new(dir, archive, window, cx));
+        self._mailcow_subscription =
+            Some(cx.subscribe(&view, |this, _, event: &MailcowEvent, cx| {
+                let MailcowEvent::Closed { added } = event;
+                this.mailcow_view = None;
+                this._mailcow_subscription = None;
+                if *added > 0 {
+                    this.job_problems.clear();
+                    this.job_status = Some(
+                        t!(
+                            "Accounts added: {count}. Archive the mail to fetch it.",
+                            count = added
+                        )
+                        .into(),
+                    );
+                    this.reload_folders(cx);
+                }
+                cx.notify();
+            }));
+        self.mailcow_view = Some(view);
         cx.notify();
     }
 
@@ -2635,6 +2682,7 @@ impl MainView {
             && self.archive_view.is_none()
             && self.settings_view.is_none()
             && self.log_view.is_none()
+            && self.mailcow_view.is_none()
             && self.search_view.is_none()
             && !(self.sync_shown && !self.sync_rows.is_empty())
             && !self.about
@@ -4422,6 +4470,7 @@ impl Render for MainView {
             .children(self.archive_view.clone())
             .children(self.settings_view.clone())
             .children(self.log_view.clone())
+            .children(self.mailcow_view.clone())
             .children(self.search_view.clone())
             .children(self.render_about(cx))
             .children(self.transfer.clone())

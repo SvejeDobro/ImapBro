@@ -26,6 +26,7 @@ cargo run -p imapbro-cli -- init|info|verify|rebuild <archive-dir>
 cargo run -p imapbro-cli -- import <archive-dir> <eml-dir|mbox-file> [--account NAME] [--folder NAME]
 cargo run -p imapbro-cli -- export <archive-dir> <dir> [--account ID] [--folder NAME|ID] [--mbox]
 cargo run -p imapbro-cli -- export-imap <archive-dir> --host H --username U [--port N] [--into FOLDER] [--dry-run]
+cargo run -p imapbro-cli -- mailcow list|add|revoke --server H …   # the key in IMAPBRO_MAILCOW_KEY
 ```
 
 Tests that need an IMAP server or the system credential store are `#[ignore]`d:
@@ -396,6 +397,34 @@ backslash escapes inside a heredoc do not survive.
   it; "Error log" in the app's menu shows the file. No message, password or
   token is ever written there, and nothing sends it anywhere. A new job
   writes its end and its problems through `jobs::logged` or `log::problem`.
+- The mailboxes of a mailcow server are added by its administrator with
+  the key to the server's API (`core::mailcow`, the app's
+  `mailcow_view.rs` behind "From a mailcow server…" on the accounts screen,
+  `imapbro mailcow list|add|revoke`). The program lists the mailboxes, and
+  for each one chosen makes an app password on the server: made up here,
+  never shown, allowed IMAP and nothing else, named "ImapBro - <computer>".
+  It logs in with it before anything is kept; then the password goes to
+  the credential store and the mailbox is an ordinary account, and one
+  that could not be logged in to has its app password taken off again.
+  The API key is never kept: not in the settings, the store, the archive
+  or a log; the command line takes it from `IMAPBRO_MAILCOW_KEY` or asks,
+  never from an argument, and it goes only over https. Adding needs a key
+  that may write; when the accounts are added the app offers, first, to
+  make the key read-only (`--read-only-key`), never to delete it. A key
+  finds itself among the server's keys by its value, cannot be made
+  read-write again by itself, and the server's own service key is left
+  alone; after the change the program makes sure a write is refused. In
+  the app the folders of such accounts are decided as a new account's are
+  (the user's choice on that screen, made once for all of them) or left
+  undecided; the command line leaves them undecided, as `account add`
+  does. mailcow answers a write with 200 whatever happened: the answer's
+  `type` says. An app password taken away still logs in for some minutes.
+  The mail is read at the server's own name, port 993
+  (`mailcow::imap_of`); the command line can name another. Scenarios:
+  `cases_mailcow.py` against `fakemailcow.py`, the API, and `fakeimap.py`
+  with `passwords` set, which lets a mailbox in only with a password the
+  API made. With the test hooks the API may be on this machine without
+  https, and `IMAPBRO_TEST_MAILCOW_IMAP` says where its mail is.
 - Microsoft 365 and Outlook.com take only Microsoft's own sign-in over
   IMAP, which is for a later version: an account on one of their servers
   (`oauth::is_microsoft`) is not tried; the form and `account add` say so.

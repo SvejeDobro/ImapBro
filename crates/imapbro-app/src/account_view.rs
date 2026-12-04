@@ -55,6 +55,8 @@ pub enum AccountsEvent {
     Added {
         archived: usize,
     },
+    /// The user asked to add mailboxes of a mailcow server.
+    Mailcow,
 }
 
 /// What the right side of the screen shows.
@@ -197,6 +199,16 @@ fn server_tree(found: &[ServerFolder]) -> (Vec<FolderNode>, BTreeSet<i64>) {
         .filter(|id| found[*id as usize].special_use != Some("\\Flagged"))
         .collect();
     (nodes, ticked)
+}
+
+/// Which of a new account's folders are archived to begin with, by their
+/// places in `found`.
+pub fn starts_ticked(found: &[ServerFolder]) -> BTreeSet<usize> {
+    server_tree(found)
+        .1
+        .into_iter()
+        .map(|index| index as usize)
+        .collect()
 }
 
 fn security_name(security: Security) -> &'static str {
@@ -1669,6 +1681,16 @@ impl Render for AccountsView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.show_form(window, cx)),
                             ),
+                    ))
+                    .child(driver::named(
+                        "account-mailcow",
+                        Button::new("account-mailcow")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Server))
+                            .label(t!("From a mailcow server…"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Mailcow))),
                     )),
             )
             .child(div().flex_1().min_w_0().p(px(dialog::PADDING)).child(pane));
