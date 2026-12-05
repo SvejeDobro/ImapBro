@@ -405,7 +405,8 @@ backslash escapes inside a heredoc do not survive.
   writes its end and its problems through `jobs::logged` or `log::problem`.
 - The mailboxes of a mailcow server are added by its administrator with
   the key to the server's API (`core::mailcow`, the app's
-  `mailcow_view.rs` behind "From a mailcow server…" on the accounts screen,
+  `mailcow_view.rs` behind "From a mailcow server…" in the menu of the
+  arrow beside "Add account" on the accounts screen,
   `imapbro mailcow list|add|revoke`). The program lists the mailboxes, and
   for each one chosen makes an app password on the server: made up here,
   never shown, allowed IMAP and nothing else, named "ImapBro - <computer>".

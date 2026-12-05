@@ -268,7 +268,7 @@ def folders_of(archive: Archive, account: int) -> dict[str, tuple[int, int]]:
 def open_screen(app: Window) -> None:
     app.click("accounts")
     app.wait(lambda state: "accounts" in state.said("over"), "the accounts screen")
-    app.click("account-mailcow")
+    app.choose("account-more", 1)
     app.wait(lambda state: "mailcow" in state.said("over") and state.one("mailcow-step") == "connect",
              "the mailcow screen")
 

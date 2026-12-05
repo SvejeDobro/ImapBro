@@ -25,6 +25,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
@@ -1679,50 +1680,81 @@ impl Render for AccountsView {
         };
         let adding = matches!(self.pane, Pane::Form | Pane::NewFolders) && self.editing.is_none();
 
-        let panes = div()
-            .size_full()
-            .flex()
-            .child(
-                div()
-                    .w(px(260.))
-                    .flex_none()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_sm()
-                    .border_r_1()
-                    .border_color(dialog::edge(cx))
-                    .bg(cx.theme().secondary.opacity(0.45))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(accounts.overflow_y_scrollbar()),
-                    )
-                    .child(driver::named(
-                        "account-new",
-                        Button::new("account-new")
-                            .outline()
-                            .icon(Icon::new(IconName::Plus))
-                            .label(t!("Add account"))
-                            .disabled(busy || adding)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.show_form(window, cx)),
-                            ),
-                    ))
-                    .child(driver::named(
-                        "account-mailcow",
-                        Button::new("account-mailcow")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Server))
-                            .label(t!("From a mailcow server…"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Mailcow))),
-                    )),
-            )
-            .child(div().flex_1().min_w_0().p(px(dialog::PADDING)).child(pane));
+        let panes =
+            div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .w(px(260.))
+                        .flex_none()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .text_sm()
+                        .border_r_1()
+                        .border_color(dialog::edge(cx))
+                        .bg(cx.theme().secondary.opacity(0.45))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .child(accounts.overflow_y_scrollbar()),
+                        )
+                        // The usual way is the button; the arrow beside it drops
+                        // down the other ways of adding accounts.
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div().flex_1().min_w_0().flex().flex_col().child(
+                                        driver::named(
+                                            "account-new",
+                                            Button::new("account-new")
+                                                .outline()
+                                                .icon(Icon::new(IconName::Plus))
+                                                .label(t!("Add account"))
+                                                .disabled(busy || adding)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.show_form(window, cx)
+                                                })),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div().flex_none().child(driver::named(
+                                        "account-more",
+                                        Button::new("account-more")
+                                            .outline()
+                                            .icon(Icon::new(IconName::ChevronDown))
+                                            .tooltip(t!("Other ways to add accounts"))
+                                            .disabled(busy)
+                                            .dropdown_menu({
+                                                let view = cx.entity().downgrade();
+                                                move |menu, _, _| {
+                                                    let view = view.clone();
+                                                    menu.item(
+                                                        PopupMenuItem::new(t!(
+                                                            "From a mailcow server…"
+                                                        ))
+                                                        .icon(Icon::new(IconName::Server))
+                                                        .on_click(move |_, _, cx| {
+                                                            view.update(cx, |_, cx| {
+                                                                cx.emit(AccountsEvent::Mailcow)
+                                                            })
+                                                            .ok();
+                                                        }),
+                                                    )
+                                                }
+                                            }),
+                                    )),
+                                ),
+                        ),
+                )
+                .child(div().flex_1().min_w_0().p(px(dialog::PADDING)).child(pane));
 
         let mut frame = dialog::frame("accounts", Width::L, IconName::Users, t!("Accounts"))
             .on_close(cx.listener(|_, _, _, cx| cx.emit(AccountsEvent::Closed)))
