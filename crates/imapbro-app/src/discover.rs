@@ -3,8 +3,13 @@
 //! Runs only when the user asks for it. It looks where mail programs look:
 //! the configuration the domain publishes for them (Thunderbird's
 //! "autoconfig"), then Mozilla's public list of mail providers, and failing
-//! both it tries the usual server names to see which one answers. Only the
-//! domain of the address is ever sent anywhere, never the address itself.
+//! both it tries the usual server names to see which one answers. A domain
+//! whose mail is kept by somebody else (Google Workspace, a hosting
+//! company) has none of these under its own name, so the domain's MX
+//! records are read too, from the computer's own DNS: the provider is then
+//! looked up in Mozilla's list by the name of the server that receives the
+//! mail, and failing that, that server itself is tried. Only the domain of
+//! the address is ever sent anywhere, never the address itself.
 
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::time::Duration;
@@ -116,6 +121,96 @@ fn answers(host: &str, port: u16) -> bool {
         .any(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_ok())
 }
 
+/// The servers that receive the mail of `domain`, the preferred first: its
+/// MX records, asked of the computer's own DNS.
+fn mail_exchangers(domain: &str) -> Vec<String> {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
+    runtime.block_on(async {
+        let Ok(resolver) =
+            hickory_resolver::TokioResolver::builder_tokio().and_then(|builder| builder.build())
+        else {
+            return Vec::new();
+        };
+        let asked = resolver.mx_lookup(format!("{domain}."));
+        let Ok(Ok(found)) = tokio::time::timeout(CONNECT_TIMEOUT, asked).await else {
+            return Vec::new();
+        };
+        let mut servers: Vec<(u16, String)> = found
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                hickory_resolver::proto::rr::RData::MX(mx) => Some((
+                    mx.preference,
+                    mx.exchange
+                        .to_utf8()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase(),
+                )),
+                _ => None,
+            })
+            .filter(|(_, host)| is_host_name(host))
+            .collect();
+        servers.sort();
+        servers.into_iter().map(|(_, host)| host).collect()
+    })
+}
+
+/// The domains a provider may be listed under, for the server that
+/// receives mail: its last two levels and its last three, the shorter
+/// first ("alt1.aspmx.l.google.com" is listed as "google.com").
+fn provider_names(server: &str) -> Vec<String> {
+    let levels: Vec<&str> = server.split('.').collect();
+    [2, 3]
+        .into_iter()
+        .filter(|count| levels.len() > *count)
+        .map(|count| levels[levels.len() - count..].join("."))
+        .collect()
+}
+
+/// What the domain's MX records lead to: the provider behind the server
+/// that receives its mail, as Mozilla's list knows it, or else that server
+/// itself if it answers where IMAP is. The flag says which: true for a
+/// provider that is listed.
+fn by_mail_exchanger(domain: &str) -> Option<(Found, bool)> {
+    let server = mail_exchangers(domain).into_iter().next()?;
+    for name in provider_names(&server) {
+        let url = format!("https://autoconfig.thunderbird.net/v1.1/{name}");
+        if let Some((host, port, security)) = fetch_autoconfig(&url, domain) {
+            let source = t!(
+                "Mozilla's list of mail providers, by the server that receives the domain's mail"
+            );
+            return Some((
+                Found {
+                    host,
+                    port,
+                    security,
+                    source,
+                },
+                true,
+            ));
+        }
+    }
+    [(993, Security::Tls), (143, Security::StartTls)]
+        .into_iter()
+        .find(|(port, _)| answers(&server, *port))
+        .map(|(port, security)| {
+            (
+                Found {
+                    host: server.clone(),
+                    port,
+                    security,
+                    source: t!("the server that receives the domain's mail"),
+                },
+                false,
+            )
+        })
+}
+
 /// Looks for the IMAP server of `domain`. Blocks for a few seconds; run it
 /// away from the window's thread.
 pub fn find(domain: &str) -> Option<Found> {
@@ -153,6 +248,7 @@ pub fn find(domain: &str) -> Option<Found> {
             .iter()
             .map(|guess| (scope.spawn(|| answers(&guess.0, guess.1)), guess))
             .collect();
+        let exchanger = scope.spawn(|| by_mail_exchanger(domain));
         let mut found = None;
         for (asked, source) in published {
             let answer = asked.join().ok().flatten();
@@ -167,6 +263,15 @@ pub fn find(domain: &str) -> Option<Found> {
                 });
             }
         }
+        // What the domain says of itself comes first, then its provider as
+        // the MX records name it; a server that merely answers is last, the
+        // domain's own name before the one that receives its mail.
+        let exchanger = exchanger.join().ok().flatten();
+        if found.is_none()
+            && let Some((listed, true)) = &exchanger
+        {
+            found = Some(listed.clone());
+        }
         for (asked, (host, port, security)) in guesses {
             let answered = asked.join().unwrap_or(false);
             if found.is_none() && answered {
@@ -178,13 +283,13 @@ pub fn find(domain: &str) -> Option<Found> {
                 });
             }
         }
-        found
+        found.or(exchanger.map(|(server, _)| server))
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Security, domain_of, find, parse_autoconfig};
+    use super::{Security, domain_of, find, parse_autoconfig, provider_names};
 
     /// Needs the internet, so it only runs when asked for.
     #[test]
@@ -196,6 +301,29 @@ mod tests {
             ("imap.gmail.com", 993, Security::Tls)
         );
         assert_eq!(find("nema-takve-domene.invalid"), None);
+    }
+
+    /// Needs the internet and a domain whose mail somebody else keeps:
+    /// `IMAPBRO_TEST_DOMAIN=example.org cargo test -p imapbro-app -- --ignored by_its_mx --nocapture`
+    #[test]
+    #[ignore]
+    fn a_domain_kept_by_a_provider_is_found_by_its_mx() {
+        let Ok(domain) = std::env::var("IMAPBRO_TEST_DOMAIN") else {
+            return;
+        };
+        println!("{:?}", super::mail_exchangers(&domain));
+        println!("{:?}", find(&domain));
+        assert!(find(&domain).is_some());
+    }
+
+    #[test]
+    fn a_provider_is_looked_for_under_the_last_levels_of_its_server() {
+        assert_eq!(
+            provider_names("alt1.aspmx.l.google.com"),
+            ["google.com", "l.google.com"]
+        );
+        assert_eq!(provider_names("mail.example.com"), ["example.com"]);
+        assert!(provider_names("example.com").is_empty());
     }
 
     #[test]

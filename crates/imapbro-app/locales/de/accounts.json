@@ -69,6 +69,7 @@
   "Messages archived": "Archivierte Nachrichten",
   "Messages that are only in this account are erased from the archive and from the disk. Nothing changes on the server. This cannot be undone.": "Nachrichten, die nur in diesem Konto sind, werden aus dem Archiv und vom Datenträger gelöscht. Auf dem Server ändert sich nichts. Dies kann nicht rückgängig gemacht werden.",
   "Messages: {count} · {size}": "Nachrichten: {count} · {size}",
+  "Mozilla's list of mail providers, by the server that receives the domain's mail": "Mozillas Liste der E-Mail-Anbieter, nach dem Server, der die E-Mails der Domain empfängt",
   "Name, server and password": "Name, Server und Passwort",
   "New folders on the server: {count}. Tick the ones to archive.": "Neue Ordner auf dem Server: {count}. Setzen Sie ein Häkchen bei denen, die archiviert werden sollen.",
   "Next": "Weiter",
@@ -152,5 +153,6 @@
   "no encryption": "keine Verschlüsselung",
   "not on the server": "nicht auf dem Server",
   "ready": "bereit",
+  "the server that receives the domain's mail": "der Server, der die E-Mails der Domain empfängt",
   "{ticked} of {total}": "{ticked} von {total}"
 }

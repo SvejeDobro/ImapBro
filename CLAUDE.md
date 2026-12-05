@@ -538,6 +538,12 @@ backslash escapes inside a heredoc do not survive.
 - "Pronađi poslužitelj" (`discover.rs`) runs only on the user's click and
   sends only the address's domain: to the domain's own autoconfig, to
   Mozilla's provider list, and as connection attempts to `imap.`/`mail.`.
+  A domain whose mail somebody else keeps (Google Workspace, a hosting
+  company) has none of those, so the domain's MX records are read too,
+  from the computer's own DNS (hickory-resolver): the provider is looked
+  up in Mozilla's list by the last levels of the server that receives the
+  mail, and failing that, that server itself is tried at the IMAP ports.
+  What the domain says of itself comes first.
 - Every sync of an account ends with `Event::SyncFinished`, well or badly;
   the `sync_log` table, a line per sync, is the log the app shows
   (`log_view.rs`). It is a

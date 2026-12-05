@@ -26,9 +26,11 @@ wry = { package = "lb-wry", version = "0.53.3" }
 imapbro-core = { path = "../imapbro-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt"] }
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 sys-locale = "0.3.2"
 ureq = "3.5.2"
+# The MX records of a domain, for finding its mail server.
+hickory-resolver = "0.26.4"
 
 # The program's icon and version details on Windows; see build.rs.
 [target.'cfg(windows)'.build-dependencies]

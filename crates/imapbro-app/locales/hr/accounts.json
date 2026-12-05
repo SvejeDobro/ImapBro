@@ -69,6 +69,7 @@
   "Messages archived": "Arhivirano poruka",
   "Messages that are only in this account are erased from the archive and from the disk. Nothing changes on the server. This cannot be undone.": "Poruke koje su samo u ovom računu brišu se iz arhive i s diska. Na poslužitelju se ništa ne mijenja. Ovo se ne može poništiti.",
   "Messages: {count} · {size}": "Poruka: {count} · {size}",
+  "Mozilla's list of mail providers, by the server that receives the domain's mail": "Mozillin popis davatelja pošte, prema poslužitelju koji prima poštu domene",
   "Name, server and password": "Naziv, poslužitelj i lozinka",
   "New folders on the server: {count}. Tick the ones to archive.": "Novih mapa na poslužitelju: {count}. Označite koje se arhiviraju.",
   "Next": "Dalje",
@@ -152,5 +153,6 @@
   "no encryption": "bez šifriranja",
   "not on the server": "nema je na poslužitelju",
   "ready": "spreman",
+  "the server that receives the domain's mail": "poslužitelj koji prima poštu domene",
   "{ticked} of {total}": "{ticked} od {total}"
 }
