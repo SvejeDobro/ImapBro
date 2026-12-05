@@ -583,15 +583,33 @@ pub async fn execute(
     plan: &Plan,
     progress: &mut dyn FnMut(&FolderPlan, Progress),
 ) -> Vec<FolderOutcome> {
+    execute_until(archive, connection, plan, &|| false, progress).await
+}
+
+/// [`execute`] that can be stopped: `stopped` is asked before every folder
+/// and every message, and once it says yes nothing more is sent. What was
+/// appended is recorded, so the same restore run again goes on from there.
+/// The folders not reached have no outcome.
+pub async fn execute_until(
+    archive: &mut Archive,
+    connection: &mut Connection,
+    plan: &Plan,
+    stopped: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(&FolderPlan, Progress),
+) -> Vec<FolderOutcome> {
     let mut created: HashSet<String> = HashSet::new();
     let mut outcomes = Vec::new();
     for (index, folder) in plan.folders.iter().enumerate() {
+        if stopped() {
+            break;
+        }
         let result = restore_folder(
             archive,
             connection,
             plan,
             folder,
             &mut created,
+            stopped,
             &mut |update| progress(folder, update),
         )
         .await;
@@ -609,6 +627,7 @@ async fn restore_folder(
     plan: &Plan,
     folder: &FolderPlan,
     created: &mut HashSet<String>,
+    stopped: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<FolderReport, RestoreError> {
     let mut report = FolderReport::default();
@@ -634,6 +653,11 @@ async fn restore_folder(
     let to_restore = folder.messages.len() as u64;
     let mut log = Batch::new();
     for (index, item) in folder.messages.iter().enumerate() {
+        if stopped() {
+            // Keep what was done, so that the next run continues from here.
+            archive.commit(log)?;
+            return Ok(report);
+        }
         let raw = match archive.read_message(&item.hash) {
             Ok(raw) => raw,
             Err(error) => {
@@ -670,19 +694,15 @@ async fn restore_folder(
         }
         if (index + 1).is_multiple_of(LOG_EVERY) {
             archive.commit(std::mem::take(&mut log))?;
-            progress(Progress {
-                restored: index as u64 + 1,
-                to_restore,
-            });
         }
-    }
-    archive.commit(log)?;
-    if !folder.messages.len().is_multiple_of(LOG_EVERY) {
+        // After every message: one may be large, and whoever watches
+        // wants to see that the restore is alive.
         progress(Progress {
-            restored: to_restore,
+            restored: index as u64 + 1,
             to_restore,
         });
     }
+    archive.commit(log)?;
     Ok(report)
 }
 
@@ -1836,10 +1856,12 @@ mod dovecot_tests {
         assert_eq!(outcomes[0].result.as_ref().unwrap().restored, 3);
         assert_eq!(
             updates,
-            vec![Progress {
-                restored: 3,
-                to_restore: 3
-            }]
+            (1..=3)
+                .map(|restored| Progress {
+                    restored,
+                    to_restore: 3
+                })
+                .collect::<Vec<_>>()
         );
         assert_eq!(destination.examine("INBOX").await.unwrap().exists, 6);
     }

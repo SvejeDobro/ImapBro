@@ -1402,3 +1402,63 @@ def window_starts_with_windows(ctx: Context):
     unseen.click("settings")
     start_switch(unseen)
     wait_for(lambda: command() is None, "the switch off takes the value away")
+
+
+@window_scenario
+def window_a_restore_is_stopped(ctx: Context):
+    """A restore under way shows how far it is and can be stopped: what was
+    sent stays, nothing is sent after the stop, and a second restore brings
+    the rest, each message once."""
+    server = made_up(ctx, "slow")
+    server.add("INBOX")
+    for mail in corpus.simple(ctx.seed, 120):
+        server.put("INBOX", mail.raw)
+    archive = ctx.archive()
+    account_on(ctx, archive, server)
+    archive.sync()
+    before = sorted(seen.hash for seen in server.snapshot()["INBOX"].values())
+    for uid in list(server.snapshot()["INBOX"]):
+        server.remove("INBOX", uid)
+
+    def there() -> list[str]:
+        return sorted(seen.hash for seen in server.snapshot()["INBOX"].values())
+
+    app = Window(ctx, archive.path)
+    app.click("restore")
+    app.wait(lambda state: "restore" in state.said("over"), "the restore screen")
+    app.click("plan")
+    app.wait(lambda state: state.one("restore-working") == "no" and state.has("run"), "a plan to run", 60)
+    app.click("run")
+
+    def under_way(state) -> bool:
+        said = state.said("restore-progress")
+        return bool(said) and int(said[0].split("|")[0]) >= 5 and state.has("restore-stop")
+
+    state = app.wait(under_way, "the restore under way, with its bar", 60)
+    done, total = (int(part) for part in state.one("restore-progress").split("|"))
+    ctx.equal(total, 120, "the bar counts towards every message of the plan")
+    ctx.check(5 <= done < 120, "and says how many are there so far", done)
+    ctx.check(not state.has("run") and not state.has("plan") and not state.has("close"),
+              "while it runs the screen offers stopping and nothing else")
+    app.click("restore-stop")
+    state = app.wait(lambda state: state.one("restore-working") == "no", "the restore to stop", 60)
+    stopped_at = there()
+    ctx.check(0 < len(stopped_at) < 120, "the restore stopped part of the way", len(stopped_at))
+    ctx.check("stopped" in state.one("restore-status") and f": {len(stopped_at)}." in state.one("restore-status"),
+              "the screen says that it was stopped and how many messages are there", state.one("restore-status"))
+    ctx.check(not state.said("restore-progress") and not state.has("restore-stop"), "the bar and the button are gone")
+    time.sleep(1.5)
+    ctx.equal(len(there()), len(stopped_at), "nothing is sent after the stop")
+
+    app.click("plan")
+    state = app.wait(lambda state: state.one("restore-working") == "no" and state.has("run"), "a second plan", 60)
+    ctx.check(any(f"to_restore: {120 - len(stopped_at)}," in row and f"already_there: {len(stopped_at)} " in row
+                  for row in state.said("restore-plan")),
+              "the second plan finds what the first restore sent", state.said("restore-plan"))
+    app.click("run")
+    time.sleep(0.5)
+    state = app.wait(lambda state: state.one("restore-working") == "no", "the rest to arrive", 120)
+    ctx.check(not state.said("restore-problem"), "the restore reports no problem", state.said("restore-problem"))
+    ctx.equal(there(), before, "every message is back, each once")
+    app.close()
+    sound(ctx, archive)

@@ -279,6 +279,12 @@ backslash escapes inside a heredoc do not survive.
   once such a folder has been synced, its messages are known under other
   bytes and answer by their Message-ID too. An export to a mailbox follows
   the same rules.
+- A restore under way shows on its screen a bar for all of the plan and the
+  folder it is on, counted message by message (`JobUpdate::Restore`), and
+  the screen then offers one button, "Stop" (`restore::execute_until`):
+  the message under way is finished, what was sent is recorded, and
+  preparing the plan again finds it there, so stopping and going on later
+  is the pause. How a restore ended stands in a box of its own.
 - Restore appends oldest first, keeps flags and INTERNALDATE, drops `\Deleted`,
   and maps folders by explicit mapping, then SPECIAL-USE role, then name
   (translating separator and the `INBOX.` prefix).

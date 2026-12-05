@@ -2321,7 +2321,7 @@ impl MainView {
             JobUpdate::Problem(problem) => self.job_problems.push(problem.into()),
             JobUpdate::Sync(step) => self.sync_step(step),
             // Only restore jobs make plans, and they report to their own screen.
-            JobUpdate::Plan(_) => {}
+            JobUpdate::Plan(_) | JobUpdate::Restore { .. } => {}
             JobUpdate::Finished(summary) => {
                 self.working = false;
                 tray::describe(None, cx);

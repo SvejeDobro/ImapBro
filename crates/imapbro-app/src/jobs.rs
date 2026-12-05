@@ -42,6 +42,9 @@ pub enum JobUpdate {
     Sync(SyncStep),
     /// The restore plan a restore job worked out.
     Plan(Vec<PlanRow>),
+    /// How far a restore is: the row of its plan it is on, and how many of
+    /// that row's messages are at the destination.
+    Restore { folder: usize, restored: u64 },
     /// The job is over; the text sums it up.
     Finished(String),
 }
@@ -1345,10 +1348,11 @@ pub fn spawn_restore(
     dir: PathBuf,
     request: restore::Request,
     execute: bool,
+    cancel: Arc<AtomicBool>,
 ) -> UnboundedReceiver<JobUpdate> {
     let (sender, receiver) = unbounded();
     std::thread::spawn(move || {
-        let summary = run_restore(dir, request, execute, &sender);
+        let summary = run_restore(dir, request, execute, &cancel, &sender);
         log::note(if execute { "restore" } else { "restore plan" }, &summary);
         let _ = sender.unbounded_send(JobUpdate::Finished(summary));
     });
@@ -1359,6 +1363,7 @@ fn run_restore(
     dir: PathBuf,
     request: restore::Request,
     execute: bool,
+    cancel: &AtomicBool,
     sender: &UnboundedSender<JobUpdate>,
 ) -> String {
     let send = |update| {
@@ -1467,17 +1472,21 @@ fn run_restore(
             );
         }
 
-        let outcomes = restore::execute(
+        let outcomes = restore::execute_until(
             &mut archive,
             &mut connection,
             &plan,
+            &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
             &mut |folder, progress| {
-                send(JobUpdate::Status(t!(
-                    "{folder}: {restored} of {total}",
-                    folder = imap::display_name(&folder.destination),
-                    restored = progress.restored,
-                    total = progress.to_restore
-                )));
+                let row = plan
+                    .folders
+                    .iter()
+                    .position(|planned| std::ptr::eq(planned, folder))
+                    .unwrap_or(0);
+                send(JobUpdate::Restore {
+                    folder: row,
+                    restored: progress.restored,
+                });
             },
         )
         .await;
@@ -1507,7 +1516,17 @@ fn run_restore(
                 }
             }
         }
-        let mut text = t!("Messages restored: {restored}", restored = restored);
+        // Stopped only if something was left: a stop may come as the last
+        // message goes.
+        let left = failed_folders > 0 || restored + (refused as u64) < total;
+        let mut text = if left && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            t!(
+                "The restore was stopped. Messages restored: {restored}. To go on, prepare the plan again: what is at the destination already is skipped.",
+                restored = restored
+            )
+        } else {
+            t!("Messages restored: {restored}", restored = restored)
+        };
         if refused > 0 {
             text.push_str(&t!(" · refused: {count}", count = refused));
         }

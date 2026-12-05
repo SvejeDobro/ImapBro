@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use futures::StreamExt as _;
@@ -9,6 +11,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::*;
 use imapbro_core::archive::{Account, Scope};
@@ -61,6 +65,13 @@ pub struct RestoreView {
     status: Option<SharedString>,
     problems: Vec<SharedString>,
     working: bool,
+    /// The job under way is a restore, not only a plan.
+    executing: bool,
+    /// How far the restore is: the row of the plan it is on, and how many
+    /// of that row's messages are at the destination.
+    progress: Option<(usize, u64)>,
+    /// Set to stop the restore after the message under way.
+    cancel: Arc<AtomicBool>,
     /// Whether the last job was a real restore that has finished.
     restored: bool,
     _job: Option<Task<()>>,
@@ -188,6 +199,9 @@ impl RestoreView {
             status: None,
             problems: Vec::new(),
             working: false,
+            executing: false,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             restored: false,
             _job: None,
             _subscriptions: subscriptions,
@@ -353,7 +367,11 @@ impl RestoreView {
         self.restored = false;
         self.problems.clear();
         self.status = Some(t!("Preparing…").into());
-        let mut updates = jobs::spawn_restore(self.dir.clone(), request, execute);
+        self.executing = execute;
+        self.progress = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let mut updates =
+            jobs::spawn_restore(self.dir.clone(), request, execute, self.cancel.clone());
         self._job = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.next().await {
                 let delivered = this.update_in(cx, |this, window, cx| {
@@ -362,8 +380,13 @@ impl RestoreView {
                         JobUpdate::Problem(problem) => this.problems.push(problem.into()),
                         JobUpdate::Plan(rows) => this.show_plan(rows, window, cx),
                         JobUpdate::Sync(_) => {}
+                        JobUpdate::Restore { folder, restored } => {
+                            this.progress = Some((folder, restored))
+                        }
                         JobUpdate::Finished(summary) => {
                             this.working = false;
+                            this.executing = false;
+                            this.progress = None;
                             this.status = Some(summary.into());
                             if execute {
                                 this.restored = true;
@@ -381,6 +404,79 @@ impl RestoreView {
             }
         }));
         cx.notify();
+    }
+
+    /// Asks the restore under way to stop after the message it is on.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.working && self.executing {
+            self.cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    /// How far the restore under way is: a bar for all of it, and the
+    /// folder it is on. Nothing while it still connects and plans.
+    fn render_progress(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !(self.working && self.executing) {
+            return None;
+        }
+        let (rows, (row, in_row)) = (self.plan.as_ref()?, self.progress?);
+        let total: u64 = rows.iter().map(|row| row.to_restore).sum();
+        let before: u64 = rows.iter().take(row).map(|row| row.to_restore).sum();
+        let done = (before + in_row).min(total);
+        let percent = if total == 0 {
+            100.
+        } else {
+            done as f32 * 100. / total as f32
+        };
+        let stopping = self.cancel.load(Ordering::Relaxed);
+        driver::say("restore-progress", format!("{done}|{total}"));
+        let folder = rows.get(row).map(|row| {
+            t!(
+                "{folder}: {restored} of {total}",
+                folder = row.destination,
+                restored = in_row,
+                total = row.to_restore
+            )
+        });
+        Some(
+            dialog::group(cx)
+                .p_4()
+                .gap_2()
+                .border_color(cx.theme().green.opacity(0.6))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Spinner::new().small())
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if stopping {
+                                    t!("Stopping after the message under way…").to_owned()
+                                } else {
+                                    t!("Restoring: {done} of {total}", done = done, total = total)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{percent:.0} %")),
+                        ),
+                )
+                .child(
+                    Progress::new("restore-progress")
+                        .color(cx.theme().green)
+                        .value(percent),
+                )
+                .children(folder.map(|folder| dialog::hint(folder, cx)))
+                .into_any_element(),
+        )
     }
 
     /// A row of a tree: something to click, indented by its depth.
@@ -790,10 +886,30 @@ impl Render for RestoreView {
                 .child(what)
                 .child(wher),
         );
-        if self.status.is_some() || !self.problems.is_empty() {
+        let progress = self.render_progress(cx);
+        let shows_progress = progress.is_some();
+        body = body.children(progress);
+        if (self.status.is_some() && !shows_progress) || !self.problems.is_empty() {
             let mut state = div().flex().flex_col().gap_1().text_sm();
-            if let Some(status) = &self.status {
-                state = state.child(div().text_color(muted).child(status.clone()));
+            if let Some(status) = self.status.as_ref().filter(|_| !shows_progress) {
+                state = state.child(if self.restored && !self.working {
+                    // How a restore ended is the thing to read now.
+                    dialog::group(cx)
+                        .p_3()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div().flex_none().pt(px(2.)).child(
+                                Icon::new(IconName::CircleCheck)
+                                    .small()
+                                    .text_color(cx.theme().green),
+                            ),
+                        )
+                        .child(div().flex_1().child(status.clone()))
+                } else {
+                    div().text_color(muted).child(status.clone())
+                });
             }
             for problem in &self.problems {
                 state = state.child(div().text_color(cx.theme().red).child(problem.clone()));
@@ -821,8 +937,25 @@ impl Render for RestoreView {
         .body(body)
         .note(t!(
             "Messages already at the destination are skipped, so a restore can be repeated."
-        ))
-        .action(driver::named(
+        ));
+        // A restore under way has one thing to offer: stopping it.
+        if self.working && self.executing {
+            let stopping = self.cancel.load(Ordering::Relaxed);
+            return frame.action(driver::named(
+                "restore-stop",
+                Button::new("restore-stop")
+                    .outline()
+                    .icon(Icon::new(IconName::Square))
+                    .label(if stopping {
+                        t!("Stopping…")
+                    } else {
+                        t!("Stop")
+                    })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            ));
+        }
+        frame = frame.action(driver::named(
             "close",
             Button::new("close")
                 .outline()

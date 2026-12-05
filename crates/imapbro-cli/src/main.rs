@@ -1540,12 +1540,15 @@ async fn restore_mail(
         &mut connection,
         &plan,
         &mut |folder, progress| {
-            eprintln!(
-                "  {}: {}/{}",
-                imap::display_name(&folder.destination),
-                progress.restored,
-                progress.to_restore
-            );
+            // A line now and then, and one at the folder's end.
+            if progress.restored.is_multiple_of(25) || progress.restored == progress.to_restore {
+                eprintln!(
+                    "  {}: {}/{}",
+                    imap::display_name(&folder.destination),
+                    progress.restored,
+                    progress.to_restore
+                );
+            }
         },
     )
     .await;
