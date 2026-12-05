@@ -543,7 +543,10 @@ backslash escapes inside a heredoc do not survive.
   from the computer's own DNS (hickory-resolver): the provider is looked
   up in Mozilla's list by the last levels of the server that receives the
   mail, and failing that, that server itself is tried at the IMAP ports.
-  What the domain says of itself comes first.
+  A provider found by the MX records is believed first: a web hosting
+  company publishes settings naming itself for every domain it hosts,
+  also for one whose mail is at Google. Then what the domain says of
+  itself, then a server that merely answers.
 - Every sync of an account ends with `Event::SyncFinished`, well or badly;
   the `sync_log` table, a line per sync, is the log the app shows
   (`log_view.rs`). It is a

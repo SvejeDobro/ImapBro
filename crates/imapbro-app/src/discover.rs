@@ -8,7 +8,9 @@
 //! company) has none of these under its own name, so the domain's MX
 //! records are read too, from the computer's own DNS: the provider is then
 //! looked up in Mozilla's list by the name of the server that receives the
-//! mail, and failing that, that server itself is tried. Only the domain of
+//! mail, and failing that, that server itself is tried. A provider found
+//! that way is believed before the domain's own published settings, which
+//! a web hosting company writes for every domain, whoever keeps its mail. Only the domain of
 //! the address is ever sent anywhere, never the address itself.
 
 use std::net::{TcpStream, ToSocketAddrs as _};
@@ -263,13 +265,15 @@ pub fn find(domain: &str) -> Option<Found> {
                 });
             }
         }
-        // What the domain says of itself comes first, then its provider as
-        // the MX records name it; a server that merely answers is last, the
-        // domain's own name before the one that receives its mail.
+        // A known provider behind the server that receives the domain's
+        // mail is believed before anything else: that is where the mail
+        // is. A web hosting company publishes settings for every domain it
+        // hosts, naming itself, also for one whose mail is at Google.
+        // Then what the domain says of itself; a server that merely
+        // answers is last, the domain's own name before the one that
+        // receives its mail.
         let exchanger = exchanger.join().ok().flatten();
-        if found.is_none()
-            && let Some((listed, true)) = &exchanger
-        {
+        if let Some((listed, true)) = &exchanger {
             found = Some(listed.clone());
         }
         for (asked, (host, port, security)) in guesses {
