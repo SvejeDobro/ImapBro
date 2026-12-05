@@ -465,6 +465,9 @@ backslash escapes inside a heredoc do not survive.
   (`theme::ACCENT`, lighter on dark) and light or dark by the user's choice
   or the system's. Change the look only through `theme::set`: it reloads the
   theme and puts the accent back, which a bare `Theme::change` would lose.
+  The dark look is a deep indigo, not black: `theme::night` gives every
+  grey surface of the theme's dark colours one hue and lifts it, and the
+  accent on it is a periwinkle.
   The other literal colours are the palette of
   `avatar.rs`, which marks a sender or an account with initials on a colour
   that is always the same for the same address. Nothing else is a literal

@@ -17,17 +17,53 @@ const ACCENT_HOVER: u32 = 0x2853B8;
 const ACCENT_ACTIVE: u32 = 0x2148A3;
 /// The accent on a dark background: lighter, so that an icon or a word in it
 /// can still be read, and still dark enough for white text on a button.
-const ACCENT_ON_DARK: u32 = 0x4F7BE6;
-const ACCENT_ON_DARK_HOVER: u32 = 0x628AEA;
-const ACCENT_ON_DARK_ACTIVE: u32 = 0x456FD6;
+const ACCENT_ON_DARK: u32 = 0x6E7EF5;
+const ACCENT_ON_DARK_HOVER: u32 = 0x8090F8;
+const ACCENT_ON_DARK_ACTIVE: u32 = 0x6272E6;
 /// What fills the main button of a screen: the accent with less of its
 /// colour, so that a button is found without shouting over what is read.
 pub const BUTTON: u32 = 0x3659AB;
 const BUTTON_HOVER: u32 = 0x2F4F99;
 const BUTTON_ACTIVE: u32 = 0x294688;
-const BUTTON_ON_DARK: u32 = 0x4267BC;
-const BUTTON_ON_DARK_HOVER: u32 = 0x4C73CA;
-const BUTTON_ON_DARK_ACTIVE: u32 = 0x3A5CAA;
+const BUTTON_ON_DARK: u32 = 0x5F6EE6;
+const BUTTON_ON_DARK_HOVER: u32 = 0x6C7BEF;
+const BUTTON_ON_DARK_ACTIVE: u32 = 0x5463D6;
+
+/// The dark look is a deep indigo, not black: every grey of the theme's
+/// dark surfaces takes this hue and this much of it, and is lifted from
+/// near black to where the window's background is `NIGHT_FLOOR` light.
+const NIGHT_HUE: f32 = 238. / 360.;
+const NIGHT_SATURATION: f32 = 0.26;
+const NIGHT_FLOOR: f32 = 0.19;
+/// The theme's own darkest grey, which becomes the floor.
+const THEME_FLOOR: f32 = 0.04;
+
+/// A grey surface of the dark theme in the indigo of the dark look. A
+/// colour that has a hue already is left alone, so doing this twice changes
+/// nothing; so is one that is fully transparent.
+fn night(colour: Hsla) -> Hsla {
+    if colour.s > 0.1 || colour.l > 0.5 || colour.a == 0. {
+        return colour;
+    }
+    Hsla {
+        h: NIGHT_HUE,
+        s: NIGHT_SATURATION,
+        l: NIGHT_FLOOR + (colour.l - THEME_FLOOR).max(0.) * 0.9,
+        a: colour.a,
+    }
+}
+
+/// Grey text of the dark theme with a little of the same hue.
+fn night_text(colour: Hsla) -> Hsla {
+    if colour.s > 0.1 || colour.l <= 0.5 {
+        return colour;
+    }
+    Hsla {
+        h: NIGHT_HUE,
+        s: 0.18,
+        ..colour
+    }
+}
 
 /// Whether the app is drawn light or dark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,12 +168,77 @@ fn apply(cx: &mut App) {
         theme.list_active = accent.opacity(tint);
         theme.list_active_border = accent;
         theme.sidebar_accent = accent.opacity(tint);
+        if theme.mode.is_dark() {
+            for surface in [
+                &mut theme.colors.background,
+                &mut theme.colors.border,
+                &mut theme.colors.accent,
+                &mut theme.colors.accordion,
+                &mut theme.colors.button,
+                &mut theme.colors.button_hover,
+                &mut theme.colors.button_active,
+                &mut theme.colors.button_secondary,
+                &mut theme.colors.button_secondary_hover,
+                &mut theme.colors.button_secondary_active,
+                &mut theme.colors.group_box,
+                &mut theme.colors.description_list_label,
+                &mut theme.colors.input,
+                &mut theme.colors.list,
+                &mut theme.colors.list_even,
+                &mut theme.colors.list_head,
+                &mut theme.colors.list_hover,
+                &mut theme.colors.muted,
+                &mut theme.colors.popover,
+                &mut theme.colors.secondary,
+                &mut theme.colors.secondary_hover,
+                &mut theme.colors.secondary_active,
+                &mut theme.colors.sidebar,
+                &mut theme.colors.sidebar_border,
+                &mut theme.colors.skeleton,
+                &mut theme.colors.switch,
+                &mut theme.colors.tab_active,
+                &mut theme.colors.tab_bar,
+                &mut theme.colors.tab_bar_segmented,
+                &mut theme.colors.table,
+                &mut theme.colors.table_even,
+                &mut theme.colors.table_head,
+                &mut theme.colors.table_hover,
+                &mut theme.colors.table_row_border,
+                &mut theme.colors.title_bar,
+                &mut theme.colors.title_bar_border,
+                &mut theme.colors.status_bar,
+                &mut theme.colors.status_bar_border,
+                &mut theme.colors.window_border,
+                &mut theme.colors.scrollbar_thumb,
+                &mut theme.colors.scrollbar_thumb_hover,
+                &mut theme.colors.slider_thumb,
+            ] {
+                *surface = night(*surface);
+            }
+            theme.muted_foreground = night_text(theme.muted_foreground);
+            theme.table_head_foreground = night_text(theme.table_head_foreground);
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Appearance;
+    use gpui_kit::hsla;
+
+    use super::{Appearance, NIGHT_FLOOR, night};
+
+    #[test]
+    fn the_greys_of_the_dark_look_turn_indigo_once() {
+        let black = hsla(0., 0., 0.04, 1.);
+        let once = night(black);
+        assert!((once.l - NIGHT_FLOOR).abs() < 0.001 && once.s > 0.2);
+        assert_eq!(night(once), once);
+        // A colour and white are not surfaces of the night.
+        let red = hsla(0., 0.8, 0.4, 1.);
+        assert_eq!(night(red), red);
+        let white = hsla(0., 0., 0.98, 1.);
+        assert_eq!(night(white), white);
+    }
 
     #[test]
     fn the_choice_of_appearance_survives_the_settings() {
